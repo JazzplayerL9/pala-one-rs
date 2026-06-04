@@ -1,0 +1,57 @@
+use esp_storage::FlashStorage;
+use embedded_storage::{ReadStorage, Storage as _};
+use littlefs2::driver::Storage;
+use littlefs2::consts;
+
+pub const BLOCK_SIZE: usize = 4096;
+pub const READ_SIZE: usize = 128;
+pub const WRITE_SIZE: usize = 128;
+pub const STORAGE_OFFSET: usize = 0x3B0000;
+pub const STORAGE_SIZE: usize = 0x450000;
+pub const BLOCK_COUNT: usize = STORAGE_SIZE / BLOCK_SIZE;
+
+pub struct PalaStorage {
+    flash: FlashStorage,
+}
+
+impl PalaStorage {
+    pub fn new() -> Self {
+        Self {
+            flash: FlashStorage::new(),
+        }
+    }
+}
+
+impl Storage for PalaStorage {
+    const READ_SIZE: usize = READ_SIZE;
+    const WRITE_SIZE: usize = WRITE_SIZE;
+    const BLOCK_SIZE: usize = BLOCK_SIZE;
+    const BLOCK_COUNT: usize = BLOCK_COUNT;
+    const BLOCK_CYCLES: isize = 512;
+    
+    type CACHE_SIZE = consts::U128;
+    type LOOKAHEAD_SIZE = consts::U128;
+
+    fn read(&mut self, offset: usize, buffer: &mut [u8]) -> littlefs2::io::Result<usize> {
+        // log::info!("LFS Read: offset=0x{:x}, len={}", offset, buffer.len());
+        self.flash.read((STORAGE_OFFSET + offset) as u32, buffer)
+            .map_err(|_| littlefs2::io::Error::IO)?;
+        Ok(buffer.len())
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) -> littlefs2::io::Result<usize> {
+        // log::info!("LFS Write: offset=0x{:x}, len={}", offset, data.len());
+        self.flash.write((STORAGE_OFFSET + offset) as u32, data)
+            .map_err(|_| littlefs2::io::Error::IO)?;
+        Ok(data.len())
+    }
+
+    fn erase(&mut self, offset: usize, len: usize) -> littlefs2::io::Result<usize> {
+        use embedded_storage::nor_flash::NorFlash;
+        self.flash.erase(
+            (STORAGE_OFFSET + offset) as u32,
+            (STORAGE_OFFSET + offset + len) as u32
+        ).map_err(|_| littlefs2::io::Error::IO)?;
+        Ok(len)
+    }
+}

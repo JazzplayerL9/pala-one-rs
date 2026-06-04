@@ -1,0 +1,28 @@
+use crate::input::ButtonEvent;
+use heltec_wireless_paper::HeltecDisplay;
+use alloc::string::String;
+
+pub mod library;
+pub mod reader;
+pub mod book_list;
+pub mod upload;
+pub mod statusbar;
+
+pub trait Screen {
+    /// Return the title of the screen to be displayed in the status bar
+    fn title(&self) -> &str;
+
+    /// Draw the screen to the display.
+    fn draw(&mut self, display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) -> Result<(), core::convert::Infallible>;
+    
+    /// Handle a button event.
+    /// Returns an optional new `Screen` if transitioning, otherwise `None`.
+    fn on_button(&mut self, event: ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) -> Option<ScreenType>;
+}
+
+pub enum ScreenType {
+    Library,
+    BookList,
+    Reader(String),
+    Upload,
+}

@@ -1,0 +1,28 @@
+[package]
+edition      = "2024"
+name         = "hello-world"
+rust-version = "1.88"
+version      = "0.1.0"
+
+[[bin]]
+name = "hello-world"
+path = "./src/bin/main.rs"
+
+[dependencies]
+esp-hal = { version = "1.1.1", features = ["esp32s3", "unstable", "log-04"] }
+log = { version = "*" }
+critical-section = { version = "*" }
+esp-alloc = { version = "0.10.0" }
+esp-backtrace = { version = "*", features = [
+  "esp32s3",
+  "panic-handler",
+  "println",
+] }
+esp-println = { version = "*", features = ["esp32s3", "log-04"] }
+esp-bootloader-esp-idf = { version = "*", features = ["esp32s3", "log-04"] }
+heltec-wireless-paper = { path = "../boards/heltec-wireless-paper" }
+embedded-graphics = { version = "*" }
+
+
+[build-dependencies]
+esp-build = "0.3.0"

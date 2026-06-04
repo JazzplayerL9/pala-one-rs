@@ -1,0 +1,17 @@
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --monitor --chip esp32s3 --partition-table pala-one/partitions.csv"
+
+[env]
+ESP_LOG="info"
+CC_xtensa_esp32s3_none_elf = "xtensa-esp32s3-elf-gcc"
+AR_xtensa_esp32s3_none_elf = "xtensa-esp32s3-elf-ar"
+CFLAGS_xtensa_esp32s3_none_elf = "-mlongcalls"
+[build]
+rustflags = [
+  "-C", "link-arg=-nostartfiles",
+]
+
+target = "xtensa-esp32s3-none-elf"
+
+[unstable]
+build-std = ["alloc", "core"]
