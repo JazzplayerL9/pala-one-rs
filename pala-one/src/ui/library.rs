@@ -11,13 +11,9 @@ use profont::PROFONT_12_POINT;
 
 const ITEMS: &[&str] = &[
     "Books",
-    "Bookmarks",
-    "List",
-    "Apps",
-    "Statistics",
-    "Device",
-    "Update",
     "Upload",
+    "Statistics",
+    "Settings",
 ];
 
 pub struct LibraryScreen {
@@ -35,22 +31,22 @@ impl Screen for LibraryScreen {
         "Pala One RS"
     }
 
-    fn draw(&mut self, display: &mut HeltecDisplay, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) -> Result<(), core::convert::Infallible> {
-        display.clear_buffer(BinaryColor::Off);
-
-
+    fn draw(&mut self, display: &mut HeltecDisplay, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, settings: &crate::settings::DeviceSettings) -> Result<(), core::convert::Infallible> {
+        let bg_color = if settings.dark_mode { BinaryColor::On } else { BinaryColor::Off };
+        let fg_color = if settings.dark_mode { BinaryColor::Off } else { BinaryColor::On };
+        display.clear_buffer(bg_color);
 
         // Draw Items
         let item_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
             .font(&PROFONT_12_POINT)
-            .text_color(BinaryColor::On)
-            .background_color(BinaryColor::Off)
+            .text_color(fg_color)
+            .background_color(bg_color)
             .build();
 
         let selected_item_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
             .font(&PROFONT_12_POINT)
-            .text_color(BinaryColor::Off)
-            .background_color(BinaryColor::On)
+            .text_color(bg_color)
+            .background_color(fg_color)
             .build();
 
         let y_start = 20;
@@ -66,7 +62,7 @@ impl Screen for LibraryScreen {
             if is_selected {
                 // Highlight row
                 Rectangle::new(Point::new(0, y), Size::new(250, line_height as u32))
-                    .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+                    .into_styled(PrimitiveStyle::with_fill(fg_color))
                     .draw(display)?;
             }
 
@@ -81,19 +77,20 @@ impl Screen for LibraryScreen {
         Ok(())
     }
 
-    fn on_button(&mut self, event: ButtonEvent, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) -> Option<ScreenType> {
+    fn on_button(&mut self, event: ButtonEvent, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> Option<ScreenType> {
         match event {
             ButtonEvent::ShortPress => {
                 self.cursor = (self.cursor + 1) % ITEMS.len();
                 None
             }
             ButtonEvent::DoublePress => {
-                if self.cursor == 0 {
-                    return Some(ScreenType::BookList);
-                } else if self.cursor == 7 {
-                    return Some(ScreenType::Upload);
+                match self.cursor {
+                    0 => Some(ScreenType::BookList),
+                    1 => Some(ScreenType::Upload),
+                    2 => Some(ScreenType::Statistics),
+                    3 => Some(ScreenType::Settings),
+                    _ => None,
                 }
-                None
             }
             ButtonEvent::TriplePress => {
                 self.cursor = 0;

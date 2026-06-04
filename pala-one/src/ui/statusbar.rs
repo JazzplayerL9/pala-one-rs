@@ -9,19 +9,23 @@ use heltec_wireless_paper::HeltecDisplay;
 pub struct StatusBar<'a> {
     pub title: &'a str,
     pub battery_percent: u8,
+    pub dark_mode: bool,
 }
 
 impl<'a> StatusBar<'a> {
     pub fn draw(&mut self, display: &mut HeltecDisplay) -> Result<(), core::convert::Infallible> {
+        let bg_color = if self.dark_mode { BinaryColor::On } else { BinaryColor::Off };
+        let fg_color = if self.dark_mode { BinaryColor::Off } else { BinaryColor::On };
+        
         // Draw Header rect (always on top of every screen)
         Rectangle::new(Point::new(0, 0), Size::new(250, 16))
-            .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+            .into_styled(PrimitiveStyle::with_fill(fg_color))
             .draw(display)?;
 
         let header_text_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
             .font(&profont::PROFONT_12_POINT)
-            .text_color(BinaryColor::Off)
-            .background_color(BinaryColor::On)
+            .text_color(bg_color)
+            .background_color(fg_color)
             .build();
 
         use alloc::format;

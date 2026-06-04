@@ -26,14 +26,14 @@ impl BookListScreen {
 
     fn load_books(&mut self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
         self.books.clear();
-        if let Ok(dir) = fs.read_dir_and_then(
+        let _ = fs.read_dir_and_then(
             littlefs2::path::Path::from_str_with_nul("/\0").unwrap(),
             |dir| {
                 for entry in dir {
                     if let Ok(entry) = entry {
                         if entry.file_type().is_file() {
                             let name_str: &str = entry.file_name().as_ref();
-                            if !name_str.starts_with(".") {
+                            if !name_str.starts_with(".") && name_str != "sleep.bin" {
                                 self.books.push(String::from(name_str));
                             }
                         }
@@ -41,7 +41,7 @@ impl BookListScreen {
                 }
                 Ok(())
             }
-        ) {}
+        );
     }
 }
 
@@ -50,23 +50,25 @@ impl Screen for BookListScreen {
         "Local Books"
     }
 
-    fn draw(&mut self, display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) -> Result<(), core::convert::Infallible> {
+    fn draw(&mut self, display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, settings: &crate::settings::DeviceSettings) -> Result<(), core::convert::Infallible> {
         // We only load books when drawing if empty, or we could reload every draw to stay synced.
         self.load_books(fs);
 
-        display.clear_buffer(BinaryColor::Off);
+        let bg_color = if settings.dark_mode { BinaryColor::On } else { BinaryColor::Off };
+        let fg_color = if settings.dark_mode { BinaryColor::Off } else { BinaryColor::On };
+        display.clear_buffer(bg_color);
 
         // Draw Items
         let item_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
             .font(&PROFONT_12_POINT)
-            .text_color(BinaryColor::On)
-            .background_color(BinaryColor::Off)
+            .text_color(fg_color)
+            .background_color(bg_color)
             .build();
 
         let selected_item_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
             .font(&PROFONT_12_POINT)
-            .text_color(BinaryColor::Off)
-            .background_color(BinaryColor::On)
+            .text_color(bg_color)
+            .background_color(fg_color)
             .build();
 
         let y_start = 20;
@@ -90,7 +92,7 @@ impl Screen for BookListScreen {
 
             if is_selected {
                 Rectangle::new(Point::new(0, y), Size::new(250, line_height as u32))
-                    .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+                    .into_styled(PrimitiveStyle::with_fill(fg_color))
                     .draw(display)?;
             }
 
@@ -105,7 +107,7 @@ impl Screen for BookListScreen {
         Ok(())
     }
 
-    fn on_button(&mut self, event: ButtonEvent, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) -> Option<ScreenType> {
+    fn on_button(&mut self, event: crate::input::ButtonEvent, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> Option<super::ScreenType> {
         match event {
             ButtonEvent::ShortPress => {
                 if !self.books.is_empty() {

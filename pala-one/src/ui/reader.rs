@@ -49,7 +49,11 @@ impl Screen for ReaderScreen {
         &self.filename
     }
 
-    fn draw(&mut self, display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) -> Result<(), core::convert::Infallible> {
+    fn draw(&mut self, display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, settings: &crate::settings::DeviceSettings) -> Result<(), core::convert::Infallible> {
+        let bg_color = if settings.dark_mode { BinaryColor::On } else { BinaryColor::Off };
+        let fg_color = if settings.dark_mode { BinaryColor::Off } else { BinaryColor::On };
+        display.clear_buffer(bg_color);
+        
         if !self.progress_loaded {
             self.progress_loaded = true;
             let mut buf = [0u8; 64];
@@ -70,12 +74,16 @@ impl Screen for ReaderScreen {
             }
         }
 
-        display.clear_buffer(BinaryColor::Off);
-
+        let font = match settings.font_size {
+            0 => &profont::PROFONT_9_POINT,
+            1 => &profont::PROFONT_12_POINT,
+            _ => &profont::PROFONT_18_POINT,
+        };
+        
         let style = MonoTextStyleBuilder::new()
-            .font(&PROFONT_12_POINT)
-            .text_color(BinaryColor::On)
-            .background_color(BinaryColor::Off)
+            .font(font)
+            .text_color(fg_color)
+            .background_color(bg_color)
             .build();
 
         let mut text_buf = [0u8; 512]; 
@@ -109,14 +117,18 @@ impl Screen for ReaderScreen {
         };
 
         // Manual text layout
-        let max_chars_per_line = ((display.bounding_box().size.width as i32 - 8) / 8) as usize;
+        let char_width = match settings.font_size { 0 => 6, 1 => 8, _ => 12 };
+        let margin_x = match settings.margins { 0 => 2, 1 => 8, _ => 16 };
+        let line_height = match settings.font_size { 0 => 10, 1 => 15, _ => 20 };
+        let max_lines = match settings.font_size { 0 => 9, 1 => 7, _ => 5 };
+        
+        let max_chars_per_line = ((display.bounding_box().size.width as i32 - (margin_x * 2)) / char_width) as usize;
         
         let mut lines = 0;
         let mut bytes_consumed = 0;
         
-        let max_lines = 7;
         let mut cursor_y = 28;
-        let mut cursor_x = 4;
+        let mut cursor_x = margin_x;
         
         // We will build lines word by word
         // Since we need to replace chars, we'll accumulate the draw string in a local buffer
@@ -144,45 +156,60 @@ impl Screen for ReaderScreen {
                 _ => c,
             };
             
-            // If it's a whitespace, it marks the end of the current word
-            if mapped_c.is_whitespace() {
+            let is_whitespace = mapped_c.is_whitespace();
+            let is_hyphen = mapped_c == '-';
+            
+            // If it's a whitespace or a hyphen, it marks a boundary where we can break.
+            if is_whitespace || is_hyphen {
                 let is_newline = mapped_c == '\n';
                 
-                // Does this word fit on the current line?
-                if current_line_chars + word_len_chars > max_chars_per_line && line_has_content {
-                    lines += 1;
-                    cursor_x = 4;
-                    cursor_y += 15;
-                    current_line_chars = 0;
-                    line_has_content = false;
-                    
-                    if lines >= max_lines {
-                        break;
+                if is_hyphen {
+                    // Accumulate hyphen into the word
+                    let mut encode_buf = [0u8; 4];
+                    let encoded = mapped_c.encode_utf8(&mut encode_buf);
+                    if word_len_bytes + encoded.len() <= 128 {
+                        word_buf[word_len_bytes..word_len_bytes + encoded.len()].copy_from_slice(encoded.as_bytes());
+                        word_len_bytes += encoded.len();
+                        word_len_chars += 1;
                     }
                 }
-                
-                // Draw the word
-                if word_len_bytes > 0 {
+
+                if word_len_chars > 0 {
+                    // Does this word fit on the current line?
+                    if current_line_chars + word_len_chars > max_chars_per_line && line_has_content {
+                        lines += 1;
+                        cursor_x = margin_x;
+                        cursor_y += line_height;
+                        current_line_chars = 0;
+                        line_has_content = false;
+                        
+                        if lines >= max_lines {
+                            break;
+                        }
+                    }
+                    
+                    // Draw the word
                     let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
                     let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style).draw(display);
-                    cursor_x += (word_len_chars as i32) * 8;
+                    cursor_x += (word_len_chars as i32) * char_width;
                     current_line_chars += word_len_chars;
                     line_has_content = true;
                 }
                 
+                // We successfully consumed up to this break
                 bytes_consumed = byte_idx + c.len_utf8();
                 word_len_bytes = 0;
                 word_len_chars = 0;
                 
                 if is_newline {
                     lines += 1;
-                    cursor_x = 4;
-                    cursor_y += 15;
+                    cursor_x = margin_x;
+                    cursor_y += line_height;
                     current_line_chars = 0;
                     line_has_content = false;
-                } else {
-                    // Explicitly advance the cursor for the space!
-                    cursor_x += 8;
+                } else if is_whitespace && line_has_content {
+                    // Only advance the cursor for the space if it was whitespace (not hyphen!)
+                    cursor_x += char_width;
                     current_line_chars += 1;
                 }
             } else {
@@ -195,8 +222,8 @@ impl Screen for ReaderScreen {
                     // Draw what we have so far
                     if current_line_chars > 0 {
                         lines += 1;
-                        cursor_x = 4;
-                        cursor_y += 15;
+                        cursor_x = margin_x;
+                        cursor_y += line_height;
                         current_line_chars = 0;
                         line_has_content = false;
                         if lines >= max_lines { break; }
@@ -206,8 +233,8 @@ impl Screen for ReaderScreen {
                     let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style).draw(display);
                     
                     lines += 1;
-                    cursor_x = 4;
-                    cursor_y += 15;
+                    cursor_x = margin_x;
+                    cursor_y += line_height;
                     current_line_chars = 0;
                     line_has_content = false;
                     
@@ -251,11 +278,13 @@ impl Screen for ReaderScreen {
         Ok(())
     }
 
-    fn on_button(&mut self, event: ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) -> Option<ScreenType> {
+    fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, stats: &mut crate::statistics::Statistics) -> Option<super::ScreenType> {
         let mut changed = false;
         match event {
-            ButtonEvent::ShortPress => {
+            crate::input::ButtonEvent::ShortPress => {
                 if self.current_page_bytes > 0 {
+                    stats.pages_read += 1;
+                    stats.save(fs);
                     self.page_history.push(self.page_offset);
                     self.page_offset += self.current_page_bytes;
                     changed = true;

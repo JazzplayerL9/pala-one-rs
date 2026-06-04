@@ -25,6 +25,32 @@ esp_bootloader_esp_idf::esp_app_desc!();
 use heltec_wireless_paper::{HeltecWirelessPaper, HeltecDisplay};
 use embedded_graphics::prelude::*;
 
+fn draw_screensaver(display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>) {
+    let mut drawn_custom = false;
+    if let Ok(_) = fs.open_file_and_then(littlefs2::path!("/sleep.bin"), |file| {
+        use littlefs2::io::Read;
+        let mut buf = [0u8; 3904];
+        if file.read(&mut buf).unwrap_or(0) == 3904 {
+            for b in buf.iter_mut() {
+                *b = b.reverse_bits();
+            }
+            let raw_img = embedded_graphics::image::ImageRawLE::new(&buf, 250);
+            let _ = embedded_graphics::image::Image::new(&raw_img, embedded_graphics::geometry::Point::zero()).draw(display);
+            drawn_custom = true;
+        }
+        Ok(())
+    }) {}
+    
+    if !drawn_custom {
+        let mut buf = pala_one::ui::sleep_icon::SLEEP_ICON;
+        for b in buf.iter_mut() {
+            *b = b.reverse_bits();
+        }
+        let raw_img = embedded_graphics::image::ImageRawLE::new(&buf, 250);
+        let _ = embedded_graphics::image::Image::new(&raw_img, embedded_graphics::geometry::Point::zero()).draw(display);
+    }
+}
+
 use pala_one::input::{ButtonState, ButtonEvent};
 use pala_one::ui::{Screen, ScreenType};
 use pala_one::ui::library::LibraryScreen;
@@ -39,15 +65,19 @@ enum ActiveScreen {
     BookList(BookListScreen),
     Reader(ReaderScreen),
     Upload(UploadScreen),
+    Settings(pala_one::ui::settings::SettingsScreen),
+    Statistics(pala_one::ui::statistics::StatisticsScreen),
 }
 
 impl Screen for ActiveScreen {
-    fn draw(&mut self, display: &mut heltec_wireless_paper::HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>) -> Result<(), core::convert::Infallible> {
+    fn draw(&mut self, display: &mut heltec_wireless_paper::HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>, settings: &pala_one::settings::DeviceSettings) -> Result<(), core::convert::Infallible> {
         match self {
-            ActiveScreen::Library(screen) => screen.draw(display, fs),
-            ActiveScreen::BookList(screen) => screen.draw(display, fs),
-            ActiveScreen::Reader(screen) => screen.draw(display, fs),
-            ActiveScreen::Upload(screen) => screen.draw(display, fs),
+            ActiveScreen::Library(screen) => screen.draw(display, fs, settings),
+            ActiveScreen::BookList(screen) => screen.draw(display, fs, settings),
+            ActiveScreen::Reader(screen) => screen.draw(display, fs, settings),
+            ActiveScreen::Upload(screen) => screen.draw(display, fs, settings),
+            ActiveScreen::Settings(screen) => screen.draw(display, fs, settings),
+            ActiveScreen::Statistics(screen) => screen.draw(display, fs, settings),
         }
     }
 
@@ -57,15 +87,19 @@ impl Screen for ActiveScreen {
             ActiveScreen::BookList(screen) => screen.title(),
             ActiveScreen::Reader(screen) => screen.title(),
             ActiveScreen::Upload(screen) => screen.title(),
+            ActiveScreen::Settings(screen) => screen.title(),
+            ActiveScreen::Statistics(screen) => screen.title(),
         }
     }
 
-    fn on_button(&mut self, event: ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>) -> Option<ScreenType> {
+    fn on_button(&mut self, event: ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>, stats: &mut pala_one::statistics::Statistics) -> Option<ScreenType> {
         match self {
-            ActiveScreen::Library(s) => s.on_button(event, fs),
-            ActiveScreen::BookList(s) => s.on_button(event, fs),
-            ActiveScreen::Reader(s) => s.on_button(event, fs),
-            ActiveScreen::Upload(s) => s.on_button(event, fs),
+            ActiveScreen::Library(s) => s.on_button(event, fs, stats),
+            ActiveScreen::BookList(s) => s.on_button(event, fs, stats),
+            ActiveScreen::Reader(s) => s.on_button(event, fs, stats),
+            ActiveScreen::Upload(s) => s.on_button(event, fs, stats),
+            ActiveScreen::Settings(s) => s.on_button(event, fs, stats),
+            ActiveScreen::Statistics(s) => s.on_button(event, fs, stats),
         }
     }
 }
@@ -99,6 +133,8 @@ fn main() -> ! {
     };
     info!("LittleFS is ready.");
 
+    let mut global_settings = pala_one::settings::DeviceSettings::load(&mut fs);
+
     // WiFi WebManager will be instantiated dynamically
     // let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
     
@@ -108,6 +144,9 @@ fn main() -> ! {
     
     static mut SOCKET_SET_ENTRIES: [smoltcp::iface::SocketStorage<'static>; 3] = [smoltcp::iface::SocketStorage::EMPTY; 3];
     let mut web_manager: Option<pala_one::web::WebManager> = None;
+
+    let mut global_settings = pala_one::settings::DeviceSettings::load(&fs);
+    let mut global_stats = pala_one::statistics::Statistics::load(&fs);
 
     let mut button_state = ButtonState::new();
     let mut current_screen = ActiveScreen::Library(LibraryScreen::new());
@@ -125,6 +164,7 @@ fn main() -> ! {
     let mut is_locked = false;
 
     let start_time = Instant::now();
+    let mut last_activity_time = Instant::now();
 
     loop {
         // Poll WiFi / Web Server only if we are on the Upload Screen
@@ -137,26 +177,31 @@ fn main() -> ! {
         let event = button_state.update(is_pressed);
 
         if event != ButtonEvent::None {
+            last_activity_time = Instant::now();
+            global_stats.button_presses += 1;
             info!("Button Event: {:?}", event);
 
             if event == ButtonEvent::LongPress {
                 is_locked = !is_locked;
                 if is_locked {
                     info!("Screen locked");
-                    // Draw lock screen
-                    board.display.clear(embedded_graphics::pixelcolor::BinaryColor::On).unwrap();
+                    // Draw screensaver
+                    board.display.clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
+                    draw_screensaver(&mut board.display, &mut fs);
+                    
+                    // Draw "LOCKED" badge in the corner
                     let style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
-                        .font(&profont::PROFONT_24_POINT)
+                        .font(&profont::PROFONT_12_POINT)
                         .text_color(embedded_graphics::pixelcolor::BinaryColor::Off)
                         .background_color(embedded_graphics::pixelcolor::BinaryColor::On)
                         .build();
-                    embedded_graphics::text::Text::with_alignment(
-                        "LOCKED",
-                        embedded_graphics::geometry::Point::new(148, 64),
+                    embedded_graphics::text::Text::new(
+                        " LOCKED ",
+                        embedded_graphics::geometry::Point::new(200, 10),
                         style,
-                        embedded_graphics::text::Alignment::Center,
                     ).draw(&mut board.display).unwrap();
-                    board.display.refresh_fast().unwrap();
+                    
+                    board.display.refresh().unwrap();
                 } else {
                     info!("Screen unlocked");
                     needs_redraw = true;
@@ -168,9 +213,14 @@ fn main() -> ! {
                 continue;
             }
 
-            let next_screen = current_screen.on_button(event, &mut fs);
+            let next_screen = current_screen.on_button(event, &mut fs, &mut global_stats);
             
             if let Some(screen_type) = next_screen {
+                // If leaving SettingsScreen, save settings back to global
+                if let ActiveScreen::Settings(ref screen) = current_screen {
+                    global_settings = screen.current_settings();
+                }
+
                 // If we are leaving the Upload screen, stop the WiFi radio
                 if let ActiveScreen::Upload(_) = current_screen {
                     info!("Stopping WiFi radio");
@@ -187,6 +237,12 @@ fn main() -> ! {
                         web_manager = Some(pala_one::web::WebManager::new(wifi, unsafe { &mut *(&raw mut SOCKET_SET_ENTRIES) }).unwrap());
                         ActiveScreen::Upload(UploadScreen::new())
                     }
+                    ScreenType::Settings => {
+                        ActiveScreen::Settings(pala_one::ui::settings::SettingsScreen::new(global_settings))
+                    }
+                    ScreenType::Statistics => {
+                        ActiveScreen::Statistics(pala_one::ui::statistics::StatisticsScreen::new(global_stats))
+                    }
                 };
             }
             
@@ -195,7 +251,7 @@ fn main() -> ! {
 
         if needs_redraw && !is_locked {
             // Draw into buffer
-            current_screen.draw(&mut board.display, &mut fs).unwrap();
+            current_screen.draw(&mut board.display, &mut fs, &global_settings).unwrap();
             
             // Read battery
             let raw_batt: u16 = nb::block!(adc.read_oneshot(&mut battery_pin)).unwrap_or(0);
@@ -208,10 +264,15 @@ fn main() -> ! {
             let mut status_bar = pala_one::ui::statusbar::StatusBar {
                 title,
                 battery_percent: percent,
+                dark_mode: global_settings.dark_mode,
             };
             status_bar.draw(&mut board.display).unwrap();
             
-            board.display.refresh_fast().unwrap();
+            if matches!(current_screen, ActiveScreen::Settings(_)) {
+                board.display.refresh().unwrap();
+            } else {
+                board.display.refresh_fast().unwrap();
+            }
             needs_redraw = false;
         }
 
@@ -221,6 +282,31 @@ fn main() -> ! {
             // Keep polling wifi while waiting
             if let Some(wm) = &mut web_manager {
                 wm.poll(start_time.elapsed().as_millis().into(), &mut fs);
+            }
+        }
+        
+        // Sleep logic
+        if global_settings.sleep_timeout > 0 {
+            let timeout_ms = (global_settings.sleep_timeout as u64) * 60 * 1000;
+            if last_activity_time.elapsed().as_millis() as u64 > timeout_ms {
+                let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
+                let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
+                let wakeup = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(&mut pins, esp_hal::rtc_cntl::sleep::WakeupLevel::Low);
+                let lpwr = unsafe { esp_hal::peripherals::LPWR::steal() };
+                let mut rtc = esp_hal::rtc_cntl::Rtc::new(lpwr);
+                
+                // Clear the display before sleeping
+                board.display.clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
+                
+                // Draw screensaver before sleep
+                draw_screensaver(&mut board.display, &mut fs);
+                
+                let _ = board.display.refresh();
+                
+                // Save stats before sleep
+                global_stats.save(&fs);
+                
+                rtc.sleep_deep(&[&wakeup]);
             }
         }
     }
