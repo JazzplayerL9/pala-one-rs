@@ -25,6 +25,7 @@ pub enum HttpState {
     ReceivingUpload {
         filename: String,
         remaining: usize,
+        buffer: alloc::vec::Vec<u8>,
     },
     SendingUploadResponse {
         response: String,
@@ -177,6 +178,7 @@ impl HttpServer {
                                     self.state = HttpState::ReceivingUpload {
                                         filename,
                                         remaining: content_length,
+                                        buffer: alloc::vec::Vec::with_capacity(32768),
                                     };
                                 } else {
                                     let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
@@ -223,7 +225,7 @@ impl HttpServer {
                     }
                 }
             }
-            HttpState::ReceivingUpload { filename, remaining } => {
+            HttpState::ReceivingUpload { filename, remaining, buffer } => {
                 if socket.can_recv() {
                     let mut bytes_processed = 0;
                     if let Ok(processed) = socket.recv(|data| {
@@ -232,46 +234,58 @@ impl HttpServer {
                         let chunk_len = core::cmp::min(data.len(), *remaining);
                         let chunk = &data[..chunk_len];
                         
-                        let mut path_buf = [0u8; 64];
-                        path_buf[0] = b'/';
-                        let name_bytes = filename.as_bytes();
-                        let copy_len = core::cmp::min(name_bytes.len(), 62);
-                        path_buf[1..1+copy_len].copy_from_slice(&name_bytes[..copy_len]);
-                        path_buf[1+copy_len] = 0;
+                        buffer.extend_from_slice(chunk);
                         
-                        let path_str = core::str::from_utf8(&path_buf[..1+copy_len+1]).unwrap();
-                        let path = littlefs2::path::Path::from_str_with_nul(path_str).unwrap();
-
-                        match fs.open_file_with_options_and_then(
-                            |opts| opts.write(true).create(true),
-                            path,
-                            |file| {
-                                file.seek(littlefs2::io::SeekFrom::End(0))?;
-                                file.write(chunk)?;
-                                Ok(())
-                            }
-                        ) {
-                            Ok(_) => (chunk_len, chunk_len),
-                            Err(e) => {
-                                error!("FS Error during upload: {:?}", e);
-                                (chunk_len, chunk_len) // Consume to prevent hang
-                            }
-                        }
+                        (chunk_len, chunk_len)
                     }) {
                         bytes_processed = processed;
                     }
                     
                     if bytes_processed > 0 {
                         *remaining = remaining.saturating_sub(bytes_processed);
-                        info!("Wrote {} bytes. Remaining: {}", bytes_processed, remaining);
-                        if *remaining == 0 {
-                            info!("Upload complete!");
-                            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
-                            self.state = HttpState::SendingUploadResponse {
-                                response,
-                                offset: 0,
-                            };
+                        info!("Buffered {} bytes. Remaining: {}", bytes_processed, remaining);
+                    }
+                    
+                    if buffer.len() >= 32768 || *remaining == 0 {
+                        if !buffer.is_empty() {
+                            let mut path_buf = [0u8; 64];
+                            path_buf[0] = b'/';
+                            let name_bytes = filename.as_bytes();
+                            let copy_len = core::cmp::min(name_bytes.len(), 62);
+                            path_buf[1..1+copy_len].copy_from_slice(&name_bytes[..copy_len]);
+                            path_buf[1+copy_len] = 0;
+                            
+                            let path_str = core::str::from_utf8(&path_buf[..1+copy_len+1]).unwrap();
+                            let path = littlefs2::path::Path::from_str_with_nul(path_str).unwrap();
+
+                            match fs.open_file_with_options_and_then(
+                                |opts| opts.write(true).create(true),
+                                path,
+                                |file| {
+                                    file.seek(littlefs2::io::SeekFrom::End(0))?;
+                                    file.write(buffer)?;
+                                    Ok(())
+                                }
+                            ) {
+                                Ok(_) => {
+                                    info!("Flushed {} bytes to disk.", buffer.len());
+                                    buffer.clear();
+                                },
+                                Err(e) => {
+                                    error!("FS Error during upload: {:?}", e);
+                                    buffer.clear(); // Consume to prevent hang
+                                }
+                            }
                         }
+                    }
+
+                    if *remaining == 0 && buffer.is_empty() {
+                        info!("Upload complete!");
+                        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+                        self.state = HttpState::SendingUploadResponse {
+                            response,
+                            offset: 0,
+                        };
                     }
                 }
             }

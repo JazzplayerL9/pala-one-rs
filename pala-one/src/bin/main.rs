@@ -192,7 +192,7 @@ fn main() -> ! {
                         .build();
                     embedded_graphics::text::Text::new(
                         " LOCKED ",
-                        embedded_graphics::geometry::Point::new(200, 10),
+                        embedded_graphics::geometry::Point::new(180, 10),
                         style,
                     ).draw(&mut board.display).unwrap();
                     
