@@ -178,7 +178,7 @@ impl HttpServer {
                                     self.state = HttpState::ReceivingUpload {
                                         filename,
                                         remaining: content_length,
-                                        buffer: alloc::vec::Vec::with_capacity(32768),
+                                        buffer: alloc::vec::Vec::with_capacity(8192),
                                     };
                                 } else {
                                     let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
@@ -231,7 +231,7 @@ impl HttpServer {
                     if let Ok(processed) = socket.recv(|data| {
                         if data.is_empty() { return (0, 0); }
                         
-                        let free_space = 32768 - buffer.len();
+                        let free_space = 8192 - buffer.len();
                         if free_space == 0 { return (0, 0); }
                         
                         let chunk_len = core::cmp::min(data.len(), *remaining);
@@ -250,7 +250,7 @@ impl HttpServer {
                         info!("Buffered {} bytes. Remaining: {}", bytes_processed, remaining);
                     }
                     
-                    if buffer.len() >= 32768 || *remaining == 0 {
+                    if buffer.len() >= 8192 || *remaining == 0 {
                         if !buffer.is_empty() {
                             let mut path_buf = [0u8; 64];
                             path_buf[0] = b'/';
