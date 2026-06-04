@@ -231,7 +231,11 @@ impl HttpServer {
                     if let Ok(processed) = socket.recv(|data| {
                         if data.is_empty() { return (0, 0); }
                         
+                        let free_space = 32768 - buffer.len();
+                        if free_space == 0 { return (0, 0); }
+                        
                         let chunk_len = core::cmp::min(data.len(), *remaining);
+                        let chunk_len = core::cmp::min(chunk_len, free_space);
                         let chunk = &data[..chunk_len];
                         
                         buffer.extend_from_slice(chunk);
