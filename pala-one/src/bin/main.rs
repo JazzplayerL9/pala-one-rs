@@ -286,7 +286,12 @@ fn main() -> ! {
         }
         
         // Sleep logic
-        if global_settings.sleep_timeout > 0 {
+        let mut allow_sleep = true;
+        if matches!(current_screen, ActiveScreen::Upload(_)) {
+            allow_sleep = false;
+        }
+        
+        if allow_sleep && global_settings.sleep_timeout > 0 {
             let timeout_ms = (global_settings.sleep_timeout as u64) * 60 * 1000;
             if last_activity_time.elapsed().as_millis() as u64 > timeout_ms {
                 let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
