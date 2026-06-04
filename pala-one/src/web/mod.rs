@@ -51,8 +51,8 @@ impl<'a> WebManager<'a> {
         dhcp.socket_handle = sockets.add(dhcp_socket);
 
         let mut http = http::HttpServer::new();
-        let http_rx_buffer = tcp::SocketBuffer::new(alloc::vec![0; 4096]);
-        let http_tx_buffer = tcp::SocketBuffer::new(alloc::vec![0; 4096]);
+        let http_rx_buffer = tcp::SocketBuffer::new(alloc::vec![0; 32768]);
+        let http_tx_buffer = tcp::SocketBuffer::new(alloc::vec![0; 8192]);
         let http_socket = tcp::Socket::new(http_rx_buffer, http_tx_buffer);
         http.socket_handle = sockets.add(http_socket);
 
