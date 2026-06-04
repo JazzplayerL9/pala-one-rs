@@ -22,7 +22,6 @@ pub struct WebManager<'a> {
 impl<'a> WebManager<'a> {
     pub fn new(
         wifi: esp_hal::peripherals::WIFI<'a>,
-        socket_set_entries: &'a mut [SocketStorage<'a>],
     ) -> Result<Self, esp_radio::wifi::WifiError> {
         let (mut controller, interfaces) = esp_radio::wifi::new(wifi, Default::default()).unwrap();
         let mut wifi_interface = interfaces.access_point;
@@ -41,7 +40,7 @@ impl<'a> WebManager<'a> {
             addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::new(192, 168, 71, 1), 24))).unwrap();
         });
 
-        let mut sockets = SocketSet::new(socket_set_entries);
+        let mut sockets = SocketSet::new(alloc::vec![]);
 
         let mut dhcp = dhcp::DhcpServer::new();
         let dhcp_rx_buffer = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0; 1024]);

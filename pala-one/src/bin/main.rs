@@ -134,15 +134,10 @@ fn main() -> ! {
     info!("LittleFS is ready.");
 
     let mut global_settings = pala_one::settings::DeviceSettings::load(&mut fs);
-
-    // WiFi WebManager will be instantiated dynamically
-    // let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
-    
     let timg0 = esp_hal::timer::timg::TimerGroup::new(unsafe { esp_hal::peripherals::TIMG0::steal() });
     let software_interrupt = esp_hal::interrupt::software::SoftwareInterruptControl::new(unsafe { esp_hal::peripherals::SW_INTERRUPT::steal() });
     esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
     
-    static mut SOCKET_SET_ENTRIES: [smoltcp::iface::SocketStorage<'static>; 3] = [smoltcp::iface::SocketStorage::EMPTY; 3];
     let mut web_manager: Option<pala_one::web::WebManager> = None;
 
     let mut global_settings = pala_one::settings::DeviceSettings::load(&fs);
@@ -234,7 +229,7 @@ fn main() -> ! {
                     ScreenType::Upload => {
                         info!("Starting WiFi radio");
                         let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
-                        web_manager = Some(pala_one::web::WebManager::new(wifi, unsafe { &mut *(&raw mut SOCKET_SET_ENTRIES) }).unwrap());
+                        web_manager = Some(pala_one::web::WebManager::new(wifi).unwrap());
                         ActiveScreen::Upload(UploadScreen::new())
                     }
                     ScreenType::Settings => {
