@@ -33,6 +33,6 @@ This project uses the `esp-hal` ecosystem. To flash the firmware to your board, 
 ## Uploading Books & Screensavers
 1. In the main Library menu, select **Upload**.
 2. Connect your computer or smartphone to the **Pala One** Wi-Fi network.
-3. Open a browser and navigate to `http://192.168.4.1/`.
+3. Open a browser and navigate to `http://192.168.71.1/`.
 4. Drag and drop `.txt` files to add books. 
 5. Drag and drop a `sleep.bin` file (250x122 1-bit XBM format) to set a custom screensaver.
