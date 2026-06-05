@@ -18,6 +18,7 @@ pub struct ReaderScreen {
     page_history: Vec<usize>,
     progress_loaded: bool,
     current_page_bytes: usize,
+    file_size: usize,
 }
 
 impl ReaderScreen {
@@ -28,6 +29,7 @@ impl ReaderScreen {
             page_history: Vec::new(),
             progress_loaded: false,
             current_page_bytes: 0,
+            file_size: 0,
         }
     }
 
@@ -101,6 +103,7 @@ impl Screen for ReaderScreen {
         if let Ok(path_str) = core::str::from_utf8(&path_buf[..1+copy_len+1]) {
             if let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
                 if let Ok(_) = fs.open_file_and_then(path, |file| {
+                    self.file_size = file.len().unwrap_or(0);
                     if let Ok(_) = file.seek(littlefs2::io::SeekFrom::Start(self.page_offset as u32)) {
                         read_len = file.read(&mut text_buf).unwrap_or(0);
                     }
@@ -274,6 +277,17 @@ impl Screen for ReaderScreen {
         }
         
         self.current_page_bytes = bytes_consumed;
+
+        // Draw reading progress bar at the very bottom
+        if self.file_size > 0 {
+            use embedded_graphics::primitives::{Rectangle, PrimitiveStyle};
+            let progress_width = ((self.page_offset as f32 / self.file_size as f32) * 250.0) as u32;
+            let progress_width = core::cmp::min(progress_width, 250);
+            
+            let _ = Rectangle::new(Point::new(0, 120), Size::new(progress_width, 2))
+                .into_styled(PrimitiveStyle::with_fill(fg_color))
+                .draw(display);
+        }
 
         Ok(())
     }
