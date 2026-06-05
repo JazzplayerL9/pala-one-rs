@@ -156,8 +156,6 @@ fn main() -> ! {
     board.display.clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
     board.display.refresh().unwrap();
 
-    let mut is_locked = false;
-
     let start_time = Instant::now();
     let mut last_activity_time = Instant::now();
 
@@ -177,8 +175,9 @@ fn main() -> ! {
             info!("Button Event: {:?}", event);
 
             if event == ButtonEvent::LongPress {
-                is_locked = !is_locked;
-                if is_locked {
+                global_settings.is_locked = !global_settings.is_locked;
+                global_settings.save(&fs);
+                if global_settings.is_locked {
                     info!("Screen locked");
                     // Draw screensaver
                     board.display.clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
@@ -204,12 +203,11 @@ fn main() -> ! {
                 continue;
             }
 
-            if is_locked {
+            if global_settings.is_locked {
                 continue;
             }
 
             let next_screen = current_screen.on_button(event, &mut fs, &mut global_stats);
-            
             if let Some(screen_type) = next_screen {
                 // If leaving SettingsScreen, save settings back to global
                 if let ActiveScreen::Settings(ref screen) = current_screen {
@@ -244,7 +242,7 @@ fn main() -> ! {
             needs_redraw = true;
         }
 
-        if needs_redraw && !is_locked {
+        if needs_redraw && !global_settings.is_locked {
             // Draw into buffer
             current_screen.draw(&mut board.display, &mut fs, &global_settings).unwrap();
             
