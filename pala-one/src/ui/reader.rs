@@ -1,14 +1,13 @@
 use crate::input::ButtonEvent;
 use crate::ui::{Screen, ScreenType};
 use embedded_graphics::{
-    mono_font::MonoTextStyleBuilder,
     pixelcolor::BinaryColor,
     prelude::*,
     text::Text,
 };
 use heltec_wireless_paper::HeltecDisplay;
-use profont::PROFONT_12_POINT;
 use alloc::vec::Vec;
+use u8g2_fonts::{fonts, U8g2TextStyle};
 
 use alloc::string::String;
 
@@ -76,18 +75,6 @@ impl Screen for ReaderScreen {
             }
         }
 
-        let font = match settings.font_size {
-            0 => &profont::PROFONT_9_POINT,
-            1 => &profont::PROFONT_12_POINT,
-            _ => &profont::PROFONT_18_POINT,
-        };
-        
-        let style = MonoTextStyleBuilder::new()
-            .font(font)
-            .text_color(fg_color)
-            .background_color(bg_color)
-            .build();
-
         let mut text_buf = [0u8; 512]; 
         let mut read_len = 0;
 
@@ -112,165 +99,186 @@ impl Screen for ReaderScreen {
             }
         }
 
-        // We can safely process invalid UTF-8 by using lossy or char indices.
-        // But since we are reading chunks, we just parse valid utf8 prefix.
         let valid_str = match core::str::from_utf8(&text_buf[..read_len]) {
             Ok(s) => s,
             Err(e) => core::str::from_utf8(&text_buf[..e.valid_up_to()]).unwrap_or(""),
         };
 
-        // Manual text layout
-        let char_width = match settings.font_size { 0 => 6, 1 => 8, _ => 12 };
-        let margin_x = match settings.margins { 0 => 2, 1 => 8, _ => 16 };
-        let line_height = match settings.font_size { 0 => 10, 1 => 15, _ => 20 };
-        let max_lines = match settings.font_size { 0 => 9, 1 => 7, _ => 5 };
-        
-        let max_chars_per_line = ((display.bounding_box().size.width as i32 - (margin_x * 2)) / char_width) as usize;
-        
-        let mut lines = 0;
-        let mut bytes_consumed = 0;
-        
-        let mut cursor_y = 28;
-        let mut cursor_x = margin_x;
-        
-        // We will build lines word by word
-        // Since we need to replace chars, we'll accumulate the draw string in a local buffer
-        let mut word_buf = [0u8; 128];
-        let mut word_len_chars = 0;
-        let mut word_len_bytes = 0;
-        
-        let mut current_line_chars = 0;
-        let mut line_has_content = false;
-        
-        let mut char_iter = valid_str.char_indices().peekable();
-        
-        while let Some((byte_idx, c)) = char_iter.next() {
-            if lines >= max_lines {
-                break;
-            }
-            
-            // Replace common smart punctuation with ASCII equivalents
-            let mapped_c = match c {
-                '‘' | '’' | '`' => '\'',
-                '“' | '”' | '«' | '»' => '"',
-                '—' | '–' => '-',
-                '…' => '.',
-                '\r' => ' ', // Map carriage return to space instead of skipping it to prevent glued words
-                _ => c,
-            };
-            
-            let is_whitespace = mapped_c.is_whitespace();
-            let is_hyphen = mapped_c == '-';
-            
-            // If it's a whitespace or a hyphen, it marks a boundary where we can break.
-            if is_whitespace || is_hyphen {
-                let is_newline = mapped_c == '\n';
-                
-                if is_hyphen {
-                    // Accumulate hyphen into the word
-                    let mut encode_buf = [0u8; 4];
-                    let encoded = mapped_c.encode_utf8(&mut encode_buf);
-                    if word_len_bytes + encoded.len() <= 128 {
-                        word_buf[word_len_bytes..word_len_bytes + encoded.len()].copy_from_slice(encoded.as_bytes());
-                        word_len_bytes += encoded.len();
-                        word_len_chars += 1;
-                    }
-                }
+        let mut final_bytes_consumed = 0;
 
-                if word_len_chars > 0 {
-                    // Does this word fit on the current line?
-                    if current_line_chars + word_len_chars > max_chars_per_line && line_has_content {
-                        lines += 1;
-                        cursor_x = margin_x;
-                        cursor_y += line_height;
-                        current_line_chars = 0;
-                        line_has_content = false;
-                        
+        macro_rules! draw_with_font {
+            ($font:expr) => {
+                {
+                    let style = U8g2TextStyle::new($font, fg_color);
+                    let margin_x = match settings.margins { 0 => 2, 1 => 8, _ => 16 };
+                    let line_height = match settings.font_size { 0 => 12, 1 => 15, 2 => 18, _ => 21 };
+                    let max_lines = match settings.font_size { 0 => 8, 1 => 6, 2 => 5, _ => 4 };
+                    
+                    let max_width = 250 - (margin_x * 2);
+                    let space_width = {
+                        use embedded_graphics::text::renderer::TextRenderer;
+                        style.measure_string(" ", Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+                    };
+                    
+                    let mut lines = 0;
+                    let mut bytes_consumed = 0;
+                    
+                    let mut cursor_y = 18 + line_height; // Status bar is 16px, 2px gap, plus line_height to baseline
+                    let mut cursor_x = margin_x;
+                    
+                    let mut word_buf = [0u8; 128];
+                    let mut word_len_chars = 0;
+                    let mut word_len_bytes = 0;
+                    
+                    let mut current_line_width = 0;
+                    let mut line_has_content = false;
+                    
+                    let mut char_iter = valid_str.char_indices().peekable();
+                    
+                    while let Some((byte_idx, c)) = char_iter.next() {
                         if lines >= max_lines {
                             break;
                         }
+                        
+                        let mapped_c = match c {
+                            '‘' | '’' | '`' => '\'',
+                            '“' | '”' | '«' | '»' => '"',
+                            '—' | '–' => '-',
+                            '…' => '.',
+                            '\r' => ' ',
+                            _ => c,
+                        };
+                        
+                        let is_whitespace = mapped_c.is_whitespace();
+                        let is_hyphen = mapped_c == '-';
+                        
+                        if is_whitespace || is_hyphen {
+                            let is_newline = mapped_c == '\n';
+                            
+                            if is_hyphen {
+                                let mut encode_buf = [0u8; 4];
+                                let encoded = mapped_c.encode_utf8(&mut encode_buf);
+                                if word_len_bytes + encoded.len() <= 128 {
+                                    word_buf[word_len_bytes..word_len_bytes + encoded.len()].copy_from_slice(encoded.as_bytes());
+                                    word_len_bytes += encoded.len();
+                                    word_len_chars += 1;
+                                }
+                            }
+
+                            if word_len_chars > 0 {
+                                let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
+                                let word_width = {
+                                    use embedded_graphics::text::renderer::TextRenderer;
+                                    style.measure_string(draw_str, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+                                };
+
+                                if current_line_width + word_width > max_width && line_has_content {
+                                    lines += 1;
+                                    cursor_x = margin_x;
+                                    cursor_y += line_height;
+                                    current_line_width = 0;
+                                    line_has_content = false;
+                                    
+                                    if lines >= max_lines {
+                                        break;
+                                    }
+                                }
+                                
+                                let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
+                                cursor_x += word_width;
+                                current_line_width += word_width;
+                                line_has_content = true;
+                            }
+                            
+                            bytes_consumed = byte_idx + c.len_utf8();
+                            word_len_bytes = 0;
+                            word_len_chars = 0;
+                            
+                            if is_newline {
+                                lines += 1;
+                                cursor_x = margin_x;
+                                cursor_y += line_height;
+                                current_line_width = 0;
+                                line_has_content = false;
+                            } else if is_whitespace && line_has_content {
+                                cursor_x += space_width;
+                                current_line_width += space_width;
+                            }
+                        } else {
+                            let mut encode_buf = [0u8; 4];
+                            let encoded = mapped_c.encode_utf8(&mut encode_buf);
+                            
+                            let current_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
+                            let current_str_width = {
+                                use embedded_graphics::text::renderer::TextRenderer;
+                                style.measure_string(current_str, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+                            };
+                            let char_width = {
+                                use embedded_graphics::text::renderer::TextRenderer;
+                                style.measure_string(encoded, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+                            };
+                            
+                            if current_str_width + char_width > max_width {
+                                if line_has_content && current_line_width + current_str_width > max_width {
+                                    lines += 1;
+                                    cursor_x = margin_x;
+                                    cursor_y += line_height;
+                                    current_line_width = 0;
+                                    line_has_content = false;
+                                    if lines >= max_lines { break; }
+                                }
+                                
+                                let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
+                                let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
+                                
+                                lines += 1;
+                                cursor_x = margin_x;
+                                cursor_y += line_height;
+                                current_line_width = 0;
+                                line_has_content = false;
+                                
+                                word_len_bytes = 0;
+                                word_len_chars = 0;
+                                if lines >= max_lines { break; }
+                            }
+                            
+                            for &b in encoded.as_bytes() {
+                                if word_len_bytes < word_buf.len() {
+                                    word_buf[word_len_bytes] = b;
+                                    word_len_bytes += 1;
+                                }
+                            }
+                            word_len_chars += 1;
+                        }
                     }
                     
-                    // Draw the word
-                    let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                    let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style).draw(display);
-                    cursor_x += (word_len_chars as i32) * char_width;
-                    current_line_chars += word_len_chars;
-                    line_has_content = true;
-                }
-                
-                // We successfully consumed up to this break
-                bytes_consumed = byte_idx + c.len_utf8();
-                word_len_bytes = 0;
-                word_len_chars = 0;
-                
-                if is_newline {
-                    lines += 1;
-                    cursor_x = margin_x;
-                    cursor_y += line_height;
-                    current_line_chars = 0;
-                    line_has_content = false;
-                } else if is_whitespace && line_has_content {
-                    // Only advance the cursor for the space if it was whitespace (not hyphen!)
-                    cursor_x += char_width;
-                    current_line_chars += 1;
-                }
-            } else {
-                // Regular character, accumulate in word_buf
-                let mut encode_buf = [0u8; 4];
-                let encoded = mapped_c.encode_utf8(&mut encode_buf);
-                
-                // If appending this char exceeds max_chars_per_line, we must hard-wrap the word!
-                if word_len_chars >= max_chars_per_line {
-                    // Draw what we have so far
-                    if current_line_chars > 0 {
-                        lines += 1;
-                        cursor_x = margin_x;
-                        cursor_y += line_height;
-                        current_line_chars = 0;
-                        line_has_content = false;
-                        if lines >= max_lines { break; }
+                    if word_len_chars > 0 && lines < max_lines {
+                        let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
+                        let word_width = {
+                            use embedded_graphics::text::renderer::TextRenderer;
+                            style.measure_string(draw_str, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+                        };
+                        if current_line_width + word_width > max_width && line_has_content {
+                            cursor_x = margin_x;
+                            cursor_y += line_height;
+                        }
+                        let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
+                        bytes_consumed += word_len_bytes;
                     }
                     
-                    let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                    let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style).draw(display);
-                    
-                    lines += 1;
-                    cursor_x = margin_x;
-                    cursor_y += line_height;
-                    current_line_chars = 0;
-                    line_has_content = false;
-                    
-                    word_len_bytes = 0;
-                    word_len_chars = 0;
-                    if lines >= max_lines { break; }
+                    final_bytes_consumed = bytes_consumed;
                 }
-                
-                // Just in case it's a huge word or non-ascii mapped char (which it shouldn't be now)
-                for &b in encoded.as_bytes() {
-                    if word_len_bytes < word_buf.len() {
-                        word_buf[word_len_bytes] = b;
-                        word_len_bytes += 1;
-                    }
-                }
-                word_len_chars += 1;
             }
+        }
+
+        match settings.font_size {
+            0 => draw_with_font!(fonts::u8g2_font_helvR08_te),
+            1 => draw_with_font!(fonts::u8g2_font_helvR10_te),
+            2 => draw_with_font!(fonts::u8g2_font_helvR12_te),
+            _ => draw_with_font!(fonts::u8g2_font_helvR14_te),
         }
         
-        // If we ran out of text but still have a pending word, draw it!
-        if word_len_bytes > 0 && lines < max_lines {
-            if current_line_chars + word_len_chars > max_chars_per_line && line_has_content {
-                lines += 1;
-                cursor_x = 4;
-                cursor_y += 15;
-            }
-            
-            if lines < max_lines {
-                let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style).draw(display);
-                bytes_consumed = valid_str.len();
-            }
-        }
+        let mut bytes_consumed = final_bytes_consumed;
         
         if bytes_consumed == 0 && !valid_str.is_empty() {
             bytes_consumed = valid_str.len(); // force progress
@@ -284,7 +292,7 @@ impl Screen for ReaderScreen {
             let progress_width = ((self.page_offset as f32 / self.file_size as f32) * 250.0) as u32;
             let progress_width = core::cmp::min(progress_width, 250);
             
-            let _ = Rectangle::new(Point::new(0, 120), Size::new(progress_width, 2))
+            let _ = Rectangle::new(Point::new(0, 118), Size::new(progress_width, 4))
                 .into_styled(PrimitiveStyle::with_fill(fg_color))
                 .draw(display);
         }

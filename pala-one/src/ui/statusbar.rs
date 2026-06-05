@@ -22,40 +22,69 @@ impl<'a> StatusBar<'a> {
             .into_styled(PrimitiveStyle::with_fill(fg_color))
             .draw(display)?;
 
-        let header_text_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
-            .font(&profont::PROFONT_12_POINT)
-            .text_color(bg_color)
-            .background_color(fg_color)
-            .build();
+        let header_text_style = u8g2_fonts::U8g2TextStyle::new(
+            u8g2_fonts::fonts::u8g2_font_helvR08_te,
+            bg_color
+        );
 
         use alloc::format;
         use alloc::string::String;
         
         let batt_str = format!("{}%", self.battery_percent);
-        let text_width = batt_str.len() as i32 * 8;
+        let text_width = {
+            use embedded_graphics::text::renderer::TextRenderer;
+            header_text_style.measure_string(&batt_str, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+        };
         
         // Calculate max chars for title to avoid overlap
         // 250 (screen) - 4 (left margin) - 8 (gap) - text_width - 4 (right margin)
         let max_title_px = 250 - 4 - 8 - text_width - 4;
-        let max_chars = (max_title_px / 8) as usize;
         
-        let mut display_title: String;
-        if self.title.chars().count() > max_chars {
-            if max_chars > 3 {
-                display_title = self.title.chars().take(max_chars - 3).collect();
-                display_title.push_str("...");
-            } else {
-                display_title = self.title.chars().take(max_chars).collect();
+        let mut display_title = String::new();
+        let mut current_width = 0;
+        let ellipsis_width = {
+            use embedded_graphics::text::renderer::TextRenderer;
+            header_text_style.measure_string("...", Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+        };
+        let mut fits = true;
+        
+        for c in self.title.chars() {
+            let mut s = [0; 4];
+            let c_str = c.encode_utf8(&mut s);
+            let cw = {
+                use embedded_graphics::text::renderer::TextRenderer;
+                header_text_style.measure_string(c_str, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+            };
+            if current_width + cw > max_title_px {
+                fits = false;
+                break;
             }
-        } else {
-            display_title = self.title.into();
+            current_width += cw;
+            display_title.push(c);
+        }
+        
+        if !fits {
+            // Trim to fit ellipsis
+            while !display_title.is_empty() {
+                if current_width + ellipsis_width <= max_title_px {
+                    break;
+                }
+                let c = display_title.pop().unwrap();
+                let mut s = [0; 4];
+                let cw = {
+                    use embedded_graphics::text::renderer::TextRenderer;
+                    header_text_style.measure_string(c.encode_utf8(&mut s), Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+                };
+                current_width -= cw;
+            }
+            display_title.push_str("...");
         }
 
         // Left align title
-        Text::new(&display_title, Point::new(4, 11), header_text_style).draw(display)?;
+        Text::new(&display_title, Point::new(4, 12), header_text_style.clone()).draw(display)?;
         
         // Right align battery
-        Text::new(&batt_str, Point::new(250 - text_width - 4, 11), header_text_style).draw(display)?;
+        Text::new(&batt_str, Point::new(250 - text_width - 4, 12), header_text_style.clone()).draw(display)?;
 
         Ok(())
     }

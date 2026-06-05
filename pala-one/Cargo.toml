@@ -18,11 +18,11 @@ esp-backtrace = { version = "*", features = [
     "panic-handler",
     "println",
 ] }
-esp-println = { version = "*", features = ["esp32s3", "log-04"] }
+esp-println = { version = "*", default-features = false, features = ["esp32s3", "log-04", "uart"] }
 esp-bootloader-esp-idf = { version = "*", features = ["esp32s3", "log-04"] }
 heltec-wireless-paper = { path = "../boards/heltec-wireless-paper" }
 embedded-graphics = { version = "*" }
-profont = "0.7.0"
+u8g2-fonts = { version = "0.8.0", features = ["embedded_graphics_textstyle"] }
 embedded-text = "0.7.3"
 esp-storage = { version = "0.3", features = ["esp32s3", "nor-flash"] }
 littlefs2 = "0.7.1"

@@ -1,12 +1,10 @@
 use embedded_graphics::{
     pixelcolor::BinaryColor,
     prelude::*,
-    primitives::{PrimitiveStyle, Rectangle},
     text::Text,
 };
 use heltec_wireless_paper::HeltecDisplay;
-use profont::{PROFONT_12_POINT, PROFONT_18_POINT};
-use alloc::string::String;
+use u8g2_fonts::{fonts, U8g2TextStyle};
 use alloc::format;
 
 use super::Screen;
@@ -33,27 +31,18 @@ impl Screen for StatisticsScreen {
         
         display.clear_buffer(bg_color);
 
-        let heading_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
-            .font(&PROFONT_18_POINT)
-            .text_color(fg_color)
-            .background_color(bg_color)
-            .build();
+        let heading_style = U8g2TextStyle::new(fonts::u8g2_font_helvB14_te, fg_color);
+        let body_style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
 
-        let body_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
-            .font(&PROFONT_12_POINT)
-            .text_color(fg_color)
-            .background_color(bg_color)
-            .build();
-
-        let mut y = 40;
-        Text::new(&format!("Lifetime Pages Read:"), Point::new(10, y), heading_style).draw(display)?;
+        let mut y = 50; // baseline
+        Text::new(&format!("Lifetime Pages Read:"), Point::new(10, y), heading_style.clone()).draw(display)?;
         y += 20;
-        Text::new(&format!("{}", self.stats.pages_read), Point::new(10, y), body_style).draw(display)?;
+        Text::new(&format!("{}", self.stats.pages_read), Point::new(10, y), body_style.clone()).draw(display)?;
         
         y += 30;
-        Text::new(&format!("Total Button Presses:"), Point::new(10, y), heading_style).draw(display)?;
+        Text::new(&format!("Total Button Presses:"), Point::new(10, y), heading_style.clone()).draw(display)?;
         y += 20;
-        Text::new(&format!("{}", self.stats.button_presses), Point::new(10, y), body_style).draw(display)?;
+        Text::new(&format!("{}", self.stats.button_presses), Point::new(10, y), body_style.clone()).draw(display)?;
 
         Ok(())
     }

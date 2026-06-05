@@ -5,7 +5,7 @@ pub mod http;
 use esp_radio::wifi::{
     ap::AccessPointConfig, Config as WifiConfig, WifiController,
 };
-use smoltcp::iface::{Config, Interface, SocketSet, SocketStorage};
+use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{IpCidr, Ipv4Address, Ipv4Cidr, HardwareAddress};

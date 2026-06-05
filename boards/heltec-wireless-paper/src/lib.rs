@@ -244,6 +244,9 @@ pub struct HeltecWirelessPaper<'d> {
     pub battery_adc: esp_hal::peripherals::GPIO20<'d>,
     pub battery_ctrl: Output<'d>,
     pub vext: Output<'d>,
+    pub uart0: esp_hal::peripherals::UART0<'d>,
+    pub tx_pin: esp_hal::peripherals::GPIO43<'d>,
+    pub rx_pin: esp_hal::peripherals::GPIO44<'d>,
 }
 
 impl<'d> HeltecWirelessPaper<'d> {
@@ -334,6 +337,9 @@ impl<'d> HeltecWirelessPaper<'d> {
             battery_adc,
             battery_ctrl,
             vext,
+            uart0: peripherals.UART0,
+            tx_pin: peripherals.GPIO43,
+            rx_pin: peripherals.GPIO44,
         }
     }
 }

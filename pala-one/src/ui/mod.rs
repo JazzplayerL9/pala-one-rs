@@ -1,4 +1,3 @@
-use crate::input::ButtonEvent;
 use heltec_wireless_paper::HeltecDisplay;
 use alloc::string::String;
 
@@ -10,6 +9,7 @@ pub mod statusbar;
 pub mod settings;
 pub mod statistics;
 pub mod sleep_icon;
+pub mod about;
 
 pub trait Screen {
     /// Return the title of the screen to be displayed in the status bar
@@ -30,4 +30,5 @@ pub enum ScreenType {
     Upload,
     Settings,
     Statistics,
+    About,
 }

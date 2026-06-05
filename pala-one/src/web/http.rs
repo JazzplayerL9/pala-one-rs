@@ -80,7 +80,7 @@ impl HttpServer {
                             
                             let mut book_list = String::new();
                             // Read directory and populate book list
-                            if let Ok(dir) = fs.read_dir_and_then(
+                            if let Ok(_dir) = fs.read_dir_and_then(
                                 littlefs2::path::Path::from_str_with_nul("/\0").unwrap(),
                                 |dir| {
                                     for entry in dir {
@@ -314,7 +314,7 @@ impl HttpServer {
                     let chunk = &INDEX_HTML.as_bytes()[*offset..end_idx];
                     if chunk.is_empty() {
                         let mut book_list = String::new();
-                        if let Ok(dir) = fs.read_dir_and_then(
+                        if let Ok(_dir) = fs.read_dir_and_then(
                             littlefs2::path::Path::from_str_with_nul("/\0").unwrap(),
                             |dir| {
                                 for entry in dir {
@@ -340,7 +340,7 @@ impl HttpServer {
                             *offset += written;
                             if *offset >= end_idx {
                                 let mut book_list = String::new();
-                                if let Ok(dir) = fs.read_dir_and_then(
+                                if let Ok(_dir) = fs.read_dir_and_then(
                                     littlefs2::path::Path::from_str_with_nul("/\0").unwrap(),
                                     |dir| {
                                         for entry in dir {

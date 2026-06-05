@@ -1,0 +1,61 @@
+use embedded_graphics::{
+    pixelcolor::BinaryColor,
+    prelude::*,
+    text::Text,
+};
+use heltec_wireless_paper::HeltecDisplay;
+use u8g2_fonts::{fonts, U8g2TextStyle};
+
+use super::{Screen, ScreenType};
+use crate::input::ButtonEvent;
+
+pub struct AboutScreen {}
+
+impl AboutScreen {
+    pub fn new() -> Self {
+        Self {}
+    }
+
+}
+
+impl Screen for AboutScreen {
+    fn title(&self) -> &str {
+        "About"
+    }
+
+    fn draw(&mut self, display: &mut HeltecDisplay, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, settings: &crate::settings::DeviceSettings) -> Result<(), core::convert::Infallible> {
+        let bg_color = if settings.dark_mode { BinaryColor::On } else { BinaryColor::Off };
+        let fg_color = if settings.dark_mode { BinaryColor::Off } else { BinaryColor::On };
+        
+        display.clear_buffer(bg_color);
+
+        let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
+        let bold_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
+
+        let mut y = 30;
+        let line_height = 18;
+
+        let _ = Text::new("Pala One Firmware v0.1.0", Point::new(4, y), bold_style.clone()).draw(display);
+        y += line_height + 4;
+
+        let gestures = [
+            "Short press: Next / Scroll",
+            "Double press: Select / Toggle",
+            "Triple press: Go to Library",
+        ];
+
+        for gesture in gestures.iter() {
+            let _ = Text::new(gesture, Point::new(4, y), style.clone()).draw(display);
+            y += line_height;
+        }
+
+        Ok(())
+    }
+
+    fn on_button(&mut self, event: crate::input::ButtonEvent, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> Option<ScreenType> {
+        if event != ButtonEvent::None {
+            return Some(ScreenType::Library);
+        }
+        None
+    }
+}

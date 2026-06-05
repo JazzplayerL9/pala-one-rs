@@ -2,11 +2,10 @@ use crate::settings::DeviceSettings;
 use embedded_graphics::{
     pixelcolor::BinaryColor,
     prelude::*,
-    primitives::{PrimitiveStyle, Rectangle},
     text::Text,
 };
 use heltec_wireless_paper::HeltecDisplay;
-use profont::PROFONT_12_POINT;
+use u8g2_fonts::{fonts, U8g2TextStyle};
 use alloc::string::String;
 use alloc::format;
 
@@ -36,7 +35,7 @@ impl SettingsScreen {
     pub fn handle_double_press(&mut self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
         match self.cursor {
             0 => {
-                self.settings.font_size = (self.settings.font_size + 1) % 3;
+                self.settings.font_size = (self.settings.font_size + 1) % 4;
             }
             1 => {
                 self.settings.dark_mode = !self.settings.dark_mode;
@@ -66,22 +65,14 @@ impl Screen for SettingsScreen {
         
         display.clear_buffer(bg_color);
 
-        let item_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
-            .font(&PROFONT_12_POINT)
-            .text_color(fg_color)
-            .background_color(bg_color)
-            .build();
-
-        let selected_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
-            .font(&PROFONT_12_POINT)
-            .text_color(bg_color)
-            .background_color(fg_color)
-            .build();
+        let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
+        let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
 
         let font_str = match self.settings.font_size {
-            0 => "Small",
-            1 => "Medium",
-            _ => "Large",
+            0 => "8pt",
+            1 => "10pt",
+            2 => "12pt",
+            _ => "14pt",
         };
         let font_text = format!("Font Size: {}", font_str);
 
@@ -107,18 +98,17 @@ impl Screen for SettingsScreen {
             sleep_text,
         ];
 
-        let mut y = 28;
+        let mut y = 40; // baseline
         for (i, item) in items.iter().enumerate() {
-            let style = if i == self.cursor { selected_style } else { item_style };
-            
-            if i == self.cursor {
-                Rectangle::new(Point::new(0, y - 10), Size::new(250, 14))
-                    .into_styled(PrimitiveStyle::with_fill(fg_color))
-                    .draw(display)?;
+            let is_selected = i == self.cursor;
+
+            if is_selected {
+                Text::new(">", Point::new(4, y), selected_style.clone()).draw(display)?;
+                Text::new(&item, Point::new(14, y), selected_style.clone()).draw(display)?;
+            } else {
+                Text::new(&item, Point::new(14, y), style.clone()).draw(display)?;
             }
-            
-            Text::new(&item, Point::new(10, y), style).draw(display)?;
-            y += 18;
+            y += 20;
         }
 
         Ok(())

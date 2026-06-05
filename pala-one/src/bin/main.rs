@@ -11,7 +11,6 @@ use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::main;
 use esp_hal::time::{Duration, Instant};
-use alloc::format;
 use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
 use log::info;
 
@@ -32,7 +31,7 @@ fn draw_screensaver(display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesys
         let mut buf = [0u8; 3904];
         if file.read(&mut buf).unwrap_or(0) == 3904 {
             for b in buf.iter_mut() {
-                *b = b.reverse_bits();
+                *b = !b.reverse_bits();
             }
             let raw_img = embedded_graphics::image::ImageRawLE::new(&buf, 250);
             let _ = embedded_graphics::image::Image::new(&raw_img, embedded_graphics::geometry::Point::zero()).draw(display);
@@ -44,7 +43,7 @@ fn draw_screensaver(display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesys
     if !drawn_custom {
         let mut buf = pala_one::ui::sleep_icon::SLEEP_ICON;
         for b in buf.iter_mut() {
-            *b = b.reverse_bits();
+            *b = !b.reverse_bits();
         }
         let raw_img = embedded_graphics::image::ImageRawLE::new(&buf, 250);
         let _ = embedded_graphics::image::Image::new(&raw_img, embedded_graphics::geometry::Point::zero()).draw(display);
@@ -67,6 +66,7 @@ enum ActiveScreen {
     Upload(UploadScreen),
     Settings(pala_one::ui::settings::SettingsScreen),
     Statistics(pala_one::ui::statistics::StatisticsScreen),
+    About(pala_one::ui::about::AboutScreen),
 }
 
 impl Screen for ActiveScreen {
@@ -78,6 +78,7 @@ impl Screen for ActiveScreen {
             ActiveScreen::Upload(screen) => screen.draw(display, fs, settings),
             ActiveScreen::Settings(screen) => screen.draw(display, fs, settings),
             ActiveScreen::Statistics(screen) => screen.draw(display, fs, settings),
+            ActiveScreen::About(screen) => screen.draw(display, fs, settings),
         }
     }
 
@@ -89,6 +90,7 @@ impl Screen for ActiveScreen {
             ActiveScreen::Upload(screen) => screen.title(),
             ActiveScreen::Settings(screen) => screen.title(),
             ActiveScreen::Statistics(screen) => screen.title(),
+            ActiveScreen::About(screen) => screen.title(),
         }
     }
 
@@ -100,6 +102,7 @@ impl Screen for ActiveScreen {
             ActiveScreen::Upload(s) => s.on_button(event, fs, stats),
             ActiveScreen::Settings(s) => s.on_button(event, fs, stats),
             ActiveScreen::Statistics(s) => s.on_button(event, fs, stats),
+            ActiveScreen::About(s) => s.on_button(event, fs, stats),
         }
     }
 }
@@ -107,37 +110,31 @@ impl Screen for ActiveScreen {
 #[allow(clippy::large_stack_frames)]
 #[main]
 fn main() -> ! {
-    esp_println::logger::init_logger_from_env();
-    info!("Starting Pala One firmware...");
-
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    esp_println::logger::init_logger_from_env();
+    log::info!("Logger initialized!");
     esp_alloc::heap_allocator!(size: 200 * 1024);
 
     let mut board = HeltecWirelessPaper::new(peripherals);
     
     // Mount the internal filesystem
-    info!("Mounting internal SPIFFS/LittleFS partition...");
     let mut storage = PalaStorage::new();
     let mut alloc = Allocation::new();
     let mut fs = match Filesystem::mount(&mut alloc, &mut storage) {
         Ok(fs) => {
-            info!("Successfully mounted internal LittleFS filesystem!");
             fs
         }
-        Err(e) => {
-            info!("Failed to mount filesystem. Formatting... (Error: {:?})", e);
+        Err(_e) => {
             Filesystem::format(&mut storage).expect("Failed to format filesystem");
             Filesystem::mount(&mut alloc, &mut storage).expect("Failed to mount after formatting")
         }
     };
-    info!("LittleFS is ready.");
 
-    let mut global_settings = pala_one::settings::DeviceSettings::load(&mut fs);
+    let _global_settings = pala_one::settings::DeviceSettings::load(&mut fs);
     let timg0 = esp_hal::timer::timg::TimerGroup::new(unsafe { esp_hal::peripherals::TIMG0::steal() });
     let software_interrupt = esp_hal::interrupt::software::SoftwareInterruptControl::new(unsafe { esp_hal::peripherals::SW_INTERRUPT::steal() });
     esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
-    
     let mut web_manager: Option<pala_one::web::WebManager> = None;
 
     let mut global_settings = pala_one::settings::DeviceSettings::load(&fs);
@@ -148,17 +145,23 @@ fn main() -> ! {
     let mut needs_redraw = true;
 
     // Initialize ADC
+    info!("Initializing ADC...");
     let mut adc_config = AdcConfig::new();
     let mut battery_pin = adc_config.enable_pin(board.battery_adc, Attenuation::_11dB);
     let mut adc = Adc::new(board.adc2, adc_config);
 
+    info!("Clearing display buffer...");
     // Initial clear
     board.display.clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
+    
+    info!("Refreshing display (this might take a second)...");
     board.display.refresh().unwrap();
+
+
+
 
     let start_time = Instant::now();
     let mut last_activity_time = Instant::now();
-
     loop {
         // Poll WiFi / Web Server only if we are on the Upload Screen
         if let Some(wm) = &mut web_manager {
@@ -183,16 +186,23 @@ fn main() -> ! {
                     board.display.clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
                     draw_screensaver(&mut board.display, &mut fs);
                     
-                    // Draw "LOCKED" badge in the corner
-                    let style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
-                        .font(&profont::PROFONT_12_POINT)
-                        .text_color(embedded_graphics::pixelcolor::BinaryColor::Off)
-                        .background_color(embedded_graphics::pixelcolor::BinaryColor::On)
-                        .build();
+                    let style = u8g2_fonts::U8g2TextStyle::new(
+                        u8g2_fonts::fonts::u8g2_font_helvR12_te,
+                        embedded_graphics::pixelcolor::BinaryColor::Off
+                    );
+                    
+                    // We also need to draw a background rect because U8g2TextStyle doesn't support background colors out of the box in the same way, but it's fine for now, we'll draw text normally or we can just let it render transparently on the cleared screen.
+                    // Wait, the screensaver was drawn right before this, so we need a background!
+                    embedded_graphics::primitives::Rectangle::new(
+                        embedded_graphics::geometry::Point::new(176, 0),
+                        embedded_graphics::geometry::Size::new(74, 16)
+                    ).into_styled(embedded_graphics::primitives::PrimitiveStyle::with_fill(embedded_graphics::pixelcolor::BinaryColor::On))
+                    .draw(&mut board.display).unwrap();
+
                     embedded_graphics::text::Text::new(
-                        " LOCKED ",
-                        embedded_graphics::geometry::Point::new(180, 10),
-                        style,
+                        "LOCKED",
+                        embedded_graphics::geometry::Point::new(180, 13), // Centered inside the rect
+                        style.clone(),
                     ).draw(&mut board.display).unwrap();
                     
                     board.display.refresh().unwrap();
@@ -235,6 +245,9 @@ fn main() -> ! {
                     }
                     ScreenType::Statistics => {
                         ActiveScreen::Statistics(pala_one::ui::statistics::StatisticsScreen::new(global_stats))
+                    }
+                    ScreenType::About => {
+                        ActiveScreen::About(pala_one::ui::about::AboutScreen::new())
                     }
                 };
             }

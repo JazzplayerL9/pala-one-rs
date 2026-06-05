@@ -3,11 +3,10 @@ use crate::input::ButtonEvent;
 use embedded_graphics::{
     pixelcolor::BinaryColor,
     prelude::*,
-    primitives::{PrimitiveStyle, Rectangle},
     text::Text,
 };
 use heltec_wireless_paper::HeltecDisplay;
-use profont::{PROFONT_12_POINT, PROFONT_18_POINT};
+use u8g2_fonts::{fonts, U8g2TextStyle};
 
 pub struct UploadScreen {}
 
@@ -27,22 +26,13 @@ impl Screen for UploadScreen {
         let fg_color = if settings.dark_mode { BinaryColor::Off } else { BinaryColor::On };
         display.clear_buffer(bg_color);
 
-        let title_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
-            .font(&PROFONT_18_POINT)
-            .text_color(fg_color)
-            .background_color(bg_color)
-            .build();
+        let title_style = U8g2TextStyle::new(fonts::u8g2_font_helvB14_te, fg_color);
+        let body_style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
 
-        let body_style = embedded_graphics::mono_font::MonoTextStyleBuilder::new()
-            .font(&PROFONT_12_POINT)
-            .text_color(fg_color)
-            .background_color(bg_color)
-            .build();
-
-        Text::new("WiFi Active", Point::new(10, 40), title_style).draw(display)?;
-        Text::new("Network: Pala-One", Point::new(10, 60), body_style).draw(display)?;
-        Text::new("Password: (None)", Point::new(10, 75), body_style).draw(display)?;
-        Text::new("Open http://192.168.71.1/", Point::new(10, 100), body_style).draw(display)?;
+        Text::new("WiFi Active", Point::new(10, 40), title_style.clone()).draw(display)?;
+        Text::new("Network: Pala-One", Point::new(10, 60), body_style.clone()).draw(display)?;
+        Text::new("Password: (None)", Point::new(10, 80), body_style.clone()).draw(display)?;
+        Text::new("Open http://192.168.71.1/", Point::new(10, 100), body_style.clone()).draw(display)?;
 
         Ok(())
     }
