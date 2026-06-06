@@ -104,7 +104,7 @@ impl Screen for ReaderScreen {
             Err(e) => core::str::from_utf8(&text_buf[..e.valid_up_to()]).unwrap_or(""),
         };
 
-        let mut final_bytes_consumed = 0;
+        let final_bytes_consumed;
 
         macro_rules! draw_with_font {
             ($font:expr) => {

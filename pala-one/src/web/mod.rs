@@ -13,7 +13,7 @@ use smoltcp::wire::{IpCidr, Ipv4Address, Ipv4Cidr, HardwareAddress};
 pub struct WebManager<'a> {
     iface: Interface,
     device: esp_radio::wifi::Interface<'a>,
-    controller: WifiController<'a>,
+    _controller: WifiController<'a>,
     sockets: SocketSet<'a>,
     dhcp: dhcp::DhcpServer,
     http: http::HttpServer,
@@ -58,7 +58,7 @@ impl<'a> WebManager<'a> {
         Ok(Self {
             iface,
             device: wifi_interface,
-            controller,
+            _controller: controller,
             sockets,
             dhcp,
             http,
@@ -91,7 +91,7 @@ impl<'a, 'd> smoltcp::phy::Device for SmoltcpDevice<'a, 'd> {
     }
     
     fn transmit(&mut self, _timestamp: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
-        self.interface.transmit().map(|tx| TxWrapper(tx))
+        self.interface.transmit().map(TxWrapper)
     }
     
     fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {

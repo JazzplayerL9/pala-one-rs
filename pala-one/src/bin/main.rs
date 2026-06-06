@@ -26,9 +26,8 @@ use embedded_graphics::prelude::*;
 
 fn draw_screensaver(display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>) {
     let mut drawn_custom = false;
-    if let Ok(_) = fs.open_file_and_then(littlefs2::path!("/sleep.bin"), |file| {
-        use littlefs2::io::Read;
-        let mut buf = [0u8; 3904];
+    let _ = fs.open_file_and_then(littlefs2::path!("/sleep.bin"), |file| {
+        let mut buf = alloc::vec![0u8; 3904];
         if file.read(&mut buf).unwrap_or(0) == 3904 {
             for b in buf.iter_mut() {
                 *b = !b.reverse_bits();
@@ -38,10 +37,10 @@ fn draw_screensaver(display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesys
             drawn_custom = true;
         }
         Ok(())
-    }) {}
+    });
     
     if !drawn_custom {
-        let mut buf = pala_one::ui::sleep_icon::SLEEP_ICON;
+        let mut buf = alloc::vec::Vec::from(pala_one::ui::sleep_icon::SLEEP_ICON);
         for b in buf.iter_mut() {
             *b = !b.reverse_bits();
         }
@@ -116,7 +115,7 @@ fn main() -> ! {
     log::info!("Logger initialized!");
     esp_alloc::heap_allocator!(size: 200 * 1024);
 
-    let mut board = HeltecWirelessPaper::new(peripherals);
+    let mut board = HeltecWirelessPaper::new(peripherals, heltec_wireless_paper::BoardRevision::V1_1);
     
     // Mount the internal filesystem
     let mut storage = PalaStorage::new();
@@ -131,7 +130,7 @@ fn main() -> ! {
         }
     };
 
-    let _global_settings = pala_one::settings::DeviceSettings::load(&mut fs);
+    let _global_settings = pala_one::settings::DeviceSettings::load(&fs);
     let timg0 = esp_hal::timer::timg::TimerGroup::new(unsafe { esp_hal::peripherals::TIMG0::steal() });
     let software_interrupt = esp_hal::interrupt::software::SoftwareInterruptControl::new(unsafe { esp_hal::peripherals::SW_INTERRUPT::steal() });
     esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
@@ -165,7 +164,7 @@ fn main() -> ! {
     loop {
         // Poll WiFi / Web Server only if we are on the Upload Screen
         if let Some(wm) = &mut web_manager {
-            wm.poll(start_time.elapsed().as_millis().into(), &mut fs);
+            wm.poll(start_time.elapsed().as_millis(), &mut fs);
         }
 
         // Read button (pull-up means LOW is pressed)
@@ -287,7 +286,7 @@ fn main() -> ! {
         while delay_start.elapsed() < Duration::from_millis(10) {
             // Keep polling wifi while waiting
             if let Some(wm) = &mut web_manager {
-                wm.poll(start_time.elapsed().as_millis().into(), &mut fs);
+                wm.poll(start_time.elapsed().as_millis(), &mut fs);
             }
         }
         
@@ -299,7 +298,7 @@ fn main() -> ! {
         
         if allow_sleep && global_settings.sleep_timeout > 0 {
             let timeout_ms = (global_settings.sleep_timeout as u64) * 60 * 1000;
-            if last_activity_time.elapsed().as_millis() as u64 > timeout_ms {
+            if last_activity_time.elapsed().as_millis() > timeout_ms {
                 let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
                 let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
                 let wakeup = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(&mut pins, esp_hal::rtc_cntl::sleep::WakeupLevel::Low);

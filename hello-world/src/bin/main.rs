@@ -41,7 +41,7 @@ fn main() -> ! {
 
     esp_alloc::heap_allocator!(size: 73744);
 
-    let mut board = HeltecWirelessPaper::new(peripherals);
+    let mut board = HeltecWirelessPaper::new(peripherals, heltec_wireless_paper::BoardRevision::V1_1);
 
     info!("Drawing to screen buffer...");
     // Clear screen buffer to white
