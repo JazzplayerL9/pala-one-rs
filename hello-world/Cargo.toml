@@ -18,11 +18,10 @@ esp-backtrace = { version = "*", features = [
   "panic-handler",
   "println",
 ] }
-esp-println = { version = "*", features = ["esp32s3", "log-04"] }
+esp-println = { version = "*", default-features = false, features = ["esp32s3", "log-04", "uart"] }
 esp-bootloader-esp-idf = { version = "*", features = ["esp32s3", "log-04"] }
 heltec-wireless-paper = { path = "../boards/heltec-wireless-paper" }
 embedded-graphics = { version = "*" }
 
 
-[build-dependencies]
-esp-build = "0.3.0"
+

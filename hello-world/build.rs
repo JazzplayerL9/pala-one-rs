@@ -1,5 +1,5 @@
 fn main() {
-    esp_build::build();
+    println!("cargo:rustc-link-arg=-Tlinkall.x");
 }
 
 
