@@ -71,8 +71,17 @@ impl<'d> HeltecDisplay<'d> {
     }
 
     pub fn wait_until_idle(&self) {
-        while self.busy.is_high() {
-            // Spin wait
+        match self.revision {
+            BoardRevision::V1_1 => {
+                while self.busy.is_low() {
+                    // Spin wait
+                }
+            }
+            BoardRevision::V1_2 => {
+                while self.busy.is_high() {
+                    // Spin wait
+                }
+            }
         }
     }
 
@@ -81,20 +90,18 @@ impl<'d> HeltecDisplay<'d> {
 
         match self.revision {
             BoardRevision::V1_1 => {
+                self.send_command(0x00)?; // Panel Setting
+                self.send_data(&[0b11 << 6 | 1 << 4 | 1 << 3 | 1 << 2 | 1 << 1 | 1])?;
+                self.send_command(0x50)?; // VCOM & Data Interval
+                self.send_data(&[0b10 << 6 | 0b11 << 4 | 0b0111])?;
+            }
+            BoardRevision::V1_2 => {
                 // configFull
                 self.send_command(0x37)?;
                 self.send_data(&[0x00, 0x80, 0x03, 0x0E])?;
 
                 self.send_command(0x3C)?;
                 self.send_data(&[0x01])?;
-            }
-            BoardRevision::V1_2 => {
-                // Command sequence for V1.2 display (often JD79656 / UC8151D)
-                // Note: Using standard SSD1680 / common initialization as fallback
-                self.send_command(0x00)?; // Panel Setting
-                self.send_data(&[0x1F])?; // LUT from OTP, KW mode, UD, SHL
-                self.send_command(0x50)?; // VCOM & Data Interval
-                self.send_data(&[0x97])?;
             }
         }
 
@@ -134,6 +141,22 @@ impl<'d> HeltecDisplay<'d> {
 
         match self.revision {
             BoardRevision::V1_1 => {
+                self.send_command(0x13)?; // Write "RED / NEW" memory
+                self.send_data(&out_buf)?;
+
+                if !fast {
+                    self.send_command(0x10)?; // Write "BLACK / OLD" memory
+                    self.send_data(&out_buf)?;
+                }
+                
+                // Activate
+                self.send_command(0x04)?;
+                self.wait_until_idle();
+                self.send_command(0x12)?;
+                self.wait_until_idle();
+                self.send_command(0x02)?;
+            }
+            BoardRevision::V1_2 => {
                 // Configure waveforms
                 if fast {
                     self.send_command(0x37)?;
@@ -205,14 +228,6 @@ impl<'d> HeltecDisplay<'d> {
                     self.send_command(0x7F)?;
                     self.wait_until_idle();
                 }
-            }
-            BoardRevision::V1_2 => {
-                // V1.2 image transmission (usually 0x10 and 0x13, or 0x24/0x26 for UC8151D)
-                // Sending to primary black/white buffer
-                self.send_command(0x13)?; // Or 0x24 depending on controller
-                self.send_data(&out_buf)?;
-                self.send_command(0x12)?; // Refresh display
-                self.wait_until_idle();
             }
         }
 

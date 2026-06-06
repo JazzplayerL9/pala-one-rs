@@ -303,15 +303,14 @@ impl Screen for ReaderScreen {
     fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, stats: &mut crate::statistics::Statistics) -> Option<super::ScreenType> {
         let mut changed = false;
         match event {
-            crate::input::ButtonEvent::ShortPress => {
-                if self.current_page_bytes > 0 {
-                    stats.pages_read += 1;
-                    stats.save(fs);
-                    self.page_history.push(self.page_offset);
-                    self.page_offset += self.current_page_bytes;
-                    changed = true;
-                }
+            crate::input::ButtonEvent::ShortPress if self.current_page_bytes > 0 => {
+                stats.pages_read += 1;
+                stats.save(fs);
+                self.page_history.push(self.page_offset);
+                self.page_offset += self.current_page_bytes;
+                changed = true;
             }
+            crate::input::ButtonEvent::ShortPress => {}
             ButtonEvent::DoublePress => {
                 if let Some(prev_offset) = self.page_history.pop() {
                     self.page_offset = prev_offset;

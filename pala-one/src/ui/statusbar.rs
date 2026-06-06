@@ -44,7 +44,7 @@ impl<'a> StatusBar<'a> {
         let mut current_width = 0;
         let ellipsis_width = {
             use embedded_graphics::text::renderer::TextRenderer;
-            header_text_style.measure_string("...", Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+            header_text_style.measure_string("...", Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x
         };
         let mut fits = true;
         
@@ -53,7 +53,7 @@ impl<'a> StatusBar<'a> {
             let c_str = c.encode_utf8(&mut s);
             let cw = {
                 use embedded_graphics::text::renderer::TextRenderer;
-                header_text_style.measure_string(c_str, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+                header_text_style.measure_string(c_str, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x
             };
             if current_width + cw > max_title_px {
                 fits = false;
@@ -73,7 +73,7 @@ impl<'a> StatusBar<'a> {
                 let mut s = [0; 4];
                 let cw = {
                     use embedded_graphics::text::renderer::TextRenderer;
-                    header_text_style.measure_string(c.encode_utf8(&mut s), Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
+                    header_text_style.measure_string(c.encode_utf8(&mut s), Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x
                 };
                 current_width -= cw;
             }
