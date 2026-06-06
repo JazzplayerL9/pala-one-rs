@@ -10,7 +10,7 @@
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::main;
-use esp_hal::time::{Duration, Instant};
+// unused imports removed
 use log::info;
 
 extern crate alloc;
@@ -71,11 +71,16 @@ fn main() -> ! {
     info!("Updating and displaying frame on E-ink screen...");
     board.display.refresh().unwrap();
 
-    info!("Display refresh done! Entering idle loop.");
+    info!("Display refresh done! Preparing for deep sleep.");
+    board.prepare_for_sleep();
 
-    loop {
-        info!("Ping!");
-        let delay_start = Instant::now();
-        while delay_start.elapsed() < Duration::from_millis(5000) {}
-    }
+    let lpwr = unsafe { esp_hal::peripherals::LPWR::steal() };
+    let mut rtc = esp_hal::rtc_cntl::Rtc::new(lpwr);
+    
+    let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
+    let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
+    let wakeup = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(&mut pins, esp_hal::rtc_cntl::sleep::WakeupLevel::Low);
+
+    info!("Entering deep sleep. Press PRG button to wake up.");
+    rtc.sleep_deep(&[&wakeup]);
 }

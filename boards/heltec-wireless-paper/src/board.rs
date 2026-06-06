@@ -19,8 +19,8 @@ pub enum BoardRevision {
 pub struct HeltecWirelessPaper<'d> {
     pub display: HeltecDisplay<'d>,
     pub button: Input<'d>,
-    pub adc2: esp_hal::peripherals::ADC2<'d>,
-    pub battery_adc: esp_hal::peripherals::GPIO20<'d>,
+    pub adc2: Option<esp_hal::peripherals::ADC2<'d>>,
+    pub battery_adc: Option<esp_hal::peripherals::GPIO20<'d>>,
     pub battery_ctrl: Output<'d>,
     pub vext: Output<'d>,
     pub uart0: esp_hal::peripherals::UART0<'d>,
@@ -150,8 +150,8 @@ impl<'d> HeltecWirelessPaper<'d> {
         Self {
             display,
             button,
-            adc2,
-            battery_adc,
+            adc2: Some(adc2),
+            battery_adc: Some(battery_adc),
             battery_ctrl,
             vext,
             uart0: peripherals.UART0,
