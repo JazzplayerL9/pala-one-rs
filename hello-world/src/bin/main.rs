@@ -43,6 +43,15 @@ fn main() -> ! {
 
     let mut board = HeltecWirelessPaper::new(peripherals, heltec_wireless_paper::BoardRevision::V1_1);
 
+    info!("Blinking onboard LED...");
+    let delay = esp_hal::delay::Delay::new();
+    for _ in 0..3 {
+        board.led.set_high();
+        delay.delay_millis(100);
+        board.led.set_low();
+        delay.delay_millis(100);
+    }
+
     info!("Drawing to screen buffer...");
     // Clear screen buffer to white
     board.display.clear_buffer(BinaryColor::Off);

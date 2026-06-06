@@ -35,6 +35,9 @@ pub struct HeltecWirelessPaper<'d> {
     pub lora_busy: Input<'d>,
     pub lora_dio1: Input<'d>,
     
+    // Onboard LED
+    pub led: Output<'d>,
+    
     pub revision: BoardRevision,
 }
 
@@ -133,10 +136,15 @@ impl<'d> HeltecWirelessPaper<'d> {
             InputConfig::default().with_pull(Pull::None),
         );
 
-        info!("BSP: Initializing buttons and battery reader...");
+        info!("BSP: Initializing buttons, LED, and battery reader...");
         let button = Input::new(
             peripherals.GPIO0,
             InputConfig::default().with_pull(Pull::Up),
+        );
+        let led = Output::new(
+            peripherals.GPIO18,
+            Level::Low,
+            OutputConfig::default(),
         );
         let battery_adc = peripherals.GPIO20;
         let adc2 = peripherals.ADC2;
@@ -162,6 +170,7 @@ impl<'d> HeltecWirelessPaper<'d> {
             lora_rst,
             lora_busy,
             lora_dio1,
+            led,
             revision,
         }
     }

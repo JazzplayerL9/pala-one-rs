@@ -179,7 +179,11 @@ fn main() -> ! {
         .clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
 
     info!("Refreshing display (this might take a second)...");
+    
+    // Blink LED during the slow display refresh!
+    board.led.set_high();
     board.display.refresh().unwrap();
+    board.led.set_low();
 
     let start_time = Instant::now();
     let mut last_activity_time = Instant::now();
@@ -197,6 +201,12 @@ fn main() -> ! {
             last_activity_time = Instant::now();
             global_stats.button_presses += 1;
             info!("Button Event: {:?}", event);
+            
+            // Pulse LED to acknowledge button press
+            board.led.set_high();
+            let delay = esp_hal::delay::Delay::new();
+            delay.delay_millis(20);
+            board.led.set_low();
 
             if event == ButtonEvent::LongPress {
                 global_settings.is_locked = !global_settings.is_locked;
