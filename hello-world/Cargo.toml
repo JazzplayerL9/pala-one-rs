@@ -24,5 +24,4 @@ heltec-wireless-paper = { path = "../boards/heltec-wireless-paper" }
 embedded-graphics = { version = "*" }
 
 
-[build-dependencies]
-esp-build = "0.3.0"
+

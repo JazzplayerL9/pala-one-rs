@@ -35,12 +35,12 @@ impl Screen for StatisticsScreen {
         let body_style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
 
         let mut y = 50; // baseline
-        Text::new(&format!("Lifetime Pages Read:"), Point::new(10, y), heading_style.clone()).draw(display)?;
+        Text::new("Lifetime Pages Read:", Point::new(10, y), heading_style.clone()).draw(display)?;
         y += 20;
         Text::new(&format!("{}", self.stats.pages_read), Point::new(10, y), body_style.clone()).draw(display)?;
         
         y += 30;
-        Text::new(&format!("Total Button Presses:"), Point::new(10, y), heading_style.clone()).draw(display)?;
+        Text::new("Total Button Presses:", Point::new(10, y), heading_style.clone()).draw(display)?;
         y += 20;
         Text::new(&format!("{}", self.stats.button_presses), Point::new(10, y), body_style.clone()).draw(display)?;
 

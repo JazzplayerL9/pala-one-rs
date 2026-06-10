@@ -2,6 +2,7 @@ extern crate alloc;
 use alloc::{format, string::String};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
+use alloc::string::ToString;
 use log::{info, error};
 use littlefs2::fs::Filesystem;
 
@@ -181,7 +182,7 @@ impl HttpServer {
                                         buffer: alloc::vec::Vec::with_capacity(8192),
                                     };
                                 } else {
-                                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+                                    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK".to_string();
                                     self.state = HttpState::SendingUploadResponse {
                                         response,
                                         offset: 0,
@@ -210,13 +211,13 @@ impl HttpServer {
                                     }
                                 }
                             }
-                            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+                            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK".to_string();
                             self.state = HttpState::SendingUploadResponse {
                                 response,
                                 offset: 0,
                             };
                         } else {
-                            let response = format!("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                            let response = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string();
                             self.state = HttpState::SendingNotFound {
                                 response,
                                 offset: 0,
@@ -285,7 +286,7 @@ impl HttpServer {
 
                     if *remaining == 0 && buffer.is_empty() {
                         info!("Upload complete!");
-                        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK");
+                        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK".to_string();
                         self.state = HttpState::SendingUploadResponse {
                             response,
                             offset: 0,
@@ -317,14 +318,12 @@ impl HttpServer {
                         if let Ok(_dir) = fs.read_dir_and_then(
                             littlefs2::path::Path::from_str_with_nul("/\0").unwrap(),
                             |dir| {
-                                for entry in dir {
-                                    if let Ok(entry) = entry {
-                                        if entry.file_type().is_file() {
-                                            let name_str: &str = entry.file_name().as_ref();
-                                            if !name_str.starts_with(".") {
-                                                let size = entry.metadata().len();
-                                                book_list.push_str(&format!("<li class='book-item'><div class='book-info'><span class='book-title'>{}</span><span class='book-meta'>{} bytes</span></div><button class='btn-delete' onclick='deleteBook(\"{}\")'>Delete</button></li>", name_str, size, name_str));
-                                            }
+                                for entry in dir.flatten() {
+                                    if entry.file_type().is_file() {
+                                        let name_str: &str = entry.file_name().as_ref();
+                                        if !name_str.starts_with(".") {
+                                            let size = entry.metadata().len();
+                                            book_list.push_str(&alloc::format!("<li class='book-item'><div class='book-info'><span class='book-title'>{}</span><span class='book-meta'>{} bytes</span></div><button class='btn-delete' onclick='deleteBook(\"{}\")'>Delete</button></li>", name_str, size, name_str));
                                         }
                                     }
                                 }
@@ -343,14 +342,12 @@ impl HttpServer {
                                 if let Ok(_dir) = fs.read_dir_and_then(
                                     littlefs2::path::Path::from_str_with_nul("/\0").unwrap(),
                                     |dir| {
-                                        for entry in dir {
-                                            if let Ok(entry) = entry {
-                                                if entry.file_type().is_file() {
-                                                    let name_str: &str = entry.file_name().as_ref();
-                                                    if !name_str.starts_with(".") {
-                                                        let size = entry.metadata().len();
-                                                        book_list.push_str(&format!("<li class='book-item'><div class='book-info'><span class='book-title'>{}</span><span class='book-meta'>{} bytes</span></div><button class='btn-delete' onclick='deleteBook(\"{}\")'>Delete</button></li>", name_str, size, name_str));
-                                                    }
+                                        for entry in dir.flatten() {
+                                            if entry.file_type().is_file() {
+                                                let name_str: &str = entry.file_name().as_ref();
+                                                if !name_str.starts_with(".") {
+                                                    let size = entry.metadata().len();
+                                                    book_list.push_str(&alloc::format!("<li class='book-item'><div class='book-info'><span class='book-title'>{}</span><span class='book-meta'>{} bytes</span></div><button class='btn-delete' onclick='deleteBook(\"{}\")'>Delete</button></li>", name_str, size, name_str));
                                                 }
                                             }
                                         }

@@ -42,7 +42,7 @@ impl Screen for LibraryScreen {
         let y_start = 40;
         let line_height = 20;
 
-        let offset = if self.cursor >= 5 { self.cursor - 5 } else { 0 };
+        let offset = self.cursor.saturating_sub(5);
 
         for (i, item) in ITEMS.iter().enumerate().skip(offset).take(6) {
             let y = y_start + ((i - offset) as i32 * line_height);
@@ -50,9 +50,9 @@ impl Screen for LibraryScreen {
 
             if is_selected {
                 Text::new(">", Point::new(14, y), selected_style.clone()).draw(display)?;
-                Text::new(*item, Point::new(24, y), selected_style.clone()).draw(display)?;
+                Text::new(item, Point::new(24, y), selected_style.clone()).draw(display)?;
             } else {
-                Text::new(*item, Point::new(24, y), style.clone()).draw(display)?;
+                Text::new(item, Point::new(24, y), style.clone()).draw(display)?;
             }
         }
 

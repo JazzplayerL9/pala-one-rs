@@ -1,7 +1,5 @@
 use littlefs2::fs::Filesystem;
 use crate::storage::PalaStorage;
-use littlefs2::io::Read;
-use littlefs2::io::Write;
 
 #[derive(Clone, Copy, Default)]
 pub struct Statistics {

@@ -104,9 +104,9 @@ impl Screen for SettingsScreen {
 
             if is_selected {
                 Text::new(">", Point::new(4, y), selected_style.clone()).draw(display)?;
-                Text::new(&item, Point::new(14, y), selected_style.clone()).draw(display)?;
+                Text::new(item, Point::new(14, y), selected_style.clone()).draw(display)?;
             } else {
-                Text::new(&item, Point::new(14, y), style.clone()).draw(display)?;
+                Text::new(item, Point::new(14, y), style.clone()).draw(display)?;
             }
             y += 20;
         }

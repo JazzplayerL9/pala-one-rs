@@ -74,7 +74,7 @@ impl Screen for BookListScreen {
             self.cursor = self.books.len() - 1;
         }
 
-        let offset = if self.cursor >= 5 { self.cursor - 5 } else { 0 };
+        let offset = self.cursor.saturating_sub(5);
 
         for (i, item) in self.books.iter().enumerate().skip(offset).take(5) {
             let y = y_start + ((i - offset) as i32 * line_height);
@@ -93,18 +93,16 @@ impl Screen for BookListScreen {
 
     fn on_button(&mut self, event: crate::input::ButtonEvent, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> Option<ScreenType> {
         match event {
-            crate::input::ButtonEvent::ShortPress => {
-                if !self.books.is_empty() {
-                    self.cursor = (self.cursor + 1) % self.books.len();
-                }
+            crate::input::ButtonEvent::ShortPress if !self.books.is_empty() => {
+                self.cursor = (self.cursor + 1) % self.books.len();
             }
-            crate::input::ButtonEvent::DoublePress => {
-                if !self.books.is_empty() {
-                    let mut cloned = String::new();
-                    cloned.push_str(&self.books[self.cursor]);
-                    return Some(ScreenType::Reader(cloned));
-                }
+            crate::input::ButtonEvent::ShortPress => {}
+            crate::input::ButtonEvent::DoublePress if !self.books.is_empty() => {
+                let mut cloned = String::new();
+                cloned.push_str(&self.books[self.cursor]);
+                return Some(ScreenType::Reader(cloned));
             }
+            crate::input::ButtonEvent::DoublePress => {}
             crate::input::ButtonEvent::TriplePress => {
                 return Some(ScreenType::Library);
             }

@@ -345,7 +345,7 @@ async fn main(_spawner: Spawner) -> ! {
     let software_interrupt = esp_hal::interrupt::software::SoftwareInterruptControl::new(unsafe { esp_hal::peripherals::SW_INTERRUPT::steal() });
     esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
     
-    let mut board = HeltecWirelessPaper::new(peripherals);
+    let mut board = HeltecWirelessPaper::new(peripherals, heltec_wireless_paper::BoardRevision::V1_2);
     
     // Initialize WiFi once at startup to prevent re-initialization panics
     let wifi_peripheral = unsafe { esp_hal::peripherals::WIFI::steal() };

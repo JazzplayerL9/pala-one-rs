@@ -1,4 +1,5 @@
 #![no_std]
+#![allow(clippy::collapsible_if, clippy::manual_flatten, clippy::redundant_pattern_matching, clippy::new_without_default)]
 
 extern crate alloc;
 

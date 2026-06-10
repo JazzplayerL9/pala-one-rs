@@ -581,7 +581,7 @@ impl<'a, 'd> smoltcp::phy::Device for SmoltcpDevice<'a, 'd> {
     }
     
     fn transmit(&mut self, _timestamp: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
-        self.interface.transmit().map(|tx| TxWrapper(tx))
+        self.interface.transmit().map(TxWrapper)
     }
     
     fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
