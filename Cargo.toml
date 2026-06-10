@@ -4,6 +4,7 @@ members = [
     "hello-world",
     "boards/heltec-wireless-paper",
     "pala-one",
+    "improv-serial-test",
 ]
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html

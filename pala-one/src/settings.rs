@@ -59,3 +59,66 @@ impl DeviceSettings {
         );
     }
 }
+
+pub fn load_wifi_credentials(
+    fs: &Filesystem<'_, PalaStorage>
+) -> Option<(alloc::string::String, alloc::string::String)> {
+    let mut ssid = alloc::string::String::new();
+    let mut password = alloc::string::String::new();
+
+    let ssid_ok = fs.open_file_and_then(littlefs2::path!(".wifi_ssid"), |file| {
+        use littlefs2::io::Read;
+        let mut buf = [0u8; 128];
+        let bytes_read = file.read(&mut buf).unwrap_or(0);
+        if bytes_read > 0 {
+            if let Ok(s) = alloc::string::String::from_utf8(buf[..bytes_read].to_vec()) {
+                ssid = s;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }).unwrap_or(false);
+
+    let pass_ok = fs.open_file_and_then(littlefs2::path!(".wifi_pass"), |file| {
+        use littlefs2::io::Read;
+        let mut buf = [0u8; 128];
+        let bytes_read = file.read(&mut buf).unwrap_or(0);
+        if bytes_read > 0 {
+            if let Ok(s) = alloc::string::String::from_utf8(buf[..bytes_read].to_vec()) {
+                password = s;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }).unwrap_or(false);
+
+    if ssid_ok {
+        Some((ssid, password))
+    } else {
+        None
+    }
+}
+
+pub fn save_wifi_credentials(
+    fs: &Filesystem<'_, PalaStorage>,
+    ssid: &str,
+    password: &str,
+) {
+    let _ = fs.open_file_with_options_and_then(
+        |o| o.read(true).write(true).create(true).truncate(true),
+        littlefs2::path!(".wifi_ssid"),
+        |file| {
+            file.write(ssid.as_bytes())?;
+            Ok(())
+        }
+    );
+    let _ = fs.open_file_with_options_and_then(
+        |o| o.read(true).write(true).create(true).truncate(true),
+        littlefs2::path!(".wifi_pass"),
+        |file| {
+            file.write(password.as_bytes())?;
+            Ok(())
+        }
+    );
+}
+

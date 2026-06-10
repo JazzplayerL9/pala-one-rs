@@ -9,7 +9,7 @@
 
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
-use esp_hal::main;
+use embassy_executor::Spawner;
 use esp_hal::time::{Duration, Instant};
 use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
 use log::info;
@@ -108,15 +108,21 @@ impl Screen for ActiveScreen {
 }
 
 #[allow(clippy::large_stack_frames)]
-#[main]
-fn main() -> ! {
+#[esp_rtos::main]
+async fn main(_spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
-    esp_println::logger::init_logger_from_env();
-    log::info!("Logger initialized!");
+    // Comment out logger initialization to prevent any log text from printing to UART0.
+    // This avoids interleaving/corrupting the binary packets of the Improv Wi-Fi protocol.
+    // esp_println::logger::init_logger_from_env();
     esp_alloc::heap_allocator!(size: 200 * 1024);
 
     let mut board = HeltecWirelessPaper::new(peripherals);
+    
+    // Setup UART0 for manual reading/writing (Improv Wi-Fi Serial provisioning)
+    let mut uart = esp_hal::uart::Uart::new(board.uart0, esp_hal::uart::Config::default()).unwrap()
+        .with_rx(board.rx_pin)
+        .with_tx(board.tx_pin);
     
     // Mount the internal filesystem
     let mut storage = PalaStorage::new();
@@ -165,7 +171,7 @@ fn main() -> ! {
     loop {
         // Poll WiFi / Web Server only if we are on the Upload Screen
         if let Some(wm) = &mut web_manager {
-            wm.poll(start_time.elapsed().as_millis().into(), &mut fs);
+            wm.poll(start_time.elapsed().as_millis() as u64, &mut fs, Some(&mut uart)).await;
         }
 
         // Read button (pull-up means LOW is pressed)
@@ -237,8 +243,41 @@ fn main() -> ! {
                     ScreenType::Upload => {
                         info!("Starting WiFi radio");
                         let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
-                        web_manager = Some(pala_one::web::WebManager::new(wifi).unwrap());
-                        ActiveScreen::Upload(UploadScreen::new())
+                        let mut wm = pala_one::web::WebManager::new(wifi).unwrap();
+                        let mut upload_screen = UploadScreen::new();
+                        
+                        if let Some((ssid, password)) = pala_one::settings::load_wifi_credentials(&fs) {
+                            upload_screen.is_ap = false;
+                            upload_screen.ssid = Some(ssid.clone());
+                            upload_screen.ip = None;
+                            
+                            // Draw the connecting screen first so the user gets immediate feedback
+                            upload_screen.draw(&mut board.display, &mut fs, &global_settings).unwrap();
+                            let title = "Web Upload";
+                            let raw_batt: u16 = nb::block!(adc.read_oneshot(&mut battery_pin)).unwrap_or(0);
+                            let percent = if raw_batt > 3000 { 100 } else if raw_batt < 2300 { 0 } else { ((raw_batt - 2300) * 100 / 700) as u8 };
+                            let mut status_bar = pala_one::ui::statusbar::StatusBar {
+                                title,
+                                battery_percent: percent,
+                                dark_mode: global_settings.dark_mode,
+                            };
+                            status_bar.draw(&mut board.display).unwrap();
+                            let _ = board.display.refresh();
+                            
+                            match wm.setup_station(&ssid, &password).await {
+                                Ok(_) => {}
+                                Err(_) => {
+                                    wm.setup_ap(Some(&mut uart));
+                                    upload_screen.is_ap = true;
+                                }
+                            }
+                        } else {
+                            wm.setup_ap(Some(&mut uart));
+                        }
+
+                        
+                        web_manager = Some(wm);
+                        ActiveScreen::Upload(upload_screen)
                     }
                     ScreenType::Settings => {
                         ActiveScreen::Settings(pala_one::ui::settings::SettingsScreen::new(global_settings))
@@ -253,6 +292,30 @@ fn main() -> ! {
             }
             
             needs_redraw = true;
+        }
+
+        if let ActiveScreen::Upload(ref mut upload_screen) = current_screen {
+            if upload_screen.reset_requested {
+                upload_screen.reset_requested = false;
+                if let Some(wm) = &mut web_manager {
+                    wm.setup_ap(Some(&mut uart));
+                }
+                upload_screen.is_ap = true;
+                upload_screen.ssid = None;
+                upload_screen.ip = None;
+                upload_screen.improv_state = Some("Authorized");
+                needs_redraw = true;
+            }
+            if let Some(wm) = &web_manager {
+                let (ssid, ip, is_ap, improv_state) = wm.get_status();
+                if upload_screen.ssid != ssid || upload_screen.ip != ip || upload_screen.is_ap != is_ap || upload_screen.improv_state != improv_state {
+                    upload_screen.ssid = ssid;
+                    upload_screen.ip = ip;
+                    upload_screen.is_ap = is_ap;
+                    upload_screen.improv_state = improv_state;
+                    needs_redraw = true;
+                }
+            }
         }
 
         if needs_redraw && !global_settings.is_locked {
@@ -287,7 +350,7 @@ fn main() -> ! {
         while delay_start.elapsed() < Duration::from_millis(10) {
             // Keep polling wifi while waiting
             if let Some(wm) = &mut web_manager {
-                wm.poll(start_time.elapsed().as_millis().into(), &mut fs);
+                wm.poll(start_time.elapsed().as_millis() as u64, &mut fs, Some(&mut uart)).await;
             }
         }
         
