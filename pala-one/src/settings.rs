@@ -67,7 +67,6 @@ pub fn load_wifi_credentials(
     let mut password = alloc::string::String::new();
 
     let ssid_ok = fs.open_file_and_then(littlefs2::path!(".wifi_ssid"), |file| {
-        use littlefs2::io::Read;
         let mut buf = [0u8; 128];
         let bytes_read = file.read(&mut buf).unwrap_or(0);
         if bytes_read > 0 {
@@ -79,8 +78,7 @@ pub fn load_wifi_credentials(
         Ok(false)
     }).unwrap_or(false);
 
-    let pass_ok = fs.open_file_and_then(littlefs2::path!(".wifi_pass"), |file| {
-        use littlefs2::io::Read;
+    let _ = fs.open_file_and_then(littlefs2::path!(".wifi_pass"), |file| {
         let mut buf = [0u8; 128];
         let bytes_read = file.read(&mut buf).unwrap_or(0);
         if bytes_read > 0 {
@@ -90,7 +88,7 @@ pub fn load_wifi_credentials(
             }
         }
         Ok(false)
-    }).unwrap_or(false);
+    });
 
     if ssid_ok {
         Some((ssid, password))

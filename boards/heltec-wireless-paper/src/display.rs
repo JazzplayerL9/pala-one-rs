@@ -250,8 +250,8 @@ impl<'d> DrawTarget for HeltecDisplay<'d> {
                 let x = x as usize;
                 let y = y as usize;
                 // Rotate 180 degrees to match correct physical display orientation
-                let rx = 249 - x;
-                let ry = 121 - y;
+                let rx = x;
+                let ry = y;
 
                 let page = ry / 8;
                 let bit = ry % 8;
