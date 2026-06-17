@@ -32,7 +32,7 @@ impl SettingsScreen {
         self.cursor = (self.cursor + 1) % 4;
     }
 
-    pub fn handle_double_press(&mut self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
+    pub fn handle_double_press(&mut self) {
         match self.cursor {
             0 => {
                 self.settings.font_size = (self.settings.font_size + 1) % 4;
@@ -50,7 +50,6 @@ impl SettingsScreen {
             }
             _ => {}
         }
-        self.settings.save(fs);
     }
 }
 
@@ -117,8 +116,11 @@ impl Screen for SettingsScreen {
     fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> Option<super::ScreenType> {
         match event {
             crate::input::ButtonEvent::ShortPress => self.handle_short_press(),
-            crate::input::ButtonEvent::DoublePress => self.handle_double_press(fs),
-            crate::input::ButtonEvent::TriplePress => return Some(super::ScreenType::Library),
+            crate::input::ButtonEvent::DoublePress => self.handle_double_press(),
+            crate::input::ButtonEvent::TriplePress => {
+                self.settings.save(fs);
+                return Some(super::ScreenType::Library);
+            }
             _ => {}
         }
         None

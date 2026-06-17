@@ -169,6 +169,7 @@ async fn main(_spawner: Spawner) -> ! {
     let mut button_state = ButtonState::new();
     let mut current_screen = ActiveScreen::Library(LibraryScreen::new());
     let mut needs_redraw = true;
+    let mut force_full_refresh = false;
 
     // Initialize ADC
     info!("Initializing ADC...");
@@ -266,6 +267,7 @@ async fn main(_spawner: Spawner) -> ! {
                 // If leaving SettingsScreen, save settings back to global
                 if let ActiveScreen::Settings(ref screen) = current_screen {
                     global_settings = screen.current_settings();
+                    force_full_refresh = true;
                 }
 
                 // If we are leaving the Upload screen, stop the WiFi radio
@@ -383,8 +385,9 @@ async fn main(_spawner: Spawner) -> ! {
             };
             status_bar.draw(&mut board.display).unwrap();
 
-            if matches!(current_screen, ActiveScreen::Settings(_)) {
+            if force_full_refresh {
                 board.display.refresh().unwrap();
+                force_full_refresh = false;
             } else {
                 board.display.refresh_fast().unwrap();
             }
