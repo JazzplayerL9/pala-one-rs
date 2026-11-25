@@ -158,6 +158,13 @@ async fn main(_spawner: Spawner) -> ! {
     let mut uart = esp_hal::uart::Uart::new(board.uart0, esp_hal::uart::Config::default()).unwrap()
         .with_rx(board.rx_pin)
         .with_tx(board.tx_pin);
+    let timg0 =
+        esp_hal::timer::timg::TimerGroup::new(unsafe { esp_hal::peripherals::TIMG0::steal() });
+    let software_interrupt = esp_hal::interrupt::software::SoftwareInterruptControl::new(unsafe {
+        esp_hal::peripherals::SW_INTERRUPT::steal()
+    });
+    esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
+
     // Mount the internal filesystem with safe recovery on failure
     let mut storage = PalaStorage::new();
     let mut alloc = Allocation::new();
@@ -165,10 +172,16 @@ async fn main(_spawner: Spawner) -> ! {
     while Filesystem::mount(&mut alloc, &mut storage).is_err() {
         let mut recovery = pala_one::ui::storage_recovery::StorageRecoveryScreen::new();
         let mut recovery_redraw = true;
+        let mut first_draw = true;
         loop {
             if recovery_redraw {
                 let _ = recovery.draw(&mut board.display);
-                let _ = board.display.refresh_fast();
+                if first_draw {
+                    let _ = board.display.refresh();
+                    first_draw = false;
+                } else {
+                    let _ = board.display.refresh_fast();
+                }
                 recovery_redraw = false;
             }
             let is_pressed = board.button.is_low();
@@ -196,13 +209,6 @@ async fn main(_spawner: Spawner) -> ! {
         }
     }
     let mut fs = Filesystem::mount(&mut alloc, &mut storage).expect("Failed to mount filesystem");
-
-    let timg0 =
-        esp_hal::timer::timg::TimerGroup::new(unsafe { esp_hal::peripherals::TIMG0::steal() });
-    let software_interrupt = esp_hal::interrupt::software::SoftwareInterruptControl::new(unsafe {
-        esp_hal::peripherals::SW_INTERRUPT::steal()
-    });
-    esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
     let mut web_manager: Option<pala_one::web::WebManager> = None;
 
     let mut global_settings = pala_one::settings::load_settings(&fs);
