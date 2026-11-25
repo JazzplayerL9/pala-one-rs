@@ -9,6 +9,7 @@ CFLAGS_xtensa_esp32s3_none_elf = "-mlongcalls"
 [build]
 rustflags = [
   "-C", "link-arg=-nostartfiles",
+  "-C", "link-arg=-Wl,--no-warn-rwx-segments",
 ]
 
 target = "xtensa-esp32s3-none-elf"
