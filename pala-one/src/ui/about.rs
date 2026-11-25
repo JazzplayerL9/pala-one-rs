@@ -42,7 +42,12 @@ impl Screen for AboutScreen {
         let mut y = 30;
         let line_height = 18;
 
-        let _ = Text::new("Pala One Firmware v0.1.0", Point::new(4, y), bold_style.clone()).draw(display);
+        let _ = Text::new(
+            concat!("Pala One Firmware v", env!("CARGO_PKG_VERSION")),
+            Point::new(4, y),
+            bold_style.clone(),
+        )
+        .draw(display);
         y += line_height + 4;
 
         let gestures = [
