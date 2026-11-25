@@ -186,12 +186,11 @@ impl Screen for ReaderScreen {
             let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
             let bm_action = if self.is_bookmarked() { "Remove Bookmark" } else { "Bookmark Page" };
             let bm_list = format!("Bookmarks ({})", self.bookmarks.len());
-            let items: [&str; 5] = [
+            let items: [&str; 4] = [
                 "Resume",
                 bm_action,
                 &bm_list,
                 "Back to Books",
-                "Library",
             ];
             for (i, item) in items.iter().enumerate() {
                 let y = 34 + (i as i32 * 18);
@@ -459,7 +458,7 @@ impl Screen for ReaderScreen {
         if self.menu_open {
             match event {
                 ButtonEvent::ShortPress => {
-                    self.menu_cursor = (self.menu_cursor + 1) % 5;
+                    self.menu_cursor = (self.menu_cursor + 1) % 4;
                 }
                 ButtonEvent::DoublePress => match self.menu_cursor {
                     0 => {
@@ -478,8 +477,7 @@ impl Screen for ReaderScreen {
                         self.bookmark_cursor = 0;
                         self.bookmark_list_open = true;
                     }
-                    3 => return Some(ScreenType::BookList),
-                    _ => return Some(ScreenType::Library),
+                    _ => return Some(ScreenType::BookList),
                 },
                 ButtonEvent::TriplePress => {
                     self.menu_open = false;
