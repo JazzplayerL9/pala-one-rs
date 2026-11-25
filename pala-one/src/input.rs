@@ -1,10 +1,14 @@
 //! Single-button gesture decoder for the Pala One E-Reader.
 //!
 //! Classifies active-low GPIO button presses into [`ButtonEvent::ShortPress`],
-//! [`ButtonEvent::DoublePress`], [`ButtonEvent::TriplePress`] (using a 400 ms
-//! inter-click window), and [`ButtonEvent::LongPress`] (held > 800 ms).
+//! [`ButtonEvent::DoublePress`], [`ButtonEvent::TriplePress`] (using a 500 ms
+//! inter-click window and 30 ms debounce), and [`ButtonEvent::LongPress`] (held > 800 ms).
 
 use esp_hal::time::{Duration, Instant};
+
+const DEBOUNCE_WINDOW: Duration = Duration::from_millis(30);
+const MULTI_CLICK_GAP: Duration = Duration::from_millis(500);
+const LONG_PRESS_DURATION: Duration = Duration::from_millis(800);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonEvent {
@@ -18,6 +22,7 @@ pub enum ButtonEvent {
 pub struct ButtonState {
     last_press_time: Option<Instant>,
     last_release_time: Option<Instant>,
+    last_edge_time: Option<Instant>,
     is_pressed: bool,
     click_count: u8,
     long_press_fired: bool,
@@ -35,6 +40,7 @@ impl ButtonState {
         Self {
             last_press_time: None,
             last_release_time: None,
+            last_edge_time: None,
             is_pressed: false,
             click_count: 0,
             long_press_fired: false,
@@ -47,14 +53,19 @@ impl ButtonState {
         let now = Instant::now();
         let mut event = ButtonEvent::None;
 
-        if current_level && !self.is_pressed {
+        let debounced = self
+            .last_edge_time
+            .is_none_or(|t| now - t >= DEBOUNCE_WINDOW);
+
+        if debounced && current_level && !self.is_pressed {
             // Button just pressed
             self.is_pressed = true;
             self.long_press_fired = false;
             self.last_press_time = Some(now);
+            self.last_edge_time = Some(now);
 
             if let Some(release) = self.last_release_time {
-                if now - release < Duration::from_millis(400) {
+                if now - release < MULTI_CLICK_GAP {
                     self.click_count += 1;
                 } else {
                     self.click_count = 1;
@@ -63,10 +74,11 @@ impl ButtonState {
                 self.click_count = 1;
             }
             
-        } else if !current_level && self.is_pressed {
+        } else if debounced && !current_level && self.is_pressed {
             // Button just released
             self.is_pressed = false;
             self.last_release_time = Some(now);
+            self.last_edge_time = Some(now);
             
             // If we fired a long press, clear the click count so we don't trigger anything else
             if self.long_press_fired {
@@ -77,7 +89,7 @@ impl ButtonState {
         // While pressed, check for long press
         if self.is_pressed && !self.long_press_fired
             && let Some(press) = self.last_press_time
-                && now - press > Duration::from_millis(800) {
+                && now - press > LONG_PRESS_DURATION {
                     self.long_press_fired = true;
                     self.click_count = 0;
                     return ButtonEvent::LongPress;
@@ -86,7 +98,7 @@ impl ButtonState {
         // Check if click timeout occurred
         if !self.is_pressed && self.click_count > 0
             && let Some(release) = self.last_release_time
-                && now - release >= Duration::from_millis(400) {
+                && now - release >= MULTI_CLICK_GAP {
                     event = match self.click_count {
                         1 => ButtonEvent::ShortPress,
                         2 => ButtonEvent::DoublePress,
