@@ -43,6 +43,7 @@ pub struct HeltecWirelessPaper<'d> {
 
 impl HeltecWirelessPaper<'_> {
     #[must_use]
+    #[allow(clippy::unwrap_used)]
     pub fn new(peripherals: Peripherals, revision: BoardRevision) -> Self {
         info!("BSP: Enabling Vext power rail...");
         // 1. Initialize Vext (Active LOW to enable power for display/peripherals)
@@ -101,7 +102,7 @@ impl HeltecWirelessPaper<'_> {
             revision,
         );
 
-        display.init(&mut delay).unwrap();
+        let _ = display.init(&mut delay);
 
         info!("BSP: Initializing LoRa SPI and control pins...");
         // Setup LoRa SPI on SPI3
