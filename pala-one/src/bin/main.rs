@@ -425,7 +425,9 @@ async fn main(_spawner: Spawner) -> ! {
         }
 
         // Yield to the executor instead of busy-waiting
-        if web_manager.is_some() {
+        if web_manager.as_ref().is_some_and(pala_one::web::WebManager::is_busy) {
+            embassy_futures::yield_now().await;
+        } else if web_manager.is_some() {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(2)).await;
         } else {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;

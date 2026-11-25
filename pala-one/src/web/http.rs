@@ -64,7 +64,7 @@ pub struct HttpServer {
 }
 
 const INDEX_HTML: &str = include_str!("index.html");
-const UPLOAD_BUF_SIZE: usize = 8192;
+const UPLOAD_BUF_SIZE: usize = 16384;
 
 fn build_lfs_path<'a>(filename: &str, path_buf: &'a mut [u8; 64]) -> Option<&'a littlefs2::path::Path> {
     let clean = sanitize_flat_filename(filename)?;
@@ -163,6 +163,13 @@ impl HttpServer {
             socket_handle,
             state: HttpState::Idle,
         });
+    }
+
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.connections
+            .iter()
+            .any(|c| !matches!(c.state, HttpState::Idle))
     }
 
     pub fn process(&mut self, sockets: &mut smoltcp::iface::SocketSet, fs: &mut Filesystem<'_, crate::storage::PalaStorage>) {

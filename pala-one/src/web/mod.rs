@@ -433,6 +433,9 @@ impl<'a> WebManager<'a> {
                 self.dhcp_server.process(&mut self.sockets);
                 self.dns_server.process(&mut self.sockets);
                 self.http_server.process(&mut self.sockets, fs);
+                if self.http_server.is_busy() || self.http_server.had_activity {
+                    self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
+                }
                 
                 if let Some(u) = uart.as_deref_mut() {
                     self.poll_improv(u, fs).await;
@@ -446,6 +449,9 @@ impl<'a> WebManager<'a> {
                 
                 if *connected {
                     self.http_server.process(&mut self.sockets, fs);
+                    if self.http_server.is_busy() || self.http_server.had_activity {
+                        self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
+                    }
                 } else {
                     let dhcp_socket = self.sockets.get_mut::<smoltcp::socket::dhcpv4::Socket>(*dhcp_client_handle);
                     if let Some(event) = dhcp_socket.poll() {
@@ -557,6 +563,11 @@ impl<'a> WebManager<'a> {
                 }
             }
         }
+    }
+
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.http_server.is_busy()
     }
 
     pub fn take_activity(&mut self) -> bool {

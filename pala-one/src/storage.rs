@@ -41,7 +41,7 @@ impl Storage for PalaStorage {
     const BLOCK_COUNT: usize = BLOCK_COUNT;
     const BLOCK_CYCLES: isize = 512;
     
-    type CACHE_SIZE = consts::U128;
+    type CACHE_SIZE = consts::U512;
     type LOOKAHEAD_SIZE = consts::U128;
 
     fn read(&mut self, offset: usize, buffer: &mut [u8]) -> littlefs2::io::Result<usize> {

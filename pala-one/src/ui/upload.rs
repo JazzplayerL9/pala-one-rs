@@ -57,7 +57,7 @@ impl Screen for UploadScreen {
             let mut state_msg = alloc::string::String::new();
             let _ = core::fmt::write(&mut state_msg, format_args!("Status: {state_str}"));
             Text::new(&state_msg, Point::new(10, 92), body_style.clone()).draw(display)?;
-            Text::new("3x/Hold: Exit", Point::new(10, 114), body_style).draw(display)?;
+            Text::new("3x: Exit", Point::new(10, 114), body_style).draw(display)?;
         } else {
             let heading = if self.ip.is_some() { "WiFi Connected" } else { "Connecting to WiFi..." };
             Text::new(heading, Point::new(10, 38), title_style.clone()).draw(display)?;
@@ -74,7 +74,7 @@ impl Screen for UploadScreen {
             } else {
                 Text::new("Obtaining IP (DHCP)...", Point::new(10, 74), body_style.clone()).draw(display)?;
             }
-            Text::new("2x: Reset WiFi | 3x/Hold: Exit", Point::new(10, 114), body_style).draw(display)?;
+            Text::new("2x: Reset WiFi | 3x: Exit", Point::new(10, 114), body_style).draw(display)?;
         }
 
         Ok(())
