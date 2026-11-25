@@ -19,14 +19,21 @@ pub struct LibraryScreen {
     cursor: usize,
 }
 
+impl Default for LibraryScreen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LibraryScreen {
+    #[must_use]
     pub fn new() -> Self {
         Self { cursor: 0 }
     }
 }
 
 impl Screen for LibraryScreen {
-    fn title(&self) -> &str {
+    fn title(&self) -> &'static str {
         "Library"
     }
 

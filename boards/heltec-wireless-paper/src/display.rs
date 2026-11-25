@@ -26,9 +26,11 @@ pub struct HeltecDisplay<'d> {
     pub dc: Output<'d>,
     pub buffer: [u8; 4000],
     pub revision: BoardRevision,
+    pub rotated: bool,
 }
 
 impl<'d> HeltecDisplay<'d> {
+    #[must_use]
     pub fn new(
         spi: EpaperSpi<'d>,
         busy: Input<'d>,
@@ -43,7 +45,12 @@ impl<'d> HeltecDisplay<'d> {
             dc,
             buffer: [0u8; 4000],
             revision,
+            rotated: false,
         }
+    }
+
+    pub fn set_rotated(&mut self, rotated: bool) {
+        self.rotated = rotated;
     }
 
     pub fn send_command(&mut self, cmd: u8) -> Result<(), DisplayError> {
@@ -235,7 +242,7 @@ impl<'d> HeltecDisplay<'d> {
     }
 }
 
-impl<'d> DrawTarget for HeltecDisplay<'d> {
+impl DrawTarget for HeltecDisplay<'_> {
     type Color = BinaryColor;
     type Error = core::convert::Infallible;
 
@@ -249,9 +256,8 @@ impl<'d> DrawTarget for HeltecDisplay<'d> {
             if (0..250).contains(&x) && (0..122).contains(&y) {
                 let x = x as usize;
                 let y = y as usize;
-                // Rotate 180 degrees to match correct physical display orientation
-                let rx = x;
-                let ry = y;
+                let rx = if self.rotated { 249 - x } else { x };
+                let ry = if self.rotated { 121 - y } else { y };
 
                 let page = ry / 8;
                 let bit = ry % 8;
@@ -268,7 +274,7 @@ impl<'d> DrawTarget for HeltecDisplay<'d> {
     }
 }
 
-impl<'d> OriginDimensions for HeltecDisplay<'d> {
+impl OriginDimensions for HeltecDisplay<'_> {
     fn size(&self) -> Size {
         Size::new(250, 122)
     }

@@ -1,3 +1,8 @@
+//! Minimal single-client `DHCPv4` server (UDP port 67) for `SoftAP` mode.
+//!
+//! Responds to `DHCPDISCOVER` (`1`) and `DHCPREQUEST` (`3`) packets with `DHCPOFFER` (`2`)
+//! or `DHCPACK` (`5`), assigning `192.168.71.2` with gateway/DNS `192.168.71.1`.
+
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::udp;
 use smoltcp::wire::{IpEndpoint, Ipv4Address};
@@ -6,7 +11,14 @@ pub struct DhcpServer {
     pub socket_handle: SocketHandle,
 }
 
+impl Default for DhcpServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DhcpServer {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             socket_handle: SocketHandle::default(), // Will be updated when added to SocketSet
@@ -86,7 +98,7 @@ impl DhcpServer {
                     // End
                     resp[idx] = 255; idx += 1;
                     
-                    let reply_endpoint = IpEndpoint::new(smoltcp::wire::IpAddress::Ipv4(Ipv4Address::new(255, 255, 255, 255)), 68);
+                    let reply_endpoint = IpEndpoint::new(smoltcp::wire::IpAddress::Ipv4(Ipv4Address::BROADCAST), 68);
                     let _ = socket.send_slice(&resp[..idx], reply_endpoint);
                 }
             }

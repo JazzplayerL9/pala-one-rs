@@ -7,8 +7,8 @@ The goal of this firmware is to provide a highly robust, memory-safe, and perfor
 ## Features
 - **Library Management**: View, read, and manage your local `.txt` books directly from the device.
 - **Reading Engine**: A robust text-layout engine that supports smart line-breaking (including hyphens and punctuation) and persistent bookmarking. Your reading progress is saved automatically.
-- **Web Portal (Wi-Fi AP)**: Boot into an Access Point mode ("Pala One") to access a polished Web UI. Drag and drop `.txt` books and `.bin` screensavers directly to your device.
-- **Settings & Customization**: Toggle between Dark Mode and Light Mode, and optionally invert the physical button mapping to suit your holding style.
+- **Web Portal (Wi-Fi AP)**: Boot into an Access Point mode ("Pala-One") to access a polished Web UI, or provision your home Wi-Fi over Improv Serial. Drag and drop `.txt` books and `.bin` screensavers directly to your device.
+- **Settings & Customization**: Toggle between Dark Mode and Light Mode, adjust font size, margins, and sleep timeout.
 - **Deep Sleep & Screensavers**: To preserve battery life, the device enters deep sleep. It can display a built-in Pala One icon or a custom user-uploaded `sleep.bin` screensaver. 
 - **Statistics**: Tracks lifetime pages read and total button presses, continuously persisted to flash.
 
@@ -26,13 +26,14 @@ This project uses the `esp-hal` ecosystem. To flash the firmware to your board, 
    ```
 
 ## Controls
-- **Short Press**: Turn page, scroll down lists, or cycle through menu options.
-- **Medium Press** (~500ms): Select the current menu item or return to the Library from a book.
-- **Long Press** (>1.5s): Lock the device and display the screensaver. Press again to wake.
+- **Short Press**: Next item, turn page, or scroll down lists.
+- **Double Press**: Select menu item, toggle setting, or reset Wi-Fi on Upload screen.
+- **Triple Press**: Return to the Library (saves settings when leaving Settings).
+- **Long Press** (>800ms): Lock/unlock the device and display the screensaver (or exit Upload mode).
 
 ## Uploading Books & Screensavers
 1. In the main Library menu, select **Upload**.
-2. Connect your computer or smartphone to the **Pala One** Wi-Fi network.
-3. Open a browser and navigate to `http://192.168.71.1/`.
+2. Connect your computer or smartphone to the **Pala-One** Wi-Fi network (or use saved Station Wi-Fi).
+3. Open a browser and navigate to `http://192.168.71.1/` (or the displayed Station IP).
 4. Drag and drop `.txt` files to add books. 
 5. Drag and drop a `sleep.bin` file (250x122 1-bit XBM format) to set a custom screensaver.

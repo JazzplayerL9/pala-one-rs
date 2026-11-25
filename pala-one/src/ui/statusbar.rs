@@ -1,3 +1,4 @@
+use alloc::{format, string::String};
 use embedded_graphics::{
     pixelcolor::BinaryColor,
     prelude::*,
@@ -12,7 +13,7 @@ pub struct StatusBar<'a> {
     pub dark_mode: bool,
 }
 
-impl<'a> StatusBar<'a> {
+impl StatusBar<'_> {
     pub fn draw(&mut self, display: &mut HeltecDisplay) -> Result<(), core::convert::Infallible> {
         let bg_color = if self.dark_mode { BinaryColor::On } else { BinaryColor::Off };
         let fg_color = if self.dark_mode { BinaryColor::Off } else { BinaryColor::On };
@@ -27,9 +28,6 @@ impl<'a> StatusBar<'a> {
             bg_color
         );
 
-        use alloc::format;
-        use alloc::string::String;
-        
         let batt_str = format!("{}%", self.battery_percent);
         let text_width = {
             use embedded_graphics::text::renderer::TextRenderer;
@@ -69,7 +67,9 @@ impl<'a> StatusBar<'a> {
                 if current_width + ellipsis_width <= max_title_px {
                     break;
                 }
-                let c = display_title.pop().unwrap();
+                let Some(c) = display_title.pop() else {
+                    break;
+                };
                 let mut s = [0; 4];
                 let cw = {
                     use embedded_graphics::text::renderer::TextRenderer;

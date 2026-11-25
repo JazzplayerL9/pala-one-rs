@@ -15,7 +15,14 @@ pub struct BookListScreen {
     loaded: bool,
 }
 
+impl Default for BookListScreen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BookListScreen {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             books: Vec::new(),
@@ -26,26 +33,24 @@ impl BookListScreen {
 }
 
 impl Screen for BookListScreen {
-    fn title(&self) -> &str {
+    fn title(&self) -> &'static str {
         "Books"
     }
 
     fn draw(&mut self, display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, settings: &crate::settings::DeviceSettings) -> Result<(), core::convert::Infallible> {
         if !self.loaded {
             let mut dir_books = Vec::new();
-            // Need a valid C-string path
             let _ = fs.read_dir_and_then(
-                littlefs2::path::Path::from_str_with_nul("/\0").unwrap(),
+                littlefs2::path!("/"),
                 |dir| {
                     for entry in dir {
-                        if let Ok(entry) = entry {
-                            if entry.file_type().is_file() {
+                        if let Ok(entry) = entry
+                            && entry.file_type().is_file() {
                                 let name_str: &str = entry.file_name().as_ref();
-                                if !name_str.starts_with(".") && name_str != "sleep.bin" && name_str != "stats.bin" {
+                                if !name_str.starts_with('.') && name_str != "sleep.bin" && name_str != "stats.bin" {
                                     dir_books.push(String::from(name_str));
                                 }
                             }
-                        }
                     }
                     Ok(())
                 }
@@ -96,13 +101,11 @@ impl Screen for BookListScreen {
             crate::input::ButtonEvent::ShortPress if !self.books.is_empty() => {
                 self.cursor = (self.cursor + 1) % self.books.len();
             }
-            crate::input::ButtonEvent::ShortPress => {}
             crate::input::ButtonEvent::DoublePress if !self.books.is_empty() => {
                 let mut cloned = String::new();
                 cloned.push_str(&self.books[self.cursor]);
                 return Some(ScreenType::Reader(cloned));
             }
-            crate::input::ButtonEvent::DoublePress => {}
             crate::input::ButtonEvent::TriplePress => {
                 return Some(ScreenType::Library);
             }

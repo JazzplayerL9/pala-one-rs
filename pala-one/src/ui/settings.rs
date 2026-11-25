@@ -17,6 +17,7 @@ pub struct SettingsScreen {
 }
 
 impl SettingsScreen {
+    #[must_use]
     pub fn new(settings: DeviceSettings) -> Self {
         Self {
             cursor: 0,
@@ -24,12 +25,13 @@ impl SettingsScreen {
         }
     }
 
+    #[must_use]
     pub fn current_settings(&self) -> DeviceSettings {
         self.settings
     }
 
     pub fn handle_short_press(&mut self) {
-        self.cursor = (self.cursor + 1) % 4;
+        self.cursor = (self.cursor + 1) % 5;
     }
 
     pub fn handle_double_press(&mut self) {
@@ -48,13 +50,16 @@ impl SettingsScreen {
                 let current_idx = timeouts.iter().position(|&x| x == self.settings.sleep_timeout).unwrap_or(2);
                 self.settings.sleep_timeout = timeouts[(current_idx + 1) % 5];
             }
+            4 => {
+                self.settings.rotate_180 = !self.settings.rotate_180;
+            }
             _ => {}
         }
     }
 }
 
 impl Screen for SettingsScreen {
-    fn title(&self) -> &str {
+    fn title(&self) -> &'static str {
         "Settings"
     }
 
@@ -73,7 +78,7 @@ impl Screen for SettingsScreen {
             2 => "12pt",
             _ => "14pt",
         };
-        let font_text = format!("Font Size: {}", font_str);
+        let font_text = format!("Font Size: {font_str}");
 
         let dark_text = format!("Dark Mode: {}", if self.settings.dark_mode { "On" } else { "Off" });
 
@@ -82,22 +87,25 @@ impl Screen for SettingsScreen {
             1 => "Normal",
             _ => "Wide",
         };
-        let margin_text = format!("Margins: {}", margin_str);
+        let margin_text = format!("Margins: {margin_str}");
 
         let sleep_str = match self.settings.sleep_timeout {
             0 => String::from("Never"),
-            x => format!("{} min", x),
+            x => format!("{x} min"),
         };
-        let sleep_text = format!("Sleep Timer: {}", sleep_str);
+        let sleep_text = format!("Sleep Timer: {sleep_str}");
+
+        let rotation_text = format!("Rotation: {}", if self.settings.rotate_180 { "180 deg" } else { "Normal" });
 
         let items = [
             font_text,
             dark_text,
             margin_text,
             sleep_text,
+            rotation_text,
         ];
 
-        let mut y = 40; // baseline
+        let mut y = 34; // baseline
         for (i, item) in items.iter().enumerate() {
             let is_selected = i == self.cursor;
 
@@ -107,7 +115,7 @@ impl Screen for SettingsScreen {
             } else {
                 Text::new(item, Point::new(14, y), style.clone()).draw(display)?;
             }
-            y += 20;
+            y += 18;
         }
 
         Ok(())
@@ -118,7 +126,7 @@ impl Screen for SettingsScreen {
             crate::input::ButtonEvent::ShortPress => self.handle_short_press(),
             crate::input::ButtonEvent::DoublePress => self.handle_double_press(),
             crate::input::ButtonEvent::TriplePress => {
-                self.settings.save(fs);
+                crate::settings::save_settings(&self.settings, fs);
                 return Some(super::ScreenType::Library);
             }
             _ => {}

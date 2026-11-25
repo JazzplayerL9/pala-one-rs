@@ -11,7 +11,14 @@ use crate::input::ButtonEvent;
 
 pub struct AboutScreen {}
 
+impl Default for AboutScreen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AboutScreen {
+    #[must_use]
     pub fn new() -> Self {
         Self {}
     }
@@ -19,7 +26,7 @@ impl AboutScreen {
 }
 
 impl Screen for AboutScreen {
-    fn title(&self) -> &str {
+    fn title(&self) -> &'static str {
         "About"
     }
 
@@ -44,7 +51,7 @@ impl Screen for AboutScreen {
             "Triple press: Go to Library",
         ];
 
-        for gesture in gestures.iter() {
+        for gesture in &gestures {
             let _ = Text::new(gesture, Point::new(4, y), style.clone()).draw(display);
             y += line_height;
         }

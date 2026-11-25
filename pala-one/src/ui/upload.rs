@@ -16,7 +16,14 @@ pub struct UploadScreen {
     pub reset_requested: bool,
 }
 
+impl Default for UploadScreen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl UploadScreen {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             ssid: None,
@@ -29,7 +36,7 @@ impl UploadScreen {
 }
 
 impl Screen for UploadScreen {
-    fn title(&self) -> &str {
+    fn title(&self) -> &'static str {
         "Web Upload"
     }
 
@@ -42,29 +49,32 @@ impl Screen for UploadScreen {
         let body_style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
 
         if self.is_ap {
-            Text::new("WiFi Active (AP)", Point::new(10, 40), title_style.clone()).draw(display)?;
-            Text::new("Network: Pala-One", Point::new(10, 60), body_style.clone()).draw(display)?;
-            Text::new("Open http://192.168.71.1/", Point::new(10, 80), body_style.clone()).draw(display)?;
+            Text::new("WiFi Active (AP)", Point::new(10, 38), title_style.clone()).draw(display)?;
+            Text::new("Network: Pala-One", Point::new(10, 56), body_style.clone()).draw(display)?;
+            Text::new("Open http://192.168.71.1/", Point::new(10, 74), body_style.clone()).draw(display)?;
             
             let state_str = self.improv_state.unwrap_or("Ready");
             let mut state_msg = alloc::string::String::new();
-            let _ = core::fmt::write(&mut state_msg, format_args!("Status: {}", state_str));
-            Text::new(&state_msg, Point::new(10, 100), body_style.clone()).draw(display)?;
+            let _ = core::fmt::write(&mut state_msg, format_args!("Status: {state_str}"));
+            Text::new(&state_msg, Point::new(10, 92), body_style.clone()).draw(display)?;
+            Text::new("3x/Hold: Exit", Point::new(10, 114), body_style).draw(display)?;
         } else {
-            Text::new("WiFi Connected", Point::new(10, 40), title_style.clone()).draw(display)?;
+            let heading = if self.ip.is_some() { "WiFi Connected" } else { "Connecting to WiFi..." };
+            Text::new(heading, Point::new(10, 38), title_style.clone()).draw(display)?;
             
             let ssid = self.ssid.as_deref().unwrap_or("Unknown");
             let mut ssid_msg = alloc::string::String::new();
-            let _ = core::fmt::write(&mut ssid_msg, format_args!("Network: {}", ssid));
-            Text::new(&ssid_msg, Point::new(10, 60), body_style.clone()).draw(display)?;
-                        if let Some(ip) = &self.ip {
+            let _ = core::fmt::write(&mut ssid_msg, format_args!("Network: {ssid}"));
+            Text::new(&ssid_msg, Point::new(10, 56), body_style.clone()).draw(display)?;
+            if let Some(ip) = &self.ip {
                 let mut ip_msg = alloc::string::String::new();
-                let _ = core::fmt::write(&mut ip_msg, format_args!("Open http://{}/", ip));
-                Text::new(&ip_msg, Point::new(10, 80), body_style.clone()).draw(display)?;
-                Text::new("Status: Done Provisioning", Point::new(10, 100), body_style.clone()).draw(display)?;
+                let _ = core::fmt::write(&mut ip_msg, format_args!("Open http://{ip}/"));
+                Text::new(&ip_msg, Point::new(10, 74), body_style.clone()).draw(display)?;
+                Text::new("Status: Ready", Point::new(10, 92), body_style.clone()).draw(display)?;
             } else {
-                Text::new("Obtaining IP (DHCP)...", Point::new(10, 80), body_style.clone()).draw(display)?;
+                Text::new("Obtaining IP (DHCP)...", Point::new(10, 74), body_style.clone()).draw(display)?;
             }
+            Text::new("2x: Reset WiFi | 3x/Hold: Exit", Point::new(10, 114), body_style).draw(display)?;
         }
 
         Ok(())
@@ -72,10 +82,10 @@ impl Screen for UploadScreen {
 
     fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> Option<super::ScreenType> {
         match event {
-            ButtonEvent::LongPress | ButtonEvent::DoublePress | ButtonEvent::TriplePress => {
+            ButtonEvent::LongPress | ButtonEvent::TriplePress => {
                 Some(ScreenType::Library)
             }
-            ButtonEvent::ShortPress => {
+            ButtonEvent::DoublePress => {
                 let _ = fs.remove(littlefs2::path!(".wifi_ssid"));
                 let _ = fs.remove(littlefs2::path!(".wifi_pass"));
                 self.reset_requested = true;

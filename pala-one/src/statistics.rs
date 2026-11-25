@@ -17,12 +17,12 @@ impl Statistics {
         let _ = fs.open_file_and_then(littlefs2::path!(".statistics"), |file| {
             let mut buf = [0u8; 32];
             if file.read(&mut buf).unwrap_or(0) == 32 {
-                stats.pages_read = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-                stats.button_presses = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-                stats.current_streak = u32::from_le_bytes(buf[16..20].try_into().unwrap());
-                stats.longest_streak = u32::from_le_bytes(buf[20..24].try_into().unwrap());
-                stats.total_sessions = u32::from_le_bytes(buf[24..28].try_into().unwrap());
-                stats.bitmap = u32::from_le_bytes(buf[28..32].try_into().unwrap());
+                stats.pages_read = u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+                stats.button_presses = u64::from_le_bytes([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
+                stats.current_streak = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+                stats.longest_streak = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                stats.total_sessions = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
+                stats.bitmap = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]);
             }
             Ok(())
         });

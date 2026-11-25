@@ -288,6 +288,24 @@
                 {BOOK_LIST}
             </ul>
         </div>
+
+        <!-- Wi-Fi Settings Card -->
+        <div class="card">
+            <h2>Wi-Fi Settings</h2>
+            <p style="color: var(--text-muted); font-size: 0.9rem; margin-top: 0;">
+                Configure your home Wi-Fi so Upload mode connects automatically.
+            </p>
+            <div style="display: flex; flex-direction: column; gap: 0.75rem;">
+                <input id="wifiSsid" type="text" placeholder="Wi-Fi Network (SSID)" maxlength="32"
+                    style="padding: 0.75rem 1rem; border-radius: 10px; border: 1px solid var(--surface-border); background: rgba(0,0,0,0.25); color: var(--text-main); font-size: 1rem;">
+                <input id="wifiPass" type="password" placeholder="Password (leave blank if open)" maxlength="64"
+                    style="padding: 0.75rem 1rem; border-radius: 10px; border: 1px solid var(--surface-border); background: rgba(0,0,0,0.25); color: var(--text-main); font-size: 1rem;">
+                <button type="button" onclick="saveWifi()"
+                    style="padding: 0.75rem 1.25rem; border-radius: 10px; border: none; background: var(--primary); color: white; font-weight: 600; font-size: 1rem; cursor: pointer;">
+                    Save Wi-Fi
+                </button>
+            </div>
+        </div>
     </div>
 
     <footer>
@@ -363,7 +381,7 @@
                         window.location.reload();
                     }, 1500);
                 } else {
-                    progressStatus.textContent = 'Error: ' + xhr.statusText;
+                    progressStatus.textContent = xhr.responseText || ('Error: ' + xhr.statusText);
                     progressPercent.textContent = '';
                     progressBar.style.background = '#ef4444';
                     setTimeout(() => {
@@ -401,6 +419,26 @@
                         else alert("Failed to delete.");
                     });
             }
+        }
+
+        function saveWifi() {
+            const ssid = document.getElementById('wifiSsid').value.trim();
+            const pass = document.getElementById('wifiPass').value;
+            if (!ssid) {
+                alert('Please enter a Wi-Fi SSID.');
+                return;
+            }
+            fetch('/wifi?ssid=' + encodeURIComponent(ssid) + '&pass=' + encodeURIComponent(pass), { method: 'POST' })
+                .then(async res => {
+                    const msg = await res.text();
+                    if (res.ok) {
+                        toast.textContent = msg || 'Wi-Fi Saved!';
+                        toast.classList.add('show');
+                        setTimeout(() => toast.classList.remove('show'), 2500);
+                    } else {
+                        alert(msg || 'Failed to save Wi-Fi.');
+                    }
+                });
         }
     </script>
 </body>

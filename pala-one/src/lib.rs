@@ -1,5 +1,10 @@
+//! Pala One E-Reader Firmware Library.
+//!
+//! Provides hardware-backed storage ([`storage`]), single-button gesture decoding
+//! ([`input`]), persistent settings and reading statistics ([`settings`], [`statistics`]),
+//! e-ink UI screens ([`ui`]), and the Wi-Fi / Improv Serial web portal ([`web`]).
+
 #![no_std]
-#![allow(clippy::collapsible_if, clippy::manual_flatten, clippy::redundant_pattern_matching, clippy::new_without_default)]
 
 extern crate alloc;
 

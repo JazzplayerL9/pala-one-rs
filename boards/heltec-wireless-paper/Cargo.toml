@@ -5,8 +5,11 @@ edition = "2024"
 
 [dependencies]
 esp-hal = { version = "1.1.1", features = ["esp32s3", "unstable"] }
-embedded-hal = { version = "*" }
-embedded-hal-bus = { version = "*" }
-epd-waveshare = { version = "*" }
-embedded-graphics = { version = "*" }
-log = { version = "*" }
+embedded-hal = { version = "1.0.0" }
+embedded-hal-bus = { version = "0.3.0" }
+epd-waveshare = { version = "0.6.0" }
+embedded-graphics = { version = "0.8.2" }
+log = { version = "0.4.31" }
+
+[lints]
+workspace = true

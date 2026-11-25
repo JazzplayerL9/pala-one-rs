@@ -1,3 +1,8 @@
+//! `LittleFS2` NOR-flash storage driver for the ESP32-S3 `storage` partition.
+//!
+//! Maps a 4.31 MB region starting at flash offset `0x3B0000` (`4096`-byte erase blocks,
+//! `128`-byte read/write/cache/lookahead sizes) to [`littlefs2::driver::Storage`].
+
 use esp_storage::FlashStorage;
 use embedded_storage::{ReadStorage, Storage as _};
 use littlefs2::driver::Storage;
@@ -6,15 +11,22 @@ use littlefs2::consts;
 pub const BLOCK_SIZE: usize = 4096;
 pub const READ_SIZE: usize = 128;
 pub const WRITE_SIZE: usize = 128;
-pub const STORAGE_OFFSET: usize = 0x3B0000;
-pub const STORAGE_SIZE: usize = 0x450000;
+pub const STORAGE_OFFSET: usize = 0x003B_0000;
+pub const STORAGE_SIZE: usize = 0x0045_0000;
 pub const BLOCK_COUNT: usize = STORAGE_SIZE / BLOCK_SIZE;
 
 pub struct PalaStorage {
     flash: FlashStorage,
 }
 
+impl Default for PalaStorage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PalaStorage {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             flash: FlashStorage::new(),

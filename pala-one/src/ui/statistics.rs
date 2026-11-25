@@ -15,13 +15,14 @@ pub struct StatisticsScreen {
 }
 
 impl StatisticsScreen {
+    #[must_use]
     pub fn new(stats: Statistics) -> Self {
         Self { stats }
     }
 }
 
 impl Screen for StatisticsScreen {
-    fn title(&self) -> &str {
+    fn title(&self) -> &'static str {
         "Statistics"
     }
 

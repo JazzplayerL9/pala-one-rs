@@ -1,3 +1,9 @@
+//! Single-button gesture decoder for the Pala One E-Reader.
+//!
+//! Classifies active-low GPIO button presses into [`ButtonEvent::ShortPress`],
+//! [`ButtonEvent::DoublePress`], [`ButtonEvent::TriplePress`] (using a 400 ms
+//! inter-click window), and [`ButtonEvent::LongPress`] (held > 800 ms).
+
 use esp_hal::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +23,14 @@ pub struct ButtonState {
     long_press_fired: bool,
 }
 
+impl Default for ButtonState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ButtonState {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             last_press_time: None,
@@ -62,20 +75,18 @@ impl ButtonState {
         }
 
         // While pressed, check for long press
-        if self.is_pressed && !self.long_press_fired {
-            if let Some(press) = self.last_press_time {
-                if now - press > Duration::from_millis(800) {
+        if self.is_pressed && !self.long_press_fired
+            && let Some(press) = self.last_press_time
+                && now - press > Duration::from_millis(800) {
                     self.long_press_fired = true;
                     self.click_count = 0;
                     return ButtonEvent::LongPress;
                 }
-            }
-        }
 
         // Check if click timeout occurred
-        if !self.is_pressed && self.click_count > 0 {
-            if let Some(release) = self.last_release_time {
-                if now - release >= Duration::from_millis(400) {
+        if !self.is_pressed && self.click_count > 0
+            && let Some(release) = self.last_release_time
+                && now - release >= Duration::from_millis(400) {
                     event = match self.click_count {
                         1 => ButtonEvent::ShortPress,
                         2 => ButtonEvent::DoublePress,
@@ -83,8 +94,6 @@ impl ButtonState {
                     };
                     self.click_count = 0;
                 }
-            }
-        }
 
         event
     }

@@ -41,7 +41,8 @@ pub struct HeltecWirelessPaper<'d> {
     pub revision: BoardRevision,
 }
 
-impl<'d> HeltecWirelessPaper<'d> {
+impl HeltecWirelessPaper<'_> {
+    #[must_use]
     pub fn new(peripherals: Peripherals, revision: BoardRevision) -> Self {
         info!("BSP: Enabling Vext power rail...");
         // 1. Initialize Vext (Active LOW to enable power for display/peripherals)
@@ -176,7 +177,7 @@ impl<'d> HeltecWirelessPaper<'d> {
     }
     
     /// Safely powers down peripherals and prepares the board for deep sleep.
-    /// This prevents current leakage through the display or LoRa SPI lines.
+    /// This prevents current leakage through the display or `LoRa` SPI lines.
     pub fn prepare_for_sleep(&mut self) {
         info!("BSP: Preparing for deep sleep...");
         

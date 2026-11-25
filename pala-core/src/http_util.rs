@@ -1,0 +1,135 @@
+use alloc::{format, string::String, vec::Vec};
+
+/// Decode percent-encoded and `+`-encoded URL components.
+#[must_use]
+pub fn url_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = core::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| String::from(input))
+}
+
+/// Extract a query parameter value from the first HTTP request line.
+#[must_use]
+pub fn extract_query_param(req: &str, key: &str) -> Option<String> {
+    let first_line = req.lines().next()?;
+    let query_start = first_line.find('?')?;
+    let query_end = first_line[query_start..]
+        .find(' ')
+        .map_or(first_line.len(), |i| query_start + i);
+    let query = &first_line[query_start + 1..query_end];
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key {
+                return Some(url_decode(v));
+            }
+    }
+    None
+}
+
+/// Parse `Content-Length` case-insensitively from raw HTTP headers.
+#[must_use]
+pub fn parse_content_length(headers: &str) -> usize {
+    for line in headers.split("\r\n") {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("Content-Length")
+                && let Ok(val) = value.trim().parse::<usize>() {
+                    return val;
+                }
+    }
+    0
+}
+
+/// Sanitize a filename into a flat `/name\0` `LittleFS` path buffer.
+#[must_use]
+pub fn sanitize_flat_filename(filename: &str) -> Option<&str> {
+    let clean = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    if clean.is_empty() || clean == "." || clean == ".." || clean.contains('\0') {
+        return None;
+    }
+    if clean.len() > 62 {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Escape HTML/attribute special characters.
+#[must_use]
+pub fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Format a byte count into a human-readable KB/MB string.
+#[must_use]
+pub fn format_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        let mb_tenths = (bytes * 10) / (1024 * 1024);
+        format!("{}.{} MB", mb_tenths / 10, mb_tenths % 10)
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_urls_and_queries() {
+        assert_eq!(url_decode("My%20Book+v2%21.txt"), "My Book v2!.txt");
+        let req = "POST /upload?file=Dune%201.txt&overwrite=0 HTTP/1.1\r\nContent-Length: 42\r\n\r\n";
+        assert_eq!(extract_query_param(req, "file").as_deref(), Some("Dune 1.txt"));
+        assert_eq!(extract_query_param(req, "overwrite").as_deref(), Some("0"));
+        assert_eq!(extract_query_param(req, "missing"), None);
+    }
+
+    #[test]
+    fn parses_content_length_case_insensitively() {
+        let headers = "POST /upload HTTP/1.1\r\nhost: 192.168.71.1\r\ncontent-length: 12345\r\n";
+        assert_eq!(parse_content_length(headers), 12345);
+    }
+
+    #[test]
+    fn sanitizes_filenames_against_traversal() {
+        assert_eq!(sanitize_flat_filename("../../etc/passwd"), Some("passwd"));
+        assert_eq!(sanitize_flat_filename(".."), None);
+        assert_eq!(sanitize_flat_filename(""), None);
+        assert_eq!(sanitize_flat_filename("bad\0name"), None);
+    }
+
+    #[test]
+    fn formats_bytes() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(4096), "4 KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 + 512 * 1024), "3.5 MB");
+    }
+}

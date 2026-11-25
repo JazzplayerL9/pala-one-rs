@@ -1,4 +1,15 @@
+//! Wireless networking, captive-portal services, and Improv Wi-Fi Serial provisioning.
+//!
+//! [`WebManager`] coordinates two mutually exclusive Wi-Fi modes:
+//! - **Access Point (`Pala-One`)**: Runs a DHCP server (UDP port 67), a captive-portal
+//!   DNS responder (UDP port 53) that resolves all queries to `192.168.71.1`, an HTTP
+//!   portal (TCP port 80), and an Improv Serial parser over `UART0`.
+//! - **Station**: Connects to saved Wi-Fi credentials with a cooperative 15-second
+//!   association timeout and a non-blocking 20-second DHCP timeout, automatically falling
+//!   back to AP mode on failure.
+
 pub mod dhcp;
+pub mod dns;
 pub mod http;
 
 use esp_radio::wifi::{
@@ -8,7 +19,7 @@ use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{IpCidr, Ipv4Address, Ipv4Cidr, HardwareAddress};
-use embedded_hal::delay::DelayNs;
+use esp_hal::time::{Duration, Instant as HalInstant};
 
 
 #[allow(dead_code)]
@@ -109,13 +120,12 @@ impl ImprovParser {
                 let payload = self.buffer[9..(9 + data_len)].to_vec();
                 self.position = 0;
                 
-                if packet_type == TYPE_RPC {
-                    if payload.len() >= 2 {
+                if packet_type == TYPE_RPC
+                    && payload.len() >= 2 {
                         let cmd = payload[0];
                         let cmd_data = payload[2..].to_vec();
                         return ParseResult::RpcCommand { cmd, data: cmd_data };
                     }
-                }
             }
         }
         
@@ -123,14 +133,18 @@ impl ImprovParser {
     }
 }
 
-fn send_state(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, state: ImprovState) {
+fn send_improv_byte(
+    uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>,
+    packet_type: u8,
+    value: u8,
+) {
     let mut data = [0u8; 11];
     data[0..6].copy_from_slice(b"IMPROV");
     data[6] = 1;
-    data[7] = TYPE_CURRENT_STATE;
+    data[7] = packet_type;
     data[8] = 1;
-    data[9] = state as u8;
-    
+    data[9] = value;
+
     let mut checksum = 0u8;
     for &b in &data[0..10] {
         checksum = checksum.wrapping_add(b);
@@ -139,20 +153,12 @@ fn send_state(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, state: Impr
     let _ = uart.write(&data);
 }
 
+fn send_state(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, state: ImprovState) {
+    send_improv_byte(uart, TYPE_CURRENT_STATE, state as u8);
+}
+
 fn send_error(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, error: ImprovError) {
-    let mut data = [0u8; 11];
-    data[0..6].copy_from_slice(b"IMPROV");
-    data[6] = 1;
-    data[7] = TYPE_ERROR_STATE;
-    data[8] = 1;
-    data[9] = error as u8;
-    
-    let mut checksum = 0u8;
-    for &b in &data[0..10] {
-        checksum = checksum.wrapping_add(b);
-    }
-    data[10] = checksum;
-    let _ = uart.write(&data);
+    send_improv_byte(uart, TYPE_ERROR_STATE, error as u8);
 }
 
 fn build_rpc_payload(cmd: u8, items: &[&str]) -> alloc::vec::Vec<u8> {
@@ -220,6 +226,39 @@ fn parse_wifi_settings(data: &[u8]) -> Option<(alloc::string::String, alloc::str
     Some((ssid, password))
 }
 
+const STATION_DHCP_TIMEOUT: Duration = Duration::from_secs(20);
+const HTTP_SOCKET_COUNT: usize = 3;
+
+fn create_http_socket<'a>() -> tcp::Socket<'a> {
+    let rx_buf = tcp::SocketBuffer::new(alloc::vec![0; 16384]);
+    let tx_buf = tcp::SocketBuffer::new(alloc::vec![0; 4096]);
+    tcp::Socket::new(rx_buf, tx_buf)
+}
+
+fn add_http_sockets(http_server: &mut http::HttpServer, sockets: &mut SocketSet<'_>) {
+    http_server.clear_sockets();
+    for _ in 0..HTTP_SOCKET_COUNT {
+        let handle = sockets.add(create_http_socket());
+        http_server.add_socket(handle);
+    }
+}
+
+fn create_dhcp_server_socket<'a>() -> udp::Socket<'a> {
+    let rx_buf = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0; 1024]);
+    let tx_buf = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0; 1024]);
+    let mut dhcp_socket = udp::Socket::new(rx_buf, tx_buf);
+    let _ = dhcp_socket.bind(67);
+    dhcp_socket
+}
+
+fn create_dns_server_socket<'a>() -> udp::Socket<'a> {
+    let rx_buffer = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0; 1024]);
+    let tx_buffer = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0; 1024]);
+    let mut dns_socket = udp::Socket::new(rx_buffer, tx_buffer);
+    let _ = dns_socket.bind(53);
+    dns_socket
+}
+
 pub enum WebState {
     AccessPoint,
     Station {
@@ -227,6 +266,8 @@ pub enum WebState {
         ip: alloc::string::String,
         dhcp_client_handle: smoltcp::iface::SocketHandle,
         connected: bool,
+        started_at: HalInstant,
+        improv_pending: bool,
     },
 }
 
@@ -238,6 +279,7 @@ pub struct WebManager<'a> {
     iface: Interface,
     sockets: SocketSet<'a>,
     dhcp_server: dhcp::DhcpServer,
+    dns_server: dns::DnsServer,
     http_server: http::HttpServer,
     improv_parser: ImprovParser,
     improv_state: ImprovState,
@@ -247,13 +289,14 @@ impl<'a> WebManager<'a> {
     pub fn new(
         wifi: esp_hal::peripherals::WIFI<'a>,
     ) -> Result<Self, esp_radio::wifi::WifiError> {
-        let (mut controller, interfaces) = esp_radio::wifi::new(wifi, Default::default()).unwrap();
+        let (mut controller, interfaces) =
+            esp_radio::wifi::new(wifi, esp_radio::wifi::ControllerConfig::default())?;
         let station_device = interfaces.station;
         let mut ap_device = interfaces.access_point;
         
         controller.set_config(&WifiConfig::AccessPoint(
             AccessPointConfig::default().with_ssid("Pala-One")
-        )).unwrap();
+        ))?;
 
         let config = Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress(
             ap_device.mac_address()
@@ -262,23 +305,19 @@ impl<'a> WebManager<'a> {
         let mut smoltcp_device = SmoltcpDevice { interface: &mut ap_device };
         let mut iface = Interface::new(config, &mut smoltcp_device, Instant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
-            addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::new(192, 168, 71, 1), 24))).unwrap();
+            let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::new(192, 168, 71, 1), 24)));
         });
 
         let mut sockets = SocketSet::new(alloc::vec![]);
 
         let mut dhcp_server = dhcp::DhcpServer::new();
-        let dhcp_rx_buffer = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0; 1024]);
-        let dhcp_tx_buffer = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0; 1024]);
-        let mut dhcp_socket = udp::Socket::new(dhcp_rx_buffer, dhcp_tx_buffer);
-        dhcp_socket.bind(67).unwrap();
-        dhcp_server.socket_handle = sockets.add(dhcp_socket);
+        dhcp_server.socket_handle = sockets.add(create_dhcp_server_socket());
+
+        let mut dns_server = dns::DnsServer::new();
+        dns_server.socket_handle = sockets.add(create_dns_server_socket());
 
         let mut http_server = http::HttpServer::new();
-        let http_rx_buffer = tcp::SocketBuffer::new(alloc::vec![0; 32768]);
-        let http_tx_buffer = tcp::SocketBuffer::new(alloc::vec![0; 8192]);
-        let http_socket = tcp::Socket::new(http_rx_buffer, http_tx_buffer);
-        http_server.socket_handle = sockets.add(http_socket);
+        add_http_sockets(&mut http_server, &mut sockets);
 
         Ok(Self {
             controller,
@@ -288,6 +327,7 @@ impl<'a> WebManager<'a> {
             iface,
             sockets,
             dhcp_server,
+            dns_server,
             http_server,
             improv_parser: ImprovParser::new(),
             improv_state: ImprovState::Authorized,
@@ -306,21 +346,13 @@ impl<'a> WebManager<'a> {
         let mut smoltcp_device = SmoltcpDevice { interface: &mut self.ap_device };
         let mut iface = Interface::new(config, &mut smoltcp_device, Instant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
-            addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::new(192, 168, 71, 1), 24))).unwrap();
+            let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::new(192, 168, 71, 1), 24)));
         });
 
         let mut sockets = SocketSet::new(alloc::vec![]);
-
-        let dhcp_rx_buffer = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0; 1024]);
-        let dhcp_tx_buffer = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0; 1024]);
-        let mut dhcp_socket = udp::Socket::new(dhcp_rx_buffer, dhcp_tx_buffer);
-        let _ = dhcp_socket.bind(67);
-        self.dhcp_server.socket_handle = sockets.add(dhcp_socket);
-
-        let http_rx_buffer = tcp::SocketBuffer::new(alloc::vec![0; 32768]);
-        let http_tx_buffer = tcp::SocketBuffer::new(alloc::vec![0; 8192]);
-        let http_socket = tcp::Socket::new(http_rx_buffer, http_tx_buffer);
-        self.http_server.socket_handle = sockets.add(http_socket);
+        self.dhcp_server.socket_handle = sockets.add(create_dhcp_server_socket());
+        self.dns_server.socket_handle = sockets.add(create_dns_server_socket());
+        add_http_sockets(&mut self.http_server, &mut sockets);
 
         self.iface = iface;
         self.sockets = sockets;
@@ -331,14 +363,28 @@ impl<'a> WebManager<'a> {
         }
     }
 
-    pub async fn setup_station(&mut self, ssid: &str, password: &str) -> Result<(), esp_radio::wifi::WifiError> {
+    pub async fn setup_station(&mut self, ssid: &str, password: &str) -> Result<(), ()> {
+        let pass = password.into();
         self.controller.set_config(&WifiConfig::Station(
             StationConfig::default()
                 .with_ssid(ssid)
-                .with_password(password.try_into().unwrap())
-        ))?;
+                .with_password(pass)
+        )).map_err(|_| ())?;
         
-        self.controller.connect_async().await?;
+        match embassy_futures::select::select(
+            self.controller.connect_async(),
+            embassy_time::Timer::after(embassy_time::Duration::from_secs(15)),
+        )
+        .await
+        {
+            embassy_futures::select::Either::First(res) => {
+                res.map(|_| ()).map_err(|_| ())?;
+            }
+            embassy_futures::select::Either::Second(()) => {
+                let _ = self.controller.disconnect_async().await;
+                return Err(());
+            }
+        }
         
         let config = Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress(
             self.station_device.mac_address()
@@ -351,11 +397,7 @@ impl<'a> WebManager<'a> {
         
         let dhcp_socket = smoltcp::socket::dhcpv4::Socket::new();
         let dhcp_client_handle = sockets.add(dhcp_socket);
-        
-        let http_rx_buffer = tcp::SocketBuffer::new(alloc::vec![0; 32768]);
-        let http_tx_buffer = tcp::SocketBuffer::new(alloc::vec![0; 8192]);
-        let http_socket = tcp::Socket::new(http_rx_buffer, http_tx_buffer);
-        self.http_server.socket_handle = sockets.add(http_socket);
+        add_http_sockets(&mut self.http_server, &mut sockets);
         
         self.iface = iface;
         self.sockets = sockets;
@@ -364,6 +406,8 @@ impl<'a> WebManager<'a> {
             ip: alloc::string::String::new(),
             dhcp_client_handle,
             connected: false,
+            started_at: HalInstant::now(),
+            improv_pending: false,
         };
         
         Ok(())
@@ -377,6 +421,9 @@ impl<'a> WebManager<'a> {
     ) {
         let timestamp = smoltcp::time::Instant::from_millis(timestamp_ms as i64);
 
+        let mut fallback_to_ap = false;
+        let mut uart = uart;
+
         match &mut self.state {
             WebState::AccessPoint => {
                 let mut smoltcp_device = SmoltcpDevice {
@@ -384,44 +431,69 @@ impl<'a> WebManager<'a> {
                 };
                 self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
                 self.dhcp_server.process(&mut self.sockets);
+                self.dns_server.process(&mut self.sockets);
                 self.http_server.process(&mut self.sockets, fs);
                 
-                if let Some(u) = uart {
+                if let Some(u) = uart.as_deref_mut() {
                     self.poll_improv(u, fs).await;
                 }
             }
-            WebState::Station { ssid: _, ip, dhcp_client_handle, connected } => {
+            WebState::Station { ssid: _, ip, dhcp_client_handle, connected, started_at, improv_pending } => {
                 let mut smoltcp_device = SmoltcpDevice {
                     interface: &mut self.station_device,
                 };
                 self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
                 
-                if !*connected {
+                if *connected {
+                    self.http_server.process(&mut self.sockets, fs);
+                } else {
                     let dhcp_socket = self.sockets.get_mut::<smoltcp::socket::dhcpv4::Socket>(*dhcp_client_handle);
                     if let Some(event) = dhcp_socket.poll() {
                         match event {
                             smoltcp::socket::dhcpv4::Event::Configured(config) => {
                                 self.iface.update_ip_addrs(|addrs| {
-                                    addrs.push(IpCidr::Ipv4(config.address)).unwrap();
+                                    let _ = addrs.push(IpCidr::Ipv4(config.address));
                                 });
                                 if let Some(router) = config.router {
-                                    self.iface.routes_mut().add_default_ipv4_route(router).unwrap();
+                                    let _ = self.iface.routes_mut().add_default_ipv4_route(router);
                                 }
                                 let addr = config.address.address();
                                 let octets = addr.octets();
                                 *ip = alloc::format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]);
                                 *connected = true;
+
+                                if *improv_pending {
+                                    *improv_pending = false;
+                                    if let Some(u) = uart.as_deref_mut() {
+                                        send_error(u, ImprovError::NoError);
+                                        self.improv_state = ImprovState::Provisioned;
+                                        send_state(u, self.improv_state);
+                                        let local_url = alloc::format!("http://{ip}");
+                                        send_rpc_response(u, CMD_WIFI_SETTINGS, &[&local_url]);
+                                    }
+                                }
                             }
                             smoltcp::socket::dhcpv4::Event::Deconfigured => {
                                 *connected = false;
                                 ip.clear();
+                                *started_at = HalInstant::now();
                             }
                         }
+                    } else if started_at.elapsed() >= STATION_DHCP_TIMEOUT {
+                        if *improv_pending {
+                            *improv_pending = false;
+                            if let Some(u) = uart.as_deref_mut() {
+                                send_error(u, ImprovError::UnableToConnect);
+                            }
+                        }
+                        fallback_to_ap = true;
                     }
-                } else {
-                    self.http_server.process(&mut self.sockets, fs);
                 }
             }
+        }
+
+        if fallback_to_ap {
+            self.setup_ap(uart);
         }
     }
 
@@ -430,7 +502,7 @@ impl<'a> WebManager<'a> {
         uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
     ) {
-        if uart.read_ready() {
+        while uart.read_ready() {
             let mut byte_buf = [0u8; 1];
             if let Ok(1) = uart.read(&mut byte_buf) {
                 let b = byte_buf[0];
@@ -455,79 +527,20 @@ impl<'a> WebManager<'a> {
                                     
                                     crate::settings::save_wifi_credentials(fs, &ssid, &password);
                                     
-                                    match self.setup_station(&ssid, &password).await {
-                                        Ok(_) => {
-                                            let mut ip_str = alloc::string::String::new();
-                                            let mut connected = false;
-                                            let conn_start = esp_hal::time::Instant::now();
-                                            let mut delay = esp_hal::delay::Delay::new();
-                                            let dhcp_client_handle = match &self.state {
-                                                WebState::Station { dhcp_client_handle, .. } => *dhcp_client_handle,
-                                                _ => unreachable!(),
-                                            };
-                                            
-                                            while conn_start.elapsed() < esp_hal::time::Duration::from_secs(15) {
-                                                let elapsed_ms = esp_hal::time::Instant::now().duration_since_epoch().as_millis() as i64;
-                                                let timestamp = smoltcp::time::Instant::from_millis(elapsed_ms);
-                                                
-                                                let mut smoltcp_device = SmoltcpDevice {
-                                                    interface: &mut self.station_device,
-                                                };
-                                                self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
-                                                
-                                                let dhcp_socket = self.sockets.get_mut::<smoltcp::socket::dhcpv4::Socket>(dhcp_client_handle);
-                                                if let Some(event) = dhcp_socket.poll() {
-                                                    match event {
-                                                        smoltcp::socket::dhcpv4::Event::Configured(config) => {
-                                                            self.iface.update_ip_addrs(|addrs| {
-                                                                addrs.push(IpCidr::Ipv4(config.address)).unwrap();
-                                                            });
-                                                            if let Some(router) = config.router {
-                                                                self.iface.routes_mut().add_default_ipv4_route(router).unwrap();
-                                                            }
-                                                            let addr = config.address.address();
-                                                            let octets = addr.octets();
-                                                            ip_str = alloc::format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]);
-                                                            connected = true;
-                                                            break;
-                                                        }
-                                                        smoltcp::socket::dhcpv4::Event::Deconfigured => {}
-                                                    }
-                                                }
-                                                delay.delay_ms(10);
-                                            }
-                                            
-                                            if connected {
-                                                send_error(uart, ImprovError::NoError);
-                                                self.improv_state = ImprovState::Provisioned;
-                                                send_state(uart, self.improv_state);
-                                                
-                                                let local_url = alloc::format!("http://{}", ip_str);
-                                                send_rpc_response(uart, CMD_WIFI_SETTINGS, &[&local_url]);
-                                                
-                                                self.state = WebState::Station {
-                                                    ssid: ssid.clone(),
-                                                    ip: ip_str,
-                                                    dhcp_client_handle,
-                                                    connected: true,
-                                                };
-                                            } else {
-                                                self.improv_state = ImprovState::Authorized;
-                                                send_state(uart, self.improv_state);
-                                                send_error(uart, ImprovError::UnableToConnect);
-                                                self.setup_ap(Some(uart));
-                                            }
+                                    if let Ok(()) = self.setup_station(&ssid, &password).await {
+                                        if let WebState::Station { improv_pending, .. } = &mut self.state {
+                                            *improv_pending = true;
                                         }
-                                        Err(_) => {
-                                            self.improv_state = ImprovState::Authorized;
-                                            send_state(uart, self.improv_state);
-                                            send_error(uart, ImprovError::UnableToConnect);
-                                            self.setup_ap(Some(uart));
-                                        }
+                                        // Break out of UART loop while station DHCP completes asynchronously in poll()
+                                        break;
                                     }
-                                } else {
-                                    send_error(uart, ImprovError::InvalidRpc);
+                                    self.improv_state = ImprovState::Authorized;
+                                    send_state(uart, self.improv_state);
+                                    send_error(uart, ImprovError::UnableToConnect);
+                                    self.setup_ap(Some(uart));
+                                    break;
                                 }
+                                send_error(uart, ImprovError::InvalidRpc);
                             }
                             CMD_GET_WIFI_NETWORKS => {
                                 send_rpc_response(uart, CMD_GET_WIFI_NETWORKS, &[]);
@@ -546,6 +559,13 @@ impl<'a> WebManager<'a> {
         }
     }
 
+    pub fn take_activity(&mut self) -> bool {
+        let act = self.http_server.had_activity;
+        self.http_server.had_activity = false;
+        act
+    }
+
+    #[must_use]
     pub fn get_status(&self) -> (Option<alloc::string::String>, Option<alloc::string::String>, bool, Option<&'static str>) {
         match &self.state {
             WebState::AccessPoint => {
@@ -572,7 +592,7 @@ pub struct SmoltcpDevice<'a, 'd> {
     pub interface: &'a mut esp_radio::wifi::Interface<'d>,
 }
 
-impl<'a, 'd> smoltcp::phy::Device for SmoltcpDevice<'a, 'd> {
+impl smoltcp::phy::Device for SmoltcpDevice<'_, '_> {
     type RxToken<'b> = RxWrapper where Self: 'b;
     type TxToken<'b> = TxWrapper where Self: 'b;
     

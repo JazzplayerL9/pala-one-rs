@@ -9,7 +9,9 @@ use heltec_wireless_paper::HeltecDisplay;
 use alloc::vec::Vec;
 use u8g2_fonts::{fonts, U8g2TextStyle};
 
-use alloc::string::String;
+use alloc::{format, string::String};
+use pala_core::bookmarks::{Bookmark, decode_bookmarks, encode_bookmarks, toggle_bookmark};
+use pala_core::page_history::{decode_page_history, encode_page_history};
 
 pub struct ReaderScreen {
     filename: String,
@@ -18,9 +20,15 @@ pub struct ReaderScreen {
     progress_loaded: bool,
     current_page_bytes: usize,
     file_size: usize,
+    bookmarks: Vec<Bookmark>,
+    menu_open: bool,
+    menu_cursor: usize,
+    bookmark_list_open: bool,
+    bookmark_cursor: usize,
 }
 
 impl ReaderScreen {
+    #[must_use]
     pub fn new(filename: String) -> Self {
         Self {
             filename,
@@ -29,19 +37,75 @@ impl ReaderScreen {
             progress_loaded: false,
             current_page_bytes: 0,
             file_size: 0,
+            bookmarks: Vec::new(),
+            menu_open: false,
+            menu_cursor: 0,
+            bookmark_list_open: false,
+            bookmark_cursor: 0,
         }
     }
 
-    fn get_prog_path<'b>(&self, buf: &'b mut [u8; 64]) -> Result<&'b str, core::str::Utf8Error> {
+    fn get_meta_path<'b>(&self, ext: &[u8], buf: &'b mut [u8; 64]) -> Result<&'b str, core::str::Utf8Error> {
         buf[0] = b'/';
         buf[1] = b'.';
         let name_bytes = self.filename.as_bytes();
-        let copy_len = core::cmp::min(name_bytes.len(), 58);
-        buf[2..2+copy_len].copy_from_slice(&name_bytes[..copy_len]);
-        buf[2+copy_len] = b'.';
-        buf[2+copy_len+1] = b'p';
-        buf[2+copy_len+2] = 0;
-        core::str::from_utf8(&buf[..2+copy_len+3])
+        let max_name = 64 - 3 - ext.len();
+        let copy_len = core::cmp::min(name_bytes.len(), max_name);
+        buf[2..2 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
+        buf[2 + copy_len] = b'.';
+        let ext_start = 3 + copy_len;
+        buf[ext_start..ext_start + ext.len()].copy_from_slice(ext);
+        buf[ext_start + ext.len()] = 0;
+        core::str::from_utf8(&buf[..=(ext_start + ext.len())])
+    }
+
+    fn is_bookmarked(&self) -> bool {
+        self.bookmarks.iter().any(|b| b.offset == self.page_offset)
+    }
+
+    fn save_progress(&self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
+        let mut buf = [0u8; 64];
+        if let Ok(path_str) = self.get_meta_path(b"p", &mut buf)
+            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
+                let offset_str = format!("{}", self.page_offset);
+                let _ = fs.open_file_with_options_and_then(
+                    |opts| opts.write(true).create(true).truncate(true),
+                    path,
+                    |file| {
+                        file.write(offset_str.as_bytes())?;
+                        Ok(())
+                    },
+                );
+            }
+        let mut hbuf = [0u8; 64];
+        if let Ok(path_str) = self.get_meta_path(b"h", &mut hbuf)
+            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
+                let encoded = encode_page_history(&self.page_history);
+                let _ = fs.open_file_with_options_and_then(
+                    |opts| opts.write(true).create(true).truncate(true),
+                    path,
+                    |file| {
+                        file.write(&encoded)?;
+                        Ok(())
+                    },
+                );
+            }
+    }
+
+    fn save_bookmarks(&self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
+        let mut buf = [0u8; 64];
+        if let Ok(path_str) = self.get_meta_path(b"bm", &mut buf)
+            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
+                let encoded = encode_bookmarks(&self.bookmarks);
+                let _ = fs.open_file_with_options_and_then(
+                    |opts| opts.write(true).create(true).truncate(true),
+                    path,
+                    |file| {
+                        file.write(&encoded)?;
+                        Ok(())
+                    },
+                );
+            }
     }
 }
 
@@ -58,46 +122,109 @@ impl Screen for ReaderScreen {
         if !self.progress_loaded {
             self.progress_loaded = true;
             let mut buf = [0u8; 64];
-            if let Ok(path_str) = self.get_prog_path(&mut buf) {
-                if let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
-                    if let Ok(_) = fs.open_file_and_then(path, |file| {
+            if let Ok(path_str) = self.get_meta_path(b"p", &mut buf)
+                && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
+                    let _ = fs.open_file_and_then(path, |file| {
                         let mut offset_buf = [0u8; 16];
-                        if let Ok(len) = file.read(&mut offset_buf) {
-                            if let Ok(s) = core::str::from_utf8(&offset_buf[..len]) {
-                                if let Ok(offset) = s.parse::<usize>() {
+                        if let Ok(len) = file.read(&mut offset_buf)
+                            && let Ok(s) = core::str::from_utf8(&offset_buf[..len])
+                                && let Ok(offset) = s.parse::<usize>() {
                                     self.page_offset = offset;
                                 }
-                            }
+                        Ok(())
+                    });
+                }
+            let mut hbuf = [0u8; 64];
+            if let Ok(path_str) = self.get_meta_path(b"h", &mut hbuf)
+                && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
+                    let _ = fs.open_file_and_then(path, |file| {
+                        let mut raw = [0u8; 256];
+                        if let Ok(len) = file.read(&mut raw) {
+                            self.page_history = decode_page_history(&raw[..len]);
                         }
                         Ok(())
-                    }) {}
+                    });
+                }
+            let mut bm_buf = [0u8; 64];
+            if let Ok(path_str) = self.get_meta_path(b"bm", &mut bm_buf)
+                && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
+                    let _ = fs.open_file_and_then(path, |file| {
+                        let mut raw = [0u8; 1024];
+                        if let Ok(len) = file.read(&mut raw) {
+                            self.bookmarks = decode_bookmarks(&raw[..len]);
+                        }
+                        Ok(())
+                    });
+                }
+        }
+
+        if self.bookmark_list_open {
+            let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
+            let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
+            if self.bookmarks.is_empty() {
+                let _ = Text::new("No bookmarks yet.", Point::new(10, 40), style).draw(display);
+            } else {
+                if self.bookmark_cursor >= self.bookmarks.len() {
+                    self.bookmark_cursor = self.bookmarks.len() - 1;
+                }
+                let offset = self.bookmark_cursor.saturating_sub(4);
+                for (i, bm) in self.bookmarks.iter().enumerate().skip(offset).take(5) {
+                    let y = 36 + ((i - offset) as i32 * 18);
+                    if i == self.bookmark_cursor {
+                        let _ = Text::new(">", Point::new(4, y), selected_style.clone()).draw(display);
+                        let _ = Text::new(&bm.label, Point::new(14, y), selected_style.clone()).draw(display);
+                    } else {
+                        let _ = Text::new(&bm.label, Point::new(14, y), style.clone()).draw(display);
+                    }
                 }
             }
+            return Ok(());
+        }
+
+        if self.menu_open {
+            let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
+            let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
+            let bm_action = if self.is_bookmarked() { "Remove Bookmark" } else { "Bookmark Page" };
+            let bm_list = format!("Bookmarks ({})", self.bookmarks.len());
+            let items: [&str; 5] = [
+                "Resume",
+                bm_action,
+                &bm_list,
+                "Back to Books",
+                "Library",
+            ];
+            for (i, item) in items.iter().enumerate() {
+                let y = 34 + (i as i32 * 18);
+                if i == self.menu_cursor {
+                    let _ = Text::new(">", Point::new(4, y), selected_style.clone()).draw(display);
+                    let _ = Text::new(item, Point::new(14, y), selected_style.clone()).draw(display);
+                } else {
+                    let _ = Text::new(item, Point::new(14, y), style.clone()).draw(display);
+                }
+            }
+            return Ok(());
         }
 
         let mut text_buf = [0u8; 512]; 
         let mut read_len = 0;
 
         let mut path_buf = [0u8; 64];
-        if let Ok(_path_str) = self.get_prog_path(&mut path_buf) { /* ignore */ }
         
         path_buf[0] = b'/';
         let name_bytes = self.filename.as_bytes();
         let copy_len = core::cmp::min(name_bytes.len(), 62);
-        path_buf[1..1+copy_len].copy_from_slice(&name_bytes[..copy_len]);
+        path_buf[1..=copy_len].copy_from_slice(&name_bytes[..copy_len]);
         path_buf[1+copy_len] = 0;
         
-        if let Ok(path_str) = core::str::from_utf8(&path_buf[..1+copy_len+1]) {
-            if let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
-                if let Ok(_) = fs.open_file_and_then(path, |file| {
+        if let Ok(path_str) = core::str::from_utf8(&path_buf[..=(1 + copy_len)])
+            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
+                && let Ok(()) = fs.open_file_and_then(path, |file| {
                     self.file_size = file.len().unwrap_or(0);
-                    if let Ok(_) = file.seek(littlefs2::io::SeekFrom::Start(self.page_offset as u32)) {
+                    if file.seek(littlefs2::io::SeekFrom::Start(self.page_offset as u32)).is_ok() {
                         read_len = file.read(&mut text_buf).unwrap_or(0);
                     }
                     Ok(())
                 }) {}
-            }
-        }
 
         let valid_str = match core::str::from_utf8(&text_buf[..read_len]) {
             Ok(s) => s,
@@ -297,10 +424,71 @@ impl Screen for ReaderScreen {
                 .draw(display);
         }
 
+        // Draw bookmark ribbon indicator if current page is bookmarked
+        if self.is_bookmarked() {
+            use embedded_graphics::primitives::{Rectangle, PrimitiveStyle};
+            let _ = Rectangle::new(Point::new(240, 18), Size::new(6, 10))
+                .into_styled(PrimitiveStyle::with_fill(fg_color))
+                .draw(display);
+        }
+
         Ok(())
     }
 
     fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, stats: &mut crate::statistics::Statistics) -> Option<super::ScreenType> {
+        if self.bookmark_list_open {
+            match event {
+                ButtonEvent::ShortPress if !self.bookmarks.is_empty() => {
+                    self.bookmark_cursor = (self.bookmark_cursor + 1) % self.bookmarks.len();
+                }
+                ButtonEvent::DoublePress if !self.bookmarks.is_empty() => {
+                    self.page_history.push(self.page_offset);
+                    self.page_offset = self.bookmarks[self.bookmark_cursor].offset;
+                    self.bookmark_list_open = false;
+                    self.menu_open = false;
+                    self.save_progress(fs);
+                }
+                ButtonEvent::TriplePress => {
+                    self.bookmark_list_open = false;
+                }
+                _ => {}
+            }
+            return None;
+        }
+
+        if self.menu_open {
+            match event {
+                ButtonEvent::ShortPress => {
+                    self.menu_cursor = (self.menu_cursor + 1) % 5;
+                }
+                ButtonEvent::DoublePress => match self.menu_cursor {
+                    0 => {
+                        self.menu_open = false;
+                    }
+                    1 => {
+                        let pct = (self.page_offset * 100)
+                            .checked_div(self.file_size)
+                            .unwrap_or(0);
+                        let label = format!("{}% (byte {})", pct, self.page_offset);
+                        toggle_bookmark(&mut self.bookmarks, self.page_offset, label);
+                        self.save_bookmarks(fs);
+                        self.menu_open = false;
+                    }
+                    2 => {
+                        self.bookmark_cursor = 0;
+                        self.bookmark_list_open = true;
+                    }
+                    3 => return Some(ScreenType::BookList),
+                    _ => return Some(ScreenType::Library),
+                },
+                ButtonEvent::TriplePress => {
+                    self.menu_open = false;
+                }
+                _ => {}
+            }
+            return None;
+        }
+
         let mut changed = false;
         match event {
             crate::input::ButtonEvent::ShortPress if self.current_page_bytes > 0 => {
@@ -310,37 +498,23 @@ impl Screen for ReaderScreen {
                 self.page_offset += self.current_page_bytes;
                 changed = true;
             }
-            crate::input::ButtonEvent::ShortPress => {}
             ButtonEvent::DoublePress => {
                 if let Some(prev_offset) = self.page_history.pop() {
                     self.page_offset = prev_offset;
                 } else {
-                    self.page_offset = 0; // fallback to start
+                    self.page_offset = 0;
                 }
                 changed = true;
             }
             ButtonEvent::TriplePress => {
-                return Some(ScreenType::BookList);
+                self.menu_cursor = 0;
+                self.menu_open = true;
             }
             _ => {}
         }
 
         if changed {
-            let mut buf = [0u8; 64];
-            if let Ok(path_str) = self.get_prog_path(&mut buf) {
-                if let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
-                    use alloc::format;
-                    let offset_str = format!("{}", self.page_offset);
-                    let _ = fs.open_file_with_options_and_then(
-                        |opts| opts.write(true).create(true).truncate(true),
-                        path,
-                        |file| {
-                            file.write(offset_str.as_bytes())?;
-                            Ok(())
-                        }
-                    );
-                }
-            }
+            self.save_progress(fs);
         }
         None
     }

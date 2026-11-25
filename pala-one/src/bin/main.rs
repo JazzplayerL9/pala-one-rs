@@ -11,7 +11,7 @@ use esp_backtrace as _;
 use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
 use esp_hal::clock::CpuClock;
 use embassy_executor::Spawner;
-use esp_hal::time::{Duration, Instant};
+use esp_hal::time::Instant;
 use log::info;
 
 extern crate alloc;
@@ -23,6 +23,20 @@ esp_bootloader_esp_idf::esp_app_desc!();
 use embedded_graphics::prelude::*;
 use heltec_wireless_paper::{HeltecDisplay, HeltecWirelessPaper};
 
+fn draw_mono_image(display: &mut HeltecDisplay, data: &[u8]) {
+    let mut buf = alloc::vec::Vec::from(data);
+    for b in &mut buf {
+        *b = !b.reverse_bits();
+    }
+    let raw_img = embedded_graphics::image::ImageRawLE::new(&buf, 250);
+    let _ = embedded_graphics::image::Image::new(
+        &raw_img,
+        embedded_graphics::geometry::Point::zero(),
+    )
+    .draw(display);
+}
+
+#[allow(clippy::large_stack_frames)]
 fn draw_screensaver(
     display: &mut HeltecDisplay,
     fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
@@ -31,31 +45,32 @@ fn draw_screensaver(
     let _ = fs.open_file_and_then(littlefs2::path!("/sleep.bin"), |file| {
         let mut buf = alloc::vec![0u8; 3904];
         if file.read(&mut buf).unwrap_or(0) == 3904 {
-            for b in buf.iter_mut() {
-                *b = !b.reverse_bits();
-            }
-            let raw_img = embedded_graphics::image::ImageRawLE::new(&buf, 250);
-            let _ = embedded_graphics::image::Image::new(
-                &raw_img,
-                embedded_graphics::geometry::Point::zero(),
-            )
-            .draw(display);
+            draw_mono_image(display, &buf);
             drawn_custom = true;
         }
         Ok(())
     });
 
     if !drawn_custom {
-        let mut buf = alloc::vec::Vec::from(pala_one::ui::sleep_icon::SLEEP_ICON);
-        for b in buf.iter_mut() {
-            *b = !b.reverse_bits();
-        }
-        let raw_img = embedded_graphics::image::ImageRawLE::new(&buf, 250);
-        let _ = embedded_graphics::image::Image::new(
-            &raw_img,
-            embedded_graphics::geometry::Point::zero(),
-        )
-        .draw(display);
+        draw_mono_image(display, &pala_one::ui::sleep_icon::SLEEP_ICON);
+    }
+}
+
+fn read_battery_percent<'a, ADC, PIN>(
+    adc: &mut Adc<'a, ADC, esp_hal::Blocking>,
+    pin: &mut esp_hal::analog::adc::AdcPin<PIN, ADC>,
+) -> u8
+where
+    ADC: esp_hal::analog::adc::RegisterAccess + 'a,
+    PIN: esp_hal::analog::adc::AdcChannel,
+{
+    let raw_batt: u16 = nb::block!(adc.read_oneshot(pin)).unwrap_or(0);
+    if raw_batt > 3000 {
+        100
+    } else if raw_batt < 2300 {
+        0
+    } else {
+        ((raw_batt - 2300) * 100 / 700) as u8
     }
 }
 
@@ -126,7 +141,7 @@ impl Screen for ActiveScreen {
     }
 }
 
-#[allow(clippy::large_stack_frames)]
+#[allow(clippy::large_stack_frames, clippy::unwrap_used, clippy::expect_used, clippy::used_underscore_binding)]
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
@@ -143,18 +158,45 @@ async fn main(_spawner: Spawner) -> ! {
     let mut uart = esp_hal::uart::Uart::new(board.uart0, esp_hal::uart::Config::default()).unwrap()
         .with_rx(board.rx_pin)
         .with_tx(board.tx_pin);
-    // Mount the internal filesystem
+    // Mount the internal filesystem with safe recovery on failure
     let mut storage = PalaStorage::new();
     let mut alloc = Allocation::new();
-    let mut fs = match Filesystem::mount(&mut alloc, &mut storage) {
-        Ok(fs) => fs,
-        Err(_e) => {
-            Filesystem::format(&mut storage).expect("Failed to format filesystem");
-            Filesystem::mount(&mut alloc, &mut storage).expect("Failed to mount after formatting")
+    let mut button_state = ButtonState::new();
+    while Filesystem::mount(&mut alloc, &mut storage).is_err() {
+        let mut recovery = pala_one::ui::storage_recovery::StorageRecoveryScreen::new();
+        let mut recovery_redraw = true;
+        loop {
+            if recovery_redraw {
+                let _ = recovery.draw(&mut board.display);
+                let _ = board.display.refresh_fast();
+                recovery_redraw = false;
+            }
+            let is_pressed = board.button.is_low();
+            let event = button_state.update(is_pressed);
+            if event != ButtonEvent::None {
+                if let Some(action) = recovery.on_button(event) {
+                    match action {
+                        pala_one::ui::storage_recovery::RecoveryAction::Retry => {
+                            if Filesystem::mount(&mut alloc, &mut storage).is_ok() {
+                                break;
+                            }
+                            recovery.status_msg = Some("Still unable to mount.");
+                        }
+                        pala_one::ui::storage_recovery::RecoveryAction::Erase => {
+                            if Filesystem::mount(&mut alloc, &mut storage).is_err() {
+                                Filesystem::format(&mut storage).expect("Failed to format filesystem");
+                            }
+                            break;
+                        }
+                    }
+                }
+                recovery_redraw = true;
+            }
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(10)).await;
         }
-    };
+    }
+    let mut fs = Filesystem::mount(&mut alloc, &mut storage).expect("Failed to mount filesystem");
 
-    let _global_settings = pala_one::settings::DeviceSettings::load(&fs);
     let timg0 =
         esp_hal::timer::timg::TimerGroup::new(unsafe { esp_hal::peripherals::TIMG0::steal() });
     let software_interrupt = esp_hal::interrupt::software::SoftwareInterruptControl::new(unsafe {
@@ -163,10 +205,10 @@ async fn main(_spawner: Spawner) -> ! {
     esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
     let mut web_manager: Option<pala_one::web::WebManager> = None;
 
-    let mut global_settings = pala_one::settings::DeviceSettings::load(&fs);
+    let mut global_settings = pala_one::settings::load_settings(&fs);
     let mut global_stats = pala_one::statistics::Statistics::load(&fs);
+    board.display.set_rotated(global_settings.rotate_180);
 
-    let mut button_state = ButtonState::new();
     let mut current_screen = ActiveScreen::Library(LibraryScreen::new());
     let mut needs_redraw = true;
     let mut force_full_refresh = false;
@@ -197,6 +239,9 @@ async fn main(_spawner: Spawner) -> ! {
         // Poll WiFi / Web Server only if we are on the Upload Screen
         if let Some(wm) = &mut web_manager {
             wm.poll(start_time.elapsed().as_millis(), &mut fs, Some(&mut uart)).await;
+            if wm.take_activity() {
+                last_activity_time = Instant::now();
+            }
         }
 
         // Read button (pull-up means LOW is pressed)
@@ -206,17 +251,11 @@ async fn main(_spawner: Spawner) -> ! {
         if event != ButtonEvent::None {
             last_activity_time = Instant::now();
             global_stats.button_presses += 1;
-            info!("Button Event: {:?}", event);
-
-            // Pulse LED to acknowledge button press
-            //board.led.set_high();
-            //let delay = esp_hal::delay::Delay::new();
-            //delay.delay_millis(20);
-            //board.led.set_low();
+            info!("Button Event: {event:?}");
 
             if event == ButtonEvent::LongPress {
                 global_settings.is_locked = !global_settings.is_locked;
-                global_settings.save(&fs);
+                pala_one::settings::save_settings(&global_settings, &fs);
                 if global_settings.is_locked {
                     info!("Screen locked");
                     // Draw screensaver
@@ -267,6 +306,7 @@ async fn main(_spawner: Spawner) -> ! {
                 // If leaving SettingsScreen, save settings back to global
                 if let ActiveScreen::Settings(ref screen) = current_screen {
                     global_settings = screen.current_settings();
+                    board.display.set_rotated(global_settings.rotate_180);
                     force_full_refresh = true;
                 }
 
@@ -293,23 +333,18 @@ async fn main(_spawner: Spawner) -> ! {
                             
                             // Draw the connecting screen first so the user gets immediate feedback
                             upload_screen.draw(&mut board.display, &mut fs, &global_settings).unwrap();
-                            let title = "Web Upload";
-                            let raw_batt: u16 = nb::block!(adc.read_oneshot(&mut battery_pin)).unwrap_or(0);
-                            let percent = if raw_batt > 3000 { 100 } else if raw_batt < 2300 { 0 } else { ((raw_batt - 2300) * 100 / 700) as u8 };
+                            let percent = read_battery_percent(&mut adc, &mut battery_pin);
                             let mut status_bar = pala_one::ui::statusbar::StatusBar {
-                                title,
+                                title: "Web Upload",
                                 battery_percent: percent,
                                 dark_mode: global_settings.dark_mode,
                             };
                             status_bar.draw(&mut board.display).unwrap();
                             let _ = board.display.refresh();
                             
-                            match wm.setup_station(&ssid, &password).await {
-                                Ok(_) => {}
-                                Err(_) => {
-                                    wm.setup_ap(Some(&mut uart));
-                                    upload_screen.is_ap = true;
-                                }
+                            if let Ok(()) = wm.setup_station(&ssid, &password).await {} else {
+                                wm.setup_ap(Some(&mut uart));
+                                upload_screen.is_ap = true;
                             }
                         } else {
                             wm.setup_ap(Some(&mut uart));
@@ -364,18 +399,7 @@ async fn main(_spawner: Spawner) -> ! {
                 .draw(&mut board.display, &mut fs, &global_settings)
                 .unwrap();
 
-            // Read battery
-            let raw_batt: u16 = nb::block!(adc.read_oneshot(&mut battery_pin)).unwrap_or(0);
-            // Convert to percentage (very roughly: max is ~3200 depending on attenuation/voltage divider)
-            // The Heltec v3 battery divider is often 390k/100k, so 4.2V is about 2.5V at the pin.
-            // 2.5V on 11dB attenuation (max ~3.1V) is ~3300.
-            let percent = if raw_batt > 3000 {
-                100
-            } else if raw_batt < 2300 {
-                0
-            } else {
-                ((raw_batt - 2300) * 100 / 700) as u8
-            };
+            let percent = read_battery_percent(&mut adc, &mut battery_pin);
 
             let title = current_screen.title();
             let mut status_bar = pala_one::ui::statusbar::StatusBar {
@@ -394,23 +418,22 @@ async fn main(_spawner: Spawner) -> ! {
             needs_redraw = false;
         }
 
-        // Small delay to yield and avoid tight polling loop burning CPU needlessly
-        let delay_start = Instant::now();
-        while delay_start.elapsed() < Duration::from_millis(10) {
-            // Keep polling wifi while waiting
-            if let Some(wm) = &mut web_manager {
-                wm.poll(start_time.elapsed().as_millis(), &mut fs, Some(&mut uart)).await;
-            }
+        // Yield to the executor instead of busy-waiting
+        if web_manager.is_some() {
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(2)).await;
+        } else {
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(10)).await;
         }
 
-        // Sleep logic
-        let mut allow_sleep = true;
-        if matches!(current_screen, ActiveScreen::Upload(_)) {
-            allow_sleep = false;
-        }
+        // Sleep logic: allow Upload mode to sleep after 5 minutes of inactivity
+        let sleep_minutes = if matches!(current_screen, ActiveScreen::Upload(_)) {
+            if global_settings.sleep_timeout == 0 { 5 } else { core::cmp::min(global_settings.sleep_timeout, 5) }
+        } else {
+            global_settings.sleep_timeout
+        };
 
-        if allow_sleep && global_settings.sleep_timeout > 0 {
-            let timeout_ms = (global_settings.sleep_timeout as u64) * 60 * 1000;
+        if sleep_minutes > 0 {
+            let timeout_ms = u64::from(sleep_minutes) * 60 * 1000;
             if last_activity_time.elapsed().as_millis() > timeout_ms {
                 let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
                 let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
