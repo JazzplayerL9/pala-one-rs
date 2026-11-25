@@ -59,18 +59,27 @@ fn draw_screensaver(
 fn read_battery_percent<'a, ADC, PIN>(
     adc: &mut Adc<'a, ADC, esp_hal::Blocking>,
     pin: &mut esp_hal::analog::adc::AdcPin<PIN, ADC>,
+    ctrl: &mut esp_hal::gpio::Output<'_>,
 ) -> u8
 where
     ADC: esp_hal::analog::adc::RegisterAccess + 'a,
     PIN: esp_hal::analog::adc::AdcChannel,
 {
-    let raw_batt: u16 = nb::block!(adc.read_oneshot(pin)).unwrap_or(0);
-    if raw_batt > 3000 {
+    ctrl.set_low();
+    esp_hal::delay::Delay::new().delay_millis(12);
+    let _ = nb::block!(adc.read_oneshot(pin));
+    let mut sum: u32 = 0;
+    for _ in 0..4 {
+        sum += u32::from(nb::block!(adc.read_oneshot(pin)).unwrap_or(0));
+    }
+    ctrl.set_high();
+    let raw_batt = (sum / 4) as u16;
+    if raw_batt >= 2800 {
         100
-    } else if raw_batt < 2300 {
+    } else if raw_batt <= 2250 {
         0
     } else {
-        ((raw_batt - 2300) * 100 / 700) as u8
+        ((u32::from(raw_batt - 2250) * 100) / 550) as u8
     }
 }
 
@@ -339,7 +348,7 @@ async fn main(_spawner: Spawner) -> ! {
                             
                             // Draw the connecting screen first so the user gets immediate feedback
                             upload_screen.draw(&mut board.display, &mut fs, &global_settings).unwrap();
-                            let percent = read_battery_percent(&mut adc, &mut battery_pin);
+                            let percent = read_battery_percent(&mut adc, &mut battery_pin, &mut board.battery_ctrl);
                             let mut status_bar = pala_one::ui::statusbar::StatusBar {
                                 title: "Web Upload",
                                 battery_percent: percent,
@@ -405,7 +414,7 @@ async fn main(_spawner: Spawner) -> ! {
                 .draw(&mut board.display, &mut fs, &global_settings)
                 .unwrap();
 
-            let percent = read_battery_percent(&mut adc, &mut battery_pin);
+            let percent = read_battery_percent(&mut adc, &mut battery_pin, &mut board.battery_ctrl);
 
             let title = current_screen.title();
             let mut status_bar = pala_one::ui::statusbar::StatusBar {
