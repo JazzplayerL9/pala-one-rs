@@ -428,7 +428,7 @@ async fn main(_spawner: Spawner) -> ! {
         if web_manager.is_some() {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(2)).await;
         } else {
-            embassy_time::Timer::after(embassy_time::Duration::from_millis(10)).await;
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
         }
 
         // Sleep logic: allow Upload mode to sleep after 5 minutes of inactivity
