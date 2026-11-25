@@ -35,5 +35,5 @@ This project uses the `esp-hal` ecosystem. To flash the firmware to your board, 
 1. In the main Library menu, select **Upload**.
 2. Connect your computer or smartphone to the **Pala-One** Wi-Fi network (or use saved Station Wi-Fi).
 3. Open a browser and navigate to `http://192.168.71.1/` (or the displayed Station IP).
-4. Drag and drop `.txt` files to add books. 
+4. Drag and drop `.txt` or `.epub` files to add books (`.epub` files are converted to `.txt` in the browser).
 5. Drag and drop a `sleep.bin` file (250x122 1-bit XBM format) to set a custom screensaver.

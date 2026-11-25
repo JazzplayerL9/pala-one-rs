@@ -264,8 +264,8 @@
                 <div class="upload-zone" id="dropZone">
                     <div class="upload-icon">📚</div>
                     <div class="upload-text">Choose a file or drag it here</div>
-                    <div class="upload-subtext">Supports .txt books and .bin screensavers</div>
-                    <input type="file" name="file" id="fileInput" accept=".txt,.bin">
+                    <div class="upload-subtext">Supports .txt, .epub (auto-converted), and .bin screensavers</div>
+                    <input type="file" name="file" id="fileInput" accept=".txt,.epub,.bin">
                 </div>
             </form>
 
@@ -351,9 +351,149 @@
             handleFiles();
         });
 
-        function handleFiles() {
+        async function handleFiles() {
             if (fileInput.files.length === 0) return;
-            uploadFile(fileInput.files[0]);
+            const file = fileInput.files[0];
+            if (file.name.toLowerCase().endsWith('.epub')) {
+                progressContainer.style.display = 'block';
+                dropZone.style.display = 'none';
+                progressStatus.textContent = 'Converting EPUB...';
+                progressPercent.textContent = '';
+                try {
+                    const txtFile = await convertEpubToTxt(file);
+                    uploadFile(txtFile);
+                } catch (err) {
+                    progressStatus.textContent = 'EPUB Error: ' + (err.message || err);
+                    progressBar.style.background = '#ef4444';
+                    setTimeout(() => resetUploadUI(), 3500);
+                }
+            } else {
+                uploadFile(file);
+            }
+        }
+
+        async function parseZipEntries(buffer) {
+            const bytes = new Uint8Array(buffer);
+            const view = new DataView(buffer);
+            let eocd = -1;
+            const minOff = Math.max(0, bytes.length - 65557);
+            for (let i = bytes.length - 22; i >= minOff; i--) {
+                if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+            }
+            if (eocd < 0) throw new Error('Invalid ZIP/EPUB');
+            const cdCount = view.getUint16(eocd + 10, true);
+            let cdOff = view.getUint32(eocd + 16, true);
+            const entries = new Map();
+            const dec = new TextDecoder();
+            for (let i = 0; i < cdCount; i++) {
+                if (view.getUint32(cdOff, true) !== 0x02014b50) break;
+                const method = view.getUint16(cdOff + 10, true);
+                const compSize = view.getUint32(cdOff + 20, true);
+                const nameLen = view.getUint16(cdOff + 28, true);
+                const extraLen = view.getUint16(cdOff + 30, true);
+                const commentLen = view.getUint16(cdOff + 32, true);
+                const localOff = view.getUint32(cdOff + 42, true);
+                const name = dec.decode(bytes.subarray(cdOff + 46, cdOff + 46 + nameLen));
+                entries.set(name, { method, compSize, localOff });
+                cdOff += 46 + nameLen + extraLen + commentLen;
+            }
+            return {
+                entries,
+                async readText(path) {
+                    const e = entries.get(path);
+                    if (!e) return null;
+                    const lfhNameLen = view.getUint16(e.localOff + 26, true);
+                    const lfhExtraLen = view.getUint16(e.localOff + 28, true);
+                    const dataStart = e.localOff + 30 + lfhNameLen + lfhExtraLen;
+                    const slice = bytes.subarray(dataStart, dataStart + e.compSize);
+                    if (e.method === 0) return dec.decode(slice);
+                    if (e.method === 8) {
+                        const ds = new DecompressionStream('deflate-raw');
+                        const stream = new Blob([slice]).stream().pipeThrough(ds);
+                        return await new Response(stream).text();
+                    }
+                    throw new Error('Unsupported compression: ' + e.method);
+                }
+            };
+        }
+
+        function resolvePath(baseDir, href) {
+            const clean = decodeURIComponent(href.split('#')[0]);
+            const parts = (baseDir ? baseDir + '/' + clean : clean).split('/');
+            const out = [];
+            for (const p of parts) {
+                if (!p || p === '.') continue;
+                if (p === '..') out.pop();
+                else out.push(p);
+            }
+            return out.join('/');
+        }
+
+        function htmlToPlainText(html) {
+            const doc = new DOMParser().parseFromString(html, 'text/html');
+            doc.querySelectorAll('script, style').forEach(el => el.remove());
+            const body = doc.body || doc.documentElement;
+            if (!body) return '';
+            const blocks = [];
+            const walk = (node) => {
+                if (node.nodeType === 3) {
+                    const t = node.textContent.replace(/\s+/g, ' ');
+                    if (t.trim()) blocks.push(t);
+                    return;
+                }
+                if (node.nodeType !== 1) return;
+                const tag = node.tagName.toLowerCase();
+                if (tag === 'br') { blocks.push('\n'); return; }
+                const isBlock = /^(p|div|h[1-6]|li|blockquote|section|article|tr|hr)$/.test(tag);
+                if (isBlock) blocks.push('\n\n');
+                for (const child of node.childNodes) walk(child);
+                if (isBlock) blocks.push('\n\n');
+            };
+            walk(body);
+            return blocks.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+        }
+
+        async function convertEpubToTxt(file) {
+            const zip = await parseZipEntries(await file.arrayBuffer());
+            const containerXml = await zip.readText('META-INF/container.xml');
+            let opfPath = null;
+            if (containerXml) {
+                const m = containerXml.match(/full-path\s*=\s*["']([^"']+)["']/i);
+                if (m) opfPath = m[1];
+            }
+            if (!opfPath) {
+                for (const k of zip.entries.keys()) {
+                    if (k.toLowerCase().endsWith('.opf')) { opfPath = k; break; }
+                }
+            }
+            if (!opfPath) throw new Error('Missing OPF manifest');
+            const opfXml = await zip.readText(opfPath);
+            if (!opfXml) throw new Error('Unreadable OPF');
+            const opfDoc = new DOMParser().parseFromString(opfXml, 'application/xml');
+            const manifest = new Map();
+            opfDoc.querySelectorAll('manifest > item').forEach(item => {
+                const id = item.getAttribute('id');
+                const href = item.getAttribute('href');
+                if (id && href) manifest.set(id, href);
+            });
+            const spineIds = [];
+            opfDoc.querySelectorAll('spine > itemref').forEach(ref => {
+                const idref = ref.getAttribute('idref');
+                if (idref) spineIds.push(idref);
+            });
+            const baseDir = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/')) : '';
+            const chapters = [];
+            for (const id of spineIds) {
+                const href = manifest.get(id);
+                if (!href) continue;
+                const xhtml = await zip.readText(resolvePath(baseDir, href));
+                if (!xhtml) continue;
+                const txt = htmlToPlainText(xhtml);
+                if (txt) chapters.push(txt);
+            }
+            if (chapters.length === 0) throw new Error('No readable text found');
+            const baseName = file.name.replace(/\.epub$/i, '').slice(0, 58);
+            return new File([chapters.join('\n\n')], baseName + '.txt', { type: 'text/plain' });
         }
 
         function uploadFile(file) {
