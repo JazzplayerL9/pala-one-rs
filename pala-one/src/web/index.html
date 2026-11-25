@@ -289,6 +289,52 @@
             </ul>
         </div>
 
+        <!-- Lock Screen / Screensaver Card -->
+        <div class="card">
+            <h2>Lock Screen / Screensaver</h2>
+            <p style="color: var(--text-muted); font-size: 0.9rem; margin-top: 0;">
+                Convert any image (PNG/JPG/WebP) or 3904-byte <code>sleep.bin</code> into a 250&times;122 1-bit lock screen.
+            </p>
+            <div style="display: flex; flex-direction: column; gap: 0.9rem;">
+                <input id="ssFile" type="file" accept="image/*,.bin"
+                    style="position: static; opacity: 1; width: auto; height: auto; color: var(--text-muted);">
+                <div style="display: flex; justify-content: center; background: rgba(0,0,0,0.3); padding: 0.75rem; border-radius: 12px;">
+                    <canvas id="ssCanvas" width="250" height="122"
+                        style="width: 100%; max-width: 500px; aspect-ratio: 250 / 122; image-rendering: pixelated; border: 1px solid var(--surface-border); background: #fff;"></canvas>
+                </div>
+                <div style="display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; font-size: 0.9rem;">
+                    <label>Fit:
+                        <select id="ssFit" style="padding: 0.35rem 0.5rem; border-radius: 8px; background: rgba(0,0,0,0.35); color: var(--text-main); border: 1px solid var(--surface-border);">
+                            <option value="cover">Cover (Crop)</option>
+                            <option value="contain">Contain (Fit)</option>
+                        </select>
+                    </label>
+                    <label>Mode:
+                        <select id="ssDither" style="padding: 0.35rem 0.5rem; border-radius: 8px; background: rgba(0,0,0,0.35); color: var(--text-main); border: 1px solid var(--surface-border);">
+                            <option value="floyd">Floyd-Steinberg</option>
+                            <option value="threshold">Threshold</option>
+                        </select>
+                    </label>
+                    <label style="display: flex; align-items: center; gap: 0.35rem;">
+                        <input id="ssInvert" type="checkbox"> Invert
+                    </label>
+                    <label style="display: flex; align-items: center; gap: 0.4rem;">
+                        Threshold: <input id="ssThresh" type="range" min="16" max="240" value="128">
+                    </label>
+                </div>
+                <div style="display: flex; gap: 0.75rem; flex-wrap: wrap;">
+                    <button id="ssUploadBtn" type="button" onclick="uploadScreensaver()" disabled
+                        style="flex: 1; padding: 0.75rem 1.25rem; border-radius: 10px; border: none; background: var(--primary); color: white; font-weight: 600; font-size: 1rem; cursor: pointer; opacity: 0.5;">
+                        Upload Lock Screen
+                    </button>
+                    <button type="button" onclick="resetScreensaver()"
+                        style="padding: 0.75rem 1rem; border-radius: 10px; border: 1px solid rgba(239,68,68,0.4); background: transparent; color: #ef4444; font-weight: 600; font-size: 0.95rem; cursor: pointer;">
+                        Reset Default
+                    </button>
+                </div>
+            </div>
+        </div>
+
         <!-- Wi-Fi Settings Card -->
         <div class="card">
             <h2>Wi-Fi Settings</h2>
@@ -496,7 +542,7 @@
             return new File([chapters.join('\n\n')], baseName + '.txt', { type: 'text/plain' });
         }
 
-        function uploadFile(file) {
+        function uploadFile(file, overwrite = false) {
             progressContainer.style.display = 'block';
             dropZone.style.display = 'none';
 
@@ -538,7 +584,7 @@
                 }, 3000);
             });
 
-            xhr.open('POST', '/upload?file=' + encodeURIComponent(file.name), true);
+            xhr.open('POST', '/upload?file=' + encodeURIComponent(file.name) + (overwrite ? '&overwrite=1' : ''), true);
             xhr.setRequestHeader('Content-Type', 'application/octet-stream');
             xhr.send(file);
         }
@@ -579,6 +625,154 @@
                         alert(msg || 'Failed to save Wi-Fi.');
                     }
                 });
+        }
+
+        // --- Lock Screen / Screensaver Utility (250x122 1-bit XBM -> sleep.bin) ---
+        const ssFile = document.getElementById('ssFile');
+        const ssCanvas = document.getElementById('ssCanvas');
+        const ssCtx = ssCanvas.getContext('2d', { willReadFrequently: true });
+        const ssFit = document.getElementById('ssFit');
+        const ssDither = document.getElementById('ssDither');
+        const ssInvert = document.getElementById('ssInvert');
+        const ssThresh = document.getElementById('ssThresh');
+        const ssUploadBtn = document.getElementById('ssUploadBtn');
+        let ssSourceImg = null;
+        let ssPackedBin = null;
+
+        ssFile.addEventListener('change', async () => {
+            if (!ssFile.files.length) return;
+            const file = ssFile.files[0];
+            if (file.name.toLowerCase().endsWith('.bin')) {
+                const buf = new Uint8Array(await file.arrayBuffer());
+                if (buf.length !== 3904) {
+                    alert('Invalid .bin size (expected 3904 bytes for 250x122).');
+                    return;
+                }
+                ssSourceImg = null;
+                ssPackedBin = buf;
+                renderBinPreview(buf);
+                enableSsUpload();
+                return;
+            }
+            const img = new Image();
+            img.onload = () => {
+                ssSourceImg = img;
+                renderScreensaverPreview();
+                enableSsUpload();
+            };
+            img.src = URL.createObjectURL(file);
+        });
+
+        [ssFit, ssDither, ssInvert, ssThresh].forEach(el => {
+            el.addEventListener('input', () => {
+                if (ssSourceImg) renderScreensaverPreview();
+            });
+        });
+
+        function enableSsUpload() {
+            ssUploadBtn.disabled = false;
+            ssUploadBtn.style.opacity = '1';
+        }
+
+        function renderBinPreview(bin) {
+            const imgData = ssCtx.createImageData(250, 122);
+            for (let y = 0; y < 122; y++) {
+                for (let x = 0; x < 250; x++) {
+                    const byte = bin[y * 32 + (x >> 3)];
+                    const isWhite = ((byte >> (x & 7)) & 1) !== 0;
+                    const v = isWhite ? 255 : 0;
+                    const idx = (y * 250 + x) * 4;
+                    imgData.data[idx] = v;
+                    imgData.data[idx + 1] = v;
+                    imgData.data[idx + 2] = v;
+                    imgData.data[idx + 3] = 255;
+                }
+            }
+            ssCtx.putImageData(imgData, 0, 0);
+        }
+
+        function renderScreensaverPreview() {
+            if (!ssSourceImg) return;
+            const W = 250, H = 122;
+            const invert = ssInvert.checked;
+            ssCtx.fillStyle = invert ? '#000' : '#fff';
+            ssCtx.fillRect(0, 0, W, H);
+
+            const iw = ssSourceImg.width, ih = ssSourceImg.height;
+            const scale = ssFit.value === 'cover'
+                ? Math.max(W / iw, H / ih)
+                : Math.min(W / iw, H / ih);
+            const dw = iw * scale, dh = ih * scale;
+            const dx = (W - dw) / 2, dy = (H - dh) / 2;
+            ssCtx.drawImage(ssSourceImg, dx, dy, dw, dh);
+
+            const imgData = ssCtx.getImageData(0, 0, W, H);
+            const gray = new Float32Array(W * H);
+            for (let i = 0; i < W * H; i++) {
+                const r = imgData.data[i * 4];
+                const g = imgData.data[i * 4 + 1];
+                const b = imgData.data[i * 4 + 2];
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                if (invert) lum = 255 - lum;
+                gray[i] = lum;
+            }
+
+            const thresh = Number(ssThresh.value);
+            const useFloyd = ssDither.value === 'floyd';
+            const bin = new Uint8Array(3904);
+            bin.fill(0xff);
+
+            for (let y = 0; y < H; y++) {
+                for (let x = 0; x < W; x++) {
+                    const idx = y * W + x;
+                    const oldVal = gray[idx];
+                    const isWhite = oldVal >= thresh;
+                    const newVal = isWhite ? 255 : 0;
+                    if (useFloyd) {
+                        const err = oldVal - newVal;
+                        if (x + 1 < W) gray[idx + 1] += err * (7 / 16);
+                        if (y + 1 < H) {
+                            if (x > 0) gray[idx + W - 1] += err * (3 / 16);
+                            gray[idx + W] += err * (5 / 16);
+                            if (x + 1 < W) gray[idx + W + 1] += err * (1 / 16);
+                        }
+                    }
+                    const p = idx * 4;
+                    imgData.data[p] = newVal;
+                    imgData.data[p + 1] = newVal;
+                    imgData.data[p + 2] = newVal;
+                    imgData.data[p + 3] = 255;
+
+                    // sleep.bin: 1 = white, 0 = black, LSB-first per byte, 32 bytes/row
+                    const byteIdx = y * 32 + (x >> 3);
+                    if (!isWhite) {
+                        bin[byteIdx] &= ~(1 << (x & 7));
+                    }
+                }
+            }
+            ssCtx.putImageData(imgData, 0, 0);
+            ssPackedBin = bin;
+        }
+
+        function uploadScreensaver() {
+            if (!ssPackedBin) return;
+            const file = new File([ssPackedBin], 'sleep.bin', { type: 'application/octet-stream' });
+            uploadFile(file, true);
+        }
+
+        function resetScreensaver() {
+            if (confirm('Reset lock screen back to the built-in Pala One icon?')) {
+                fetch('/del?file=sleep.bin', { method: 'POST' })
+                    .then(res => {
+                        if (res.ok) {
+                            toast.textContent = 'Lock screen reset!';
+                            toast.classList.add('show');
+                            setTimeout(() => window.location.reload(), 1500);
+                        } else {
+                            alert('Failed to reset lock screen.');
+                        }
+                    });
+            }
         }
     </script>
 </body>
