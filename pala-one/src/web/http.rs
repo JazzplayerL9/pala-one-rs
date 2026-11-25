@@ -345,7 +345,7 @@ impl HttpServer {
                     if let Ok(processed) = socket.recv(|data| {
                         if data.is_empty() { return (0, 0); }
                         
-                        let free_space = 8192 - buffer.len();
+                        let free_space = UPLOAD_BUF_SIZE.saturating_sub(buffer.len());
                         if free_space == 0 { return (0, 0); }
                         
                         let chunk_len = core::cmp::min(data.len(), *remaining);
