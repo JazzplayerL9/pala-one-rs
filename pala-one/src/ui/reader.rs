@@ -45,6 +45,11 @@ impl ReaderScreen {
         }
     }
 
+    #[must_use]
+    pub fn filename(&self) -> &str {
+        &self.filename
+    }
+
     fn get_meta_path<'b>(&self, ext: &[u8], buf: &'b mut [u8; 64]) -> Result<&'b str, core::str::Utf8Error> {
         buf[0] = b'/';
         buf[1] = b'.';

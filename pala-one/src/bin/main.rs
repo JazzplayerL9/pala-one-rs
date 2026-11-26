@@ -56,6 +56,118 @@ fn draw_screensaver(
     }
 }
 
+/// Draw a compact 15x13 white-on-black padlock pill in the top-right corner
+/// with a 1px white border bleed so it remains legible over dark screensavers.
+fn draw_lock_badge(display: &mut HeltecDisplay) {
+    use embedded_graphics::{
+        pixelcolor::BinaryColor,
+        primitives::{PrimitiveStyle, Rectangle},
+    };
+    let box_x = 233;
+    let box_y = 2;
+    let _ = Rectangle::new(Point::new(box_x - 1, box_y - 1), Size::new(17, 15))
+        .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
+        .draw(display);
+    let _ = Rectangle::new(Point::new(box_x, box_y), Size::new(15, 13))
+        .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+        .draw(display);
+
+    let ix = box_x + 4;
+    let iy = box_y + 2;
+    // Padlock body (7x5 white) with 1px black keyhole
+    let _ = Rectangle::new(Point::new(ix, iy + 4), Size::new(7, 5))
+        .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
+        .draw(display);
+    let _ = Rectangle::new(Point::new(ix + 3, iy + 6), Size::new(1, 1))
+        .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+        .draw(display);
+    // Shackle (U-shape)
+    let _ = Rectangle::new(Point::new(ix + 1, iy), Size::new(1, 4))
+        .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
+        .draw(display);
+    let _ = Rectangle::new(Point::new(ix + 5, iy), Size::new(1, 4))
+        .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
+        .draw(display);
+    let _ = Rectangle::new(Point::new(ix + 2, iy), Size::new(3, 1))
+        .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
+        .draw(display);
+}
+
+fn save_wake_book(
+    fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
+    screen: &ActiveScreen,
+) {
+    if let ActiveScreen::Reader(reader) = screen {
+        let name = reader.filename().as_bytes();
+        let _ = fs.open_file_with_options_and_then(
+            |opts| opts.write(true).create(true).truncate(true),
+            littlefs2::path!("/.wake_book"),
+            |file| {
+                file.write(name)?;
+                Ok(())
+            },
+        );
+    } else {
+        let _ = fs.remove(littlefs2::path!("/.wake_book"));
+    }
+}
+
+fn take_wake_book(
+    fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
+) -> Option<alloc::string::String> {
+    let mut name = None;
+    let _ = fs.open_file_and_then(littlefs2::path!("/.wake_book"), |file| {
+        let mut buf = [0u8; 64];
+        let len = file.read(&mut buf).unwrap_or(0);
+        if len > 0
+            && let Ok(s) = core::str::from_utf8(&buf[..len])
+        {
+            name = Some(alloc::string::String::from(s));
+        }
+        Ok(())
+    });
+    if name.is_some() {
+        let _ = fs.remove(littlefs2::path!("/.wake_book"));
+    }
+    name
+}
+
+#[allow(clippy::large_stack_frames, clippy::too_many_arguments)]
+fn enter_deep_sleep(
+    display: &mut HeltecDisplay,
+    vext: &mut esp_hal::gpio::Output<'_>,
+    lora_rst: &mut esp_hal::gpio::Output<'_>,
+    fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
+    stats: &pala_one::statistics::Statistics,
+    rtc: &mut esp_hal::rtc_cntl::Rtc<'_>,
+    draw_screen: bool,
+    locked: bool,
+) -> ! {
+    if draw_screen {
+        display.clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
+        draw_screensaver(display, fs);
+        if locked {
+            draw_lock_badge(display);
+        }
+        let _ = display.refresh();
+    }
+    stats.save(fs);
+
+    let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
+    let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
+    let wakeup = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(
+        &mut pins,
+        esp_hal::rtc_cntl::sleep::WakeupLevel::Low,
+    );
+
+    vext.set_high();
+    lora_rst.set_low();
+    display.dc.set_low();
+    display.rst.set_low();
+
+    rtc.sleep_deep(&[&wakeup]);
+}
+
 fn read_battery_percent<'a, ADC, PIN>(
     adc: &mut Adc<'a, ADC, esp_hal::Blocking>,
     pin: &mut esp_hal::analog::adc::AdcPin<PIN, ADC>,
@@ -224,7 +336,42 @@ async fn main(_spawner: Spawner) -> ! {
     let mut global_stats = pala_one::statistics::Statistics::load(&fs);
     board.display.set_rotated(global_settings.rotate_180);
 
-    let mut current_screen = ActiveScreen::Library(LibraryScreen::new());
+    let lpwr = unsafe { esp_hal::peripherals::LPWR::steal() };
+    let mut rtc = esp_hal::rtc_cntl::Rtc::new(lpwr);
+
+    // If woken while locked, require a LongPress within 1.5s to unlock; otherwise return to deep sleep
+    if global_settings.is_locked {
+        let wake_check_start = Instant::now();
+        let mut unlocked = false;
+        while wake_check_start.elapsed().as_millis() < 1500 || board.button.is_low() {
+            let ev = button_state.update(board.button.is_low());
+            if ev == ButtonEvent::LongPress {
+                global_settings.is_locked = false;
+                pala_one::settings::save_settings(&global_settings, &fs);
+                unlocked = true;
+                break;
+            }
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
+        }
+        if !unlocked {
+            enter_deep_sleep(
+                &mut board.display,
+                &mut board.vext,
+                &mut board.lora_rst,
+                &mut fs,
+                &global_stats,
+                &mut rtc,
+                false,
+                true,
+            );
+        }
+    }
+
+    let mut current_screen = if let Some(book) = take_wake_book(&mut fs) {
+        ActiveScreen::Reader(ReaderScreen::new(book))
+    } else {
+        ActiveScreen::Library(LibraryScreen::new())
+    };
     let mut needs_redraw = true;
     let mut force_full_refresh = false;
 
@@ -249,13 +396,13 @@ async fn main(_spawner: Spawner) -> ! {
     board.led.set_low();
 
     let start_time = Instant::now();
-    let mut last_activity_time = Instant::now();
+    let mut last_activity_us = rtc.current_time_us();
     loop {
         // Poll WiFi / Web Server only if we are on the Upload Screen
         if let Some(wm) = &mut web_manager {
             wm.poll(start_time.elapsed().as_millis(), &mut fs, Some(&mut uart)).await;
             if wm.take_activity() {
-                last_activity_time = Instant::now();
+                last_activity_us = rtc.current_time_us();
             }
         }
 
@@ -264,52 +411,26 @@ async fn main(_spawner: Spawner) -> ! {
         let event = button_state.update(is_pressed);
 
         if event != ButtonEvent::None {
-            last_activity_time = Instant::now();
+            last_activity_us = rtc.current_time_us();
             global_stats.button_presses += 1;
             info!("Button Event: {event:?}");
 
             if event == ButtonEvent::LongPress {
-                global_settings.is_locked = !global_settings.is_locked;
+                global_settings.is_locked = true;
                 pala_one::settings::save_settings(&global_settings, &fs);
-                if global_settings.is_locked {
-                    info!("Screen locked");
-                    // Draw screensaver
-                    board
-                        .display
-                        .clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
-                    draw_screensaver(&mut board.display, &mut fs);
-
-                    let style = u8g2_fonts::U8g2TextStyle::new(
-                        u8g2_fonts::fonts::u8g2_font_helvR12_te,
-                        embedded_graphics::pixelcolor::BinaryColor::Off,
-                    );
-
-                    // We also need to draw a background rect because U8g2TextStyle doesn't support background colors out of the box in the same way, but it's fine for now, we'll draw text normally or we can just let it render transparently on the cleared screen.
-                    // Wait, the screensaver was drawn right before this, so we need a background!
-                    embedded_graphics::primitives::Rectangle::new(
-                        embedded_graphics::geometry::Point::new(176, 0),
-                        embedded_graphics::geometry::Size::new(74, 16),
-                    )
-                    .into_styled(embedded_graphics::primitives::PrimitiveStyle::with_fill(
-                        embedded_graphics::pixelcolor::BinaryColor::On,
-                    ))
-                    .draw(&mut board.display)
-                    .unwrap();
-
-                    embedded_graphics::text::Text::new(
-                        "LOCKED",
-                        embedded_graphics::geometry::Point::new(180, 13), // Centered inside the rect
-                        style.clone(),
-                    )
-                    .draw(&mut board.display)
-                    .unwrap();
-
-                    board.display.refresh().unwrap();
-                } else {
-                    info!("Screen unlocked");
-                    needs_redraw = true;
-                }
-                continue;
+                save_wake_book(&mut fs, &current_screen);
+                drop(web_manager.take());
+                info!("Screen locked -> entering deep sleep");
+                enter_deep_sleep(
+                    &mut board.display,
+                    &mut board.vext,
+                    &mut board.lora_rst,
+                    &mut fs,
+                    &global_stats,
+                    &mut rtc,
+                    true,
+                    true,
+                );
             }
 
             if global_settings.is_locked {
@@ -433,11 +554,22 @@ async fn main(_spawner: Spawner) -> ! {
             needs_redraw = false;
         }
 
-        // Yield to the executor instead of busy-waiting
+        // Yield or enter light sleep when idle (Wi-Fi off, no pending clicks)
         if web_manager.as_ref().is_some_and(pala_one::web::WebManager::is_busy) {
             embassy_futures::yield_now().await;
         } else if web_manager.is_some() {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(2)).await;
+        } else if !needs_redraw && button_state.is_idle() && !board.button.is_low() {
+            let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
+            let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
+            let ext1 = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(
+                &mut pins,
+                esp_hal::rtc_cntl::sleep::WakeupLevel::Low,
+            );
+            let timer = esp_hal::rtc_cntl::sleep::TimerWakeupSource::new(
+                core::time::Duration::from_millis(150),
+            );
+            rtc.sleep_light(&[&ext1, &timer]);
         } else {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
         }
@@ -450,37 +582,20 @@ async fn main(_spawner: Spawner) -> ! {
         };
 
         if sleep_minutes > 0 {
-            let timeout_ms = u64::from(sleep_minutes) * 60 * 1000;
-            if last_activity_time.elapsed().as_millis() > timeout_ms {
-                let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
-                let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
-                let wakeup = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(
-                    &mut pins,
-                    esp_hal::rtc_cntl::sleep::WakeupLevel::Low,
+            let timeout_us = u64::from(sleep_minutes) * 60 * 1_000_000;
+            if rtc.current_time_us().saturating_sub(last_activity_us) > timeout_us {
+                save_wake_book(&mut fs, &current_screen);
+                drop(web_manager.take());
+                enter_deep_sleep(
+                    &mut board.display,
+                    &mut board.vext,
+                    &mut board.lora_rst,
+                    &mut fs,
+                    &global_stats,
+                    &mut rtc,
+                    true,
+                    global_settings.is_locked,
                 );
-                let lpwr = unsafe { esp_hal::peripherals::LPWR::steal() };
-                let mut rtc = esp_hal::rtc_cntl::Rtc::new(lpwr);
-
-                // Clear the display before sleeping
-                board
-                    .display
-                    .clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
-
-                // Draw screensaver before sleep
-                draw_screensaver(&mut board.display, &mut fs);
-
-                let _ = board.display.refresh();
-
-                // Save stats before sleep
-                global_stats.save(&fs);
-
-                // Inlined prepare_for_sleep() to bypass partial move error
-                board.vext.set_high();
-                board.lora_rst.set_low();
-                board.display.dc.set_low();
-                board.display.rst.set_low();
-
-                rtc.sleep_deep(&[&wakeup]);
             }
         }
     }

@@ -49,6 +49,12 @@ impl ButtonState {
         }
     }
 
+    /// Returns `true` when no press is active and no multi-click sequence is pending.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        !self.is_pressed && self.click_count == 0
+    }
+
     /// Update the button state and return any generated event.
     /// `current_level` should be `true` if the button is physically pressed (e.g., LOW for pull-up).
     pub fn update(&mut self, current_level: bool) -> ButtonEvent {
