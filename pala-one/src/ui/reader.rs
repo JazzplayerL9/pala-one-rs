@@ -230,6 +230,13 @@ impl Screen for ReaderScreen {
                     Ok(())
                 }) {}
 
+        if self.file_size > 0 && self.page_offset >= self.file_size {
+            let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
+            let _ = Text::new("End of book.", Point::new(10, 40), style).draw(display);
+            self.current_page_bytes = 0;
+            return Ok(());
+        }
+
         let mut skip = 0;
         while skip < read_len && skip < 3 && (text_buf[skip] & 0xC0) == 0x80 {
             skip += 1;
@@ -331,7 +338,10 @@ impl Screen for ReaderScreen {
 
         let mut changed = false;
         match event {
-            crate::input::ButtonEvent::ShortPress if self.current_page_bytes > 0 => {
+            crate::input::ButtonEvent::ShortPress
+                if self.current_page_bytes > 0
+                    && self.page_offset + self.current_page_bytes < self.file_size =>
+            {
                 stats.pages_read += 1;
                 stats.save(fs);
                 self.page_history.push(self.page_offset);

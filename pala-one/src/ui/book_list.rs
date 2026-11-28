@@ -79,7 +79,7 @@ impl Screen for BookListScreen {
             self.cursor = self.books.len() - 1;
         }
 
-        let offset = self.cursor.saturating_sub(5);
+        let offset = self.cursor.saturating_sub(4);
 
         for (i, item) in self.books.iter().enumerate().skip(offset).take(5) {
             let y = y_start + ((i - offset) as i32 * line_height);

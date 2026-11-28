@@ -372,13 +372,16 @@ impl HttpServer {
                                             response: text_response("409 Conflict", "File already exists. Delete it first."),
                                             offset: 0,
                                         };
-                                    } else if content_length > free_space_bytes(fs) {
-                                        conn.state = HttpState::SendingResponse {
-                                            response: text_response("507 Insufficient Storage", "Not enough free space."),
-                                            offset: 0,
-                                        };
                                     } else {
-                                        let _ = fs.remove(path);
+                                        if allow_overwrite {
+                                            let _ = fs.remove(path);
+                                        }
+                                        if content_length > free_space_bytes(fs).saturating_sub(8192) {
+                                            conn.state = HttpState::SendingResponse {
+                                                response: text_response("507 Insufficient Storage", "Not enough free space."),
+                                                offset: 0,
+                                            };
+                                        } else {
 
                                         let initial_chunk = &req_data[body_start..];
                                         if !initial_chunk.is_empty()
@@ -406,6 +409,7 @@ impl HttpServer {
                                             };
                                         }
                                     }
+                                    }
                                 } else {
                                     conn.state = HttpState::SendingResponse {
                                         response: text_response("400 Bad Request", "Invalid filename"),
@@ -423,6 +427,12 @@ impl HttpServer {
                                 let mut path_buf = [0u8; 64];
                                 if let Some(path) = build_lfs_path(&filename, &mut path_buf) {
                                     let _ = fs.remove(path);
+                                }
+                                for ext in [b"p".as_slice(), b"h".as_slice(), b"bm".as_slice()] {
+                                    let mut meta_buf = [0u8; 64];
+                                    if let Some(meta_path) = build_meta_path(&filename, ext, &mut meta_buf) {
+                                        let _ = fs.remove(meta_path);
+                                    }
                                 }
                             }
                             conn.state = HttpState::SendingResponse {
