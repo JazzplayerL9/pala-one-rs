@@ -103,8 +103,114 @@ fn free_space_str(fs: &Filesystem<'_, crate::storage::PalaStorage>) -> String {
     }
 }
 
+fn build_meta_path<'a>(
+    filename: &str,
+    ext: &[u8],
+    buf: &'a mut [u8; 64],
+) -> Option<&'a littlefs2::path::Path> {
+    let clean = sanitize_flat_filename(filename)?;
+    let name_bytes = clean.as_bytes();
+    let max_name = 64 - 3 - ext.len();
+    let copy_len = core::cmp::min(name_bytes.len(), max_name);
+    buf[0] = b'/';
+    buf[1] = b'.';
+    buf[2..2 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    buf[2 + copy_len] = b'.';
+    let ext_start = 3 + copy_len;
+    buf[ext_start..ext_start + ext.len()].copy_from_slice(ext);
+    buf[ext_start + ext.len()] = 0;
+    let path_str = core::str::from_utf8(&buf[..=ext_start + ext.len()]).ok()?;
+    littlefs2::path::Path::from_str_with_nul(path_str).ok()
+}
+
+fn read_book_offset(fs: &Filesystem<'_, crate::storage::PalaStorage>, filename: &str) -> usize {
+    let mut buf = [0u8; 64];
+    let Some(path) = build_meta_path(filename, b"p", &mut buf) else {
+        return 0;
+    };
+    let mut offset = 0;
+    let _ = fs.open_file_and_then(path, |file| {
+        let mut raw = [0u8; 16];
+        let len = file.read(&mut raw).unwrap_or(0);
+        if let Ok(s) = core::str::from_utf8(&raw[..len])
+            && let Ok(val) = s.trim().parse::<usize>()
+        {
+            offset = val;
+        }
+        Ok(())
+    });
+    offset
+}
+
+fn set_book_progress_pct(
+    fs: &Filesystem<'_, crate::storage::PalaStorage>,
+    filename: &str,
+    pct: usize,
+) -> bool {
+    let mut path_buf = [0u8; 64];
+    let Some(book_path) = build_lfs_path(filename, &mut path_buf) else {
+        return false;
+    };
+    let mut target_offset = 0usize;
+    let mut found = false;
+    let _ = fs.open_file_and_then(book_path, |file| {
+        let file_size = file.len().unwrap_or(0);
+        found = true;
+        let clamped_pct = pct.min(100);
+        let raw_offset = (file_size * clamped_pct) / 100;
+        let mut probe = [0u8; 64];
+        let mut read_len = 0;
+        if file.seek(littlefs2::io::SeekFrom::Start(raw_offset as u32)).is_ok() {
+            read_len = file.read(&mut probe).unwrap_or(0);
+        }
+        let mut adj = 0usize;
+        while adj < read_len && (probe[adj] & 0xC0) == 0x80 {
+            adj += 1;
+        }
+        if clamped_pct > 0 && clamped_pct < 100 {
+            let mut ws = adj;
+            while ws < read_len && ws < adj + 32 && !probe[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            while ws < read_len && ws < adj + 40 && probe[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            if ws < read_len {
+                adj = ws;
+            }
+        }
+        target_offset = (raw_offset + adj).min(file_size);
+        Ok(())
+    });
+    if !found {
+        return false;
+    }
+
+    let mut prog_buf = [0u8; 64];
+    let Some(prog_path) = build_meta_path(filename, b"p", &mut prog_buf) else {
+        return false;
+    };
+    let offset_str = format!("{target_offset}");
+    let saved = fs
+        .open_file_with_options_and_then(
+            |opts| opts.write(true).create(true).truncate(true),
+            prog_path,
+            |file| {
+                file.write(offset_str.as_bytes())?;
+                Ok(())
+            },
+        )
+        .is_ok();
+
+    let mut hist_buf = [0u8; 64];
+    if let Some(hist_path) = build_meta_path(filename, b"h", &mut hist_buf) {
+        let _ = fs.remove(hist_path);
+    }
+    saved
+}
+
 fn build_book_list(fs: &mut Filesystem<'_, crate::storage::PalaStorage>) -> String {
-    let mut book_list = String::new();
+    let mut entries: alloc::vec::Vec<(String, usize)> = alloc::vec::Vec::new();
     let _ = fs.read_dir_and_then(
         littlefs2::path!("/"),
         |dir| {
@@ -112,18 +218,32 @@ fn build_book_list(fs: &mut Filesystem<'_, crate::storage::PalaStorage>) -> Stri
                 if entry.file_type().is_file() {
                     let name_str: &str = entry.file_name().as_ref();
                     if !name_str.starts_with('.') {
-                        let size = entry.metadata().len();
-                        let escaped = escape_html(name_str);
-                        let _ = write!(
-                            book_list,
-                            "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size} bytes</span></div><button class='btn-delete' onclick='deleteBook(\"{escaped}\")'>Delete</button></li>"
-                        );
+                        entries.push((String::from(name_str), entry.metadata().len()));
                     }
                 }
             }
             Ok(())
         },
     );
+
+    let mut book_list = String::new();
+    for (name, size) in entries {
+        let escaped = escape_html(&name);
+        let size_str = format_bytes(size);
+        if name == "sleep.bin" {
+            let _ = write!(
+                book_list,
+                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str} &middot; Lock screen</span></div><button class='btn-delete' onclick='deleteBook(\"{escaped}\")'>Delete</button></li>"
+            );
+        } else {
+            let offset = read_book_offset(fs, &name);
+            let pct = (offset * 100).checked_div(size).unwrap_or(0).min(100);
+            let _ = write!(
+                book_list,
+                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str} &middot; {pct}% read</span></div><div style='display:flex;gap:0.5rem;'><button class='btn-delete' style='color:var(--accent);border-color:rgba(56,189,248,0.35);' onclick='setProgress(\"{escaped}\", {pct})'>Jump %</button><button class='btn-delete' onclick='deleteBook(\"{escaped}\")'>Delete</button></div></li>"
+            );
+        }
+    }
     if book_list.is_empty() {
         book_list.push_str("<li class='book-item'><div class='book-info'><span class='book-title'>No books found</span><span class='book-meta'>Upload some!</span></div></li>");
     }
@@ -307,6 +427,18 @@ impl HttpServer {
                             }
                             conn.state = HttpState::SendingResponse {
                                 response: text_response("200 OK", "OK"),
+                                offset: 0,
+                            };
+                        } else if req.starts_with("POST /progress") {
+                            let ok = extract_query_param(req, "file")
+                                .zip(extract_query_param(req, "pct").and_then(|s| s.parse::<usize>().ok()))
+                                .is_some_and(|(filename, pct)| set_book_progress_pct(fs, &filename, pct));
+                            conn.state = HttpState::SendingResponse {
+                                response: if ok {
+                                    text_response("200 OK", "Progress updated!")
+                                } else {
+                                    text_response("400 Bad Request", "Invalid book or percentage.")
+                                },
                                 offset: 0,
                             };
                         } else if req.starts_with("POST /wifi") {

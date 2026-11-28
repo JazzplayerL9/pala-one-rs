@@ -597,6 +597,21 @@
             fileInput.value = '';
         }
 
+        function setProgress(filename, currentPct) {
+            const val = prompt(`Jump "${filename}" to percentage (0-100):`, String(currentPct));
+            if (val === null) return;
+            const pct = Math.max(0, Math.min(100, parseInt(val, 10)));
+            if (Number.isNaN(pct)) {
+                alert('Enter a number between 0 and 100.');
+                return;
+            }
+            fetch('/progress?file=' + encodeURIComponent(filename) + '&pct=' + pct, { method: 'POST' })
+                .then(async res => {
+                    if (res.ok) window.location.reload();
+                    else alert(await res.text() || 'Failed to update progress.');
+                });
+        }
+
         function deleteBook(filename) {
             if (confirm(`Are you sure you want to delete "${filename}"?`)) {
                 fetch('/del?file=' + encodeURIComponent(filename), { method: 'POST' })
