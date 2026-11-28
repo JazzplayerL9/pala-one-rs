@@ -4,5 +4,8 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 
+[dependencies]
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+
 [lints]
 workspace = true

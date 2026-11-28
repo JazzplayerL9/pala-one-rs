@@ -5,7 +5,7 @@ pub use pala_core::settings_codec::DeviceSettings;
 pub fn load_settings(fs: &Filesystem<'_, PalaStorage>) -> DeviceSettings {
     let mut settings = DeviceSettings::default();
     let _ = fs.open_file_and_then(littlefs2::path!(".settings"), |file| {
-        let mut buf = [0u8; 6];
+        let mut buf = [0u8; DeviceSettings::SERIALIZED_LEN];
         let n = file.read(&mut buf).unwrap_or(0);
         if n >= 4 {
             settings = DeviceSettings::from_bytes(&buf[..n]);

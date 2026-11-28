@@ -47,7 +47,7 @@ impl Screen for BookListScreen {
                         if let Ok(entry) = entry
                             && entry.file_type().is_file() {
                                 let name_str: &str = entry.file_name().as_ref();
-                                if !name_str.starts_with('.') && name_str != "sleep.bin" && name_str != "stats.bin" {
+                                if !name_str.starts_with('.') && pala_core::pbt::is_book_filename(name_str) {
                                     dir_books.push(String::from(name_str));
                                 }
                             }

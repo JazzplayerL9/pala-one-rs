@@ -1,0 +1,256 @@
+//! Unified random-access book stream supporting plain `.txt` and PBT1-compressed `.pbt` files.
+//!
+//! For `.pbt` books, at most one decoded 4096-byte block is cached in RAM at a time.
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use littlefs2::fs::Filesystem;
+use littlefs2::io::SeekFrom;
+use littlefs2::path::Path;
+use pala_core::pbt::{PBT_BLOCK_SIZE, PbtError, PbtHeader, decode_block, is_pbt_filename};
+
+use crate::storage::PalaStorage;
+
+fn build_root_path<'a>(filename: &str, buf: &'a mut [u8; 64]) -> Option<&'a Path> {
+    buf[0] = b'/';
+    let name_bytes = filename.as_bytes();
+    let mut copy_len = core::cmp::min(name_bytes.len(), 62);
+    while copy_len > 0 && !filename.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
+    buf[1..=copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    buf[1 + copy_len] = 0;
+    let s = core::str::from_utf8(&buf[..=(1 + copy_len)]).ok()?;
+    Path::from_str_with_nul(s).ok()
+}
+
+/// Fast logical byte size lookup for `.txt` or `.pbt` files (reads only 16 bytes for `.pbt`).
+#[must_use]
+pub fn logical_book_size(filename: &str, fs: &mut Filesystem<'_, PalaStorage>) -> Option<usize> {
+    let mut path_buf = [0u8; 64];
+    let path = build_root_path(filename, &mut path_buf)?;
+    let mut result = None;
+    let _ = fs.open_file_and_then(path, |file| {
+        if is_pbt_filename(filename) {
+            let mut prefix = [0u8; 16];
+            if file.read(&mut prefix).unwrap_or(0) == 16
+                && let Ok((decoded_size, _, _)) = PbtHeader::parse_prefix(&prefix)
+            {
+                result = Some(decoded_size as usize);
+            }
+        } else if let Ok(len) = file.len() {
+            result = Some(len);
+        }
+        Ok(())
+    });
+    result
+}
+
+/// Validate a complete `.pbt` file on disk (header, offset table, and every block's CRC-32).
+pub fn validate_pbt_file(
+    path: &Path,
+    fs: &mut Filesystem<'_, PalaStorage>,
+) -> Result<u32, PbtError> {
+    let mut validation_result: Result<u32, PbtError> = Err(PbtError::Truncated);
+    let _ = fs.open_file_and_then(path, |file| {
+        let physical_size = file.len().unwrap_or(0) as u32;
+        let mut prefix = [0u8; 16];
+        if file.read(&mut prefix).unwrap_or(0) != 16 {
+            validation_result = Err(PbtError::Truncated);
+            return Ok(());
+        }
+        let (_decoded_size, _block_count, table_end) = match PbtHeader::parse_prefix(&prefix) {
+            Ok(v) => v,
+            Err(e) => {
+                validation_result = Err(e);
+                return Ok(());
+            }
+        };
+        let mut hdr_buf = vec![0u8; table_end as usize];
+        hdr_buf[..16].copy_from_slice(&prefix);
+        let rest_len = (table_end as usize) - 16;
+        if rest_len > 0 && read_exact_file(file, &mut hdr_buf[16..]) != rest_len {
+            validation_result = Err(PbtError::Truncated);
+            return Ok(());
+        }
+        let header = match PbtHeader::parse_full(&hdr_buf, physical_size) {
+            Ok(h) => h,
+            Err(e) => {
+                validation_result = Err(e);
+                return Ok(());
+            }
+        };
+
+        let mut record_buf = vec![0u8; (PBT_BLOCK_SIZE as usize) + 8];
+        for i in 0..(header.block_count as usize) {
+            let Some((start, len)) = header.block_physical_range(i) else {
+                validation_result = Err(PbtError::InvalidOffsetTable);
+                return Ok(());
+            };
+            if file.seek(SeekFrom::Start(start)).is_err()
+                || read_exact_file(file, &mut record_buf[..len]) != len
+            {
+                validation_result = Err(PbtError::Truncated);
+                return Ok(());
+            }
+            if let Err(e) = decode_block(&record_buf[..len], header.expected_block_len(i)) {
+                validation_result = Err(e);
+                return Ok(());
+            }
+        }
+        validation_result = Ok(header.decoded_size);
+        Ok(())
+    });
+    validation_result
+}
+
+fn read_exact_file(
+    file: &littlefs2::fs::File<'_, '_, PalaStorage>,
+    mut dst: &mut [u8],
+) -> usize {
+    let mut total = 0;
+    while !dst.is_empty() {
+        match file.read(dst) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                total += n;
+                dst = &mut dst[n..];
+            }
+        }
+    }
+    total
+}
+
+/// Random-access reader over either a `.txt` or `.pbt` book with single-block caching.
+pub struct BookStream {
+    filename: String,
+    pbt_header: Option<PbtHeader>,
+    cached_block_idx: Option<usize>,
+    cached_block_data: Vec<u8>,
+    logical_size: usize,
+}
+
+impl BookStream {
+    /// Open and inspect `filename` from the filesystem root.
+    #[must_use]
+    pub fn open(filename: &str, fs: &mut Filesystem<'_, PalaStorage>) -> Option<Self> {
+        let mut path_buf = [0u8; 64];
+        let path = build_root_path(filename, &mut path_buf)?;
+
+        let mut pbt_header = None;
+        let mut logical_size = None;
+
+        let _ = fs.open_file_and_then(path, |file| {
+            let physical_size = file.len().unwrap_or(0);
+            if is_pbt_filename(filename) {
+                let mut prefix = [0u8; 16];
+                if file.read(&mut prefix).unwrap_or(0) == 16
+                    && let Ok((_, _, table_end)) = PbtHeader::parse_prefix(&prefix)
+                {
+                    let mut hdr_buf = vec![0u8; table_end as usize];
+                    hdr_buf[..16].copy_from_slice(&prefix);
+                    let rest_len = (table_end as usize) - 16;
+                    if (rest_len == 0 || read_exact_file(file, &mut hdr_buf[16..]) == rest_len)
+                        && let Ok(hdr) = PbtHeader::parse_full(&hdr_buf, physical_size as u32)
+                    {
+                        logical_size = Some(hdr.decoded_size as usize);
+                        pbt_header = Some(hdr);
+                    }
+                }
+            } else {
+                logical_size = Some(physical_size);
+            }
+            Ok(())
+        });
+
+        let logical_size = logical_size?;
+        Some(Self {
+            filename: String::from(filename),
+            pbt_header,
+            cached_block_idx: None,
+            cached_block_data: Vec::new(),
+            logical_size,
+        })
+    }
+
+    #[must_use]
+    pub const fn logical_size(&self) -> usize {
+        self.logical_size
+    }
+
+    /// Read up to `out.len()` decoded UTF-8 bytes starting at logical byte `offset`.
+    pub fn read_at(
+        &mut self,
+        fs: &mut Filesystem<'_, PalaStorage>,
+        offset: usize,
+        out: &mut [u8],
+    ) -> usize {
+        if offset >= self.logical_size || out.is_empty() {
+            return 0;
+        }
+        let Some(ref header) = self.pbt_header else {
+            let mut path_buf = [0u8; 64];
+            let Some(path) = build_root_path(&self.filename, &mut path_buf) else {
+                return 0;
+            };
+            let mut read_len = 0;
+            let _ = fs.open_file_and_then(path, |file| {
+                if file.seek(SeekFrom::Start(offset as u32)).is_ok() {
+                    read_len = read_exact_file(file, out);
+                }
+                Ok(())
+            });
+            return read_len;
+        };
+
+        let block_size = header.block_size as usize;
+        let max_read = core::cmp::min(out.len(), self.logical_size - offset);
+        let mut written = 0;
+
+        while written < max_read {
+            let pos = offset + written;
+            let block_idx = pos / block_size;
+            let in_block = pos % block_size;
+
+            if self.cached_block_idx != Some(block_idx) {
+                let Some((phys_start, phys_len)) = header.block_physical_range(block_idx) else {
+                    break;
+                };
+                let expected_len = header.expected_block_len(block_idx);
+                let mut path_buf = [0u8; 64];
+                let Some(path) = build_root_path(&self.filename, &mut path_buf) else {
+                    break;
+                };
+                let mut decoded_opt = None;
+                let _ = fs.open_file_and_then(path, |file| {
+                    if file.seek(SeekFrom::Start(phys_start)).is_ok() {
+                        let mut rec = vec![0u8; phys_len];
+                        if read_exact_file(file, &mut rec) == phys_len
+                            && let Ok(dec) = decode_block(&rec, expected_len)
+                        {
+                            decoded_opt = Some(dec);
+                        }
+                    }
+                    Ok(())
+                });
+                let Some(dec) = decoded_opt else {
+                    break;
+                };
+                self.cached_block_data = dec;
+                self.cached_block_idx = Some(block_idx);
+            }
+
+            if in_block >= self.cached_block_data.len() {
+                break;
+            }
+            let avail = self.cached_block_data.len() - in_block;
+            let take = core::cmp::min(avail, max_read - written);
+            out[written..written + take]
+                .copy_from_slice(&self.cached_block_data[in_block..in_block + take]);
+            written += take;
+        }
+
+        written
+    }
+}

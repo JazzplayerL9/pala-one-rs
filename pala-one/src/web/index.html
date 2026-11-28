@@ -264,10 +264,14 @@
                 <div class="upload-zone" id="dropZone">
                     <div class="upload-icon">📚</div>
                     <div class="upload-text">Choose a file or drag it here</div>
-                    <div class="upload-subtext">Supports .txt, .epub (auto-converted), and .bin screensavers</div>
-                    <input type="file" name="file" id="fileInput" accept=".txt,.epub,.bin">
+                    <div class="upload-subtext">Supports .txt, .pbt, .epub (auto-converted), and .bin screensavers</div>
+                    <input type="file" name="file" id="fileInput" accept=".txt,.pbt,.epub,.bin">
                 </div>
             </form>
+            <label style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.85rem; font-size: 0.9rem; color: var(--text-muted); cursor: pointer;">
+                <input type="checkbox" id="compressPbt" checked>
+                Compress books as <code>.pbt</code> (~2.5&times; smaller, fits more books)
+            </label>
 
             <div class="progress-container" id="progressContainer">
                 <div class="progress-bar">
@@ -287,6 +291,23 @@
                 <!-- Template replaced by backend -->
                 {BOOK_LIST}
             </ul>
+
+            <div id="searchPanel" style="display: none; margin-top: 1.25rem; padding-top: 1.25rem; border-top: 1px solid var(--surface-border);">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+                    <strong id="searchBookTitle" style="font-size: 1rem;">Find in Book</strong>
+                    <button type="button" onclick="closeSearch()" class="btn-delete">Close</button>
+                </div>
+                <div style="display: flex; gap: 0.5rem; margin-bottom: 0.75rem;">
+                    <input id="searchQuery" type="text" placeholder="Search for a phrase or chapter..."
+                        style="flex: 1; padding: 0.65rem 0.9rem; border-radius: 10px; border: 1px solid var(--surface-border); background: rgba(0,0,0,0.25); color: var(--text-main); font-size: 0.95rem;">
+                    <button type="button" onclick="runBookSearch()"
+                        style="padding: 0.65rem 1.1rem; border-radius: 10px; border: none; background: var(--primary); color: white; font-weight: 600; cursor: pointer;">
+                        Search
+                    </button>
+                </div>
+                <div id="searchStatus" style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;"></div>
+                <div id="searchResults" style="display: flex; flex-direction: column; gap: 0.5rem; max-height: 280px; overflow-y: auto;"></div>
+            </div>
         </div>
 
         <!-- Lock Screen / Screensaver Card -->
@@ -332,6 +353,7 @@
                         Reset Default
                     </button>
                 </div>
+                <div id="ssStatus" style="font-size: 0.88rem; color: var(--text-muted); min-height: 1.2em;"></div>
             </div>
         </div>
 
@@ -397,19 +419,133 @@
             handleFiles();
         });
 
+        const compressPbtCheckbox = document.getElementById('compressPbt');
+        if (typeof CompressionStream === 'undefined') {
+            compressPbtCheckbox.checked = false;
+            compressPbtCheckbox.disabled = true;
+        }
+
+        function truncateUtf8Bytes(str, maxBytes) {
+            const enc = new TextEncoder();
+            let out = '';
+            let bytes = 0;
+            for (const ch of str) {
+                const len = enc.encode(ch).length;
+                if (bytes + len > maxBytes) break;
+                out += ch;
+                bytes += len;
+            }
+            return out || 'book';
+        }
+
+        const CRC32_TABLE = (() => {
+            const t = new Uint32Array(256);
+            for (let i = 0; i < 256; i++) {
+                let c = i;
+                for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+                t[i] = c >>> 0;
+            }
+            return t;
+        })();
+
+        function crc32Bytes(u8) {
+            let c = 0xFFFFFFFF;
+            for (let i = 0; i < u8.length; i++) {
+                c = CRC32_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+            }
+            return (c ^ 0xFFFFFFFF) >>> 0;
+        }
+
+        async function zlibCompress(chunk) {
+            const ds = new CompressionStream('deflate');
+            const w = ds.writable.getWriter();
+            w.write(chunk);
+            w.close();
+            const ab = await new Response(ds.readable).arrayBuffer();
+            return new Uint8Array(ab);
+        }
+
+        async function packToPbt(utf8Bytes, baseName) {
+            const BLOCK = 4096;
+            const MAX_DECODED = 2097152;
+            if (utf8Bytes.length === 0) throw new Error('Book is empty');
+            if (utf8Bytes.length > MAX_DECODED) throw new Error('Book exceeds 2 MB PBT1 limit (uncheck .pbt to upload plain .txt)');
+            const blockCount = Math.ceil(utf8Bytes.length / BLOCK);
+            const tableEnd = 16 + (blockCount + 1) * 4;
+            const records = [];
+            let totalBytes = tableEnd;
+            for (let i = 0; i < blockCount; i++) {
+                const start = i * BLOCK;
+                const chunk = utf8Bytes.subarray(start, Math.min(start + BLOCK, utf8Bytes.length));
+                const crc = crc32Bytes(chunk);
+                let payload = chunk;
+                let lenWord = (chunk.length | 0x80000000) >>> 0;
+                try {
+                    const z = await zlibCompress(chunk);
+                    if (z.length < chunk.length) {
+                        payload = z;
+                        lenWord = z.length >>> 0;
+                    }
+                } catch (_) {}
+                const rec = new Uint8Array(8 + payload.length);
+                const dv = new DataView(rec.buffer);
+                dv.setUint32(0, lenWord, true);
+                dv.setUint32(4, crc, true);
+                rec.set(payload, 8);
+                records.push(rec);
+                totalBytes += rec.length;
+            }
+            const out = new Uint8Array(totalBytes);
+            const hdr = new DataView(out.buffer);
+            out[0] = 0x50; out[1] = 0x42; out[2] = 0x54; out[3] = 0x31; // PBT1
+            hdr.setUint32(4, utf8Bytes.length, true);
+            hdr.setUint32(8, BLOCK, true);
+            hdr.setUint32(12, blockCount, true);
+            let pos = tableEnd;
+            hdr.setUint32(16, pos, true);
+            for (let i = 0; i < records.length; i++) {
+                pos += records[i].length;
+                hdr.setUint32(16 + (i + 1) * 4, pos, true);
+            }
+            let writePos = tableEnd;
+            for (const rec of records) {
+                out.set(rec, writePos);
+                writePos += rec.length;
+            }
+            const safeBase = truncateUtf8Bytes(baseName, 58);
+            return new File([out], safeBase + '.pbt', { type: 'application/octet-stream' });
+        }
+
         async function handleFiles() {
             if (fileInput.files.length === 0) return;
             const file = fileInput.files[0];
-            if (file.name.toLowerCase().endsWith('.epub')) {
+            const lower = file.name.toLowerCase();
+            const wantPbt = compressPbtCheckbox.checked && typeof CompressionStream !== 'undefined';
+
+            if (lower.endsWith('.epub') || (lower.endsWith('.txt') && wantPbt)) {
                 progressContainer.style.display = 'block';
                 dropZone.style.display = 'none';
-                progressStatus.textContent = 'Converting EPUB...';
+                progressBar.style.width = '0%';
+                progressBar.style.background = '';
                 progressPercent.textContent = '';
                 try {
-                    const txtFile = await convertEpubToTxt(file);
-                    uploadFile(txtFile);
+                    let targetFile = file;
+                    if (lower.endsWith('.epub')) {
+                        progressStatus.textContent = 'Converting EPUB...';
+                        targetFile = await convertEpubToTxt(file);
+                    }
+                    if (wantPbt) {
+                        progressStatus.textContent = 'Compressing to .pbt...';
+                        const rawBytes = new Uint8Array(await targetFile.arrayBuffer());
+                        const baseName = targetFile.name.replace(/\.(txt|epub)$/i, '');
+                        const pbtFile = await packToPbt(rawBytes, baseName);
+                        const ratio = Math.round((pbtFile.size / Math.max(1, rawBytes.length)) * 100);
+                        progressStatus.textContent = `Uploading .pbt (${ratio}% of original)...`;
+                        targetFile = pbtFile;
+                    }
+                    uploadFile(targetFile);
                 } catch (err) {
-                    progressStatus.textContent = 'EPUB Error: ' + (err.message || err);
+                    progressStatus.textContent = 'Error: ' + (err.message || err);
                     progressBar.style.background = '#ef4444';
                     setTimeout(() => resetUploadUI(), 3500);
                 }
@@ -538,7 +674,7 @@
                 if (txt) chapters.push(txt);
             }
             if (chapters.length === 0) throw new Error('No readable text found');
-            const baseName = file.name.replace(/\.epub$/i, '').slice(0, 58);
+            const baseName = truncateUtf8Bytes(file.name.replace(/\.epub$/i, ''), 58);
             return new File([chapters.join('\n\n')], baseName + '.txt', { type: 'text/plain' });
         }
 
@@ -562,6 +698,7 @@
             xhr.addEventListener('load', () => {
                 if (xhr.status >= 200 && xhr.status < 300) {
                     progressStatus.textContent = 'Complete!';
+                    toast.textContent = 'Upload Complete!';
                     toast.classList.add('show');
                     setTimeout(() => {
                         window.location.reload();
@@ -769,10 +906,135 @@
             ssPackedBin = bin;
         }
 
+        // --- In-Book Search & Jump ---
+        const searchPanel = document.getElementById('searchPanel');
+        const searchBookTitle = document.getElementById('searchBookTitle');
+        const searchQuery = document.getElementById('searchQuery');
+        const searchStatus = document.getElementById('searchStatus');
+        const searchResults = document.getElementById('searchResults');
+        let searchBookName = null;
+        let searchBookText = '';
+        let searchBookByteLen = 0;
+
+        searchQuery.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                runBookSearch();
+            }
+        });
+
+        async function openSearch(filename) {
+            searchPanel.style.display = 'block';
+            searchBookTitle.textContent = 'Find in "' + filename + '"';
+            searchResults.innerHTML = '';
+            searchQuery.value = '';
+            searchPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+            if (searchBookName !== filename) {
+                searchStatus.textContent = 'Loading book text from Pala One...';
+                searchBookText = '';
+                searchBookByteLen = 0;
+                try {
+                    const res = await fetch('/book-text?file=' + encodeURIComponent(filename));
+                    if (!res.ok) throw new Error(await res.text() || 'Failed to load book');
+                    const buf = new Uint8Array(await res.arrayBuffer());
+                    searchBookByteLen = buf.length;
+                    searchBookText = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+                    searchBookName = filename;
+                    searchStatus.textContent = `Loaded (${Math.round(buf.length / 1024)} KB). Type a phrase and press Search.`;
+                } catch (err) {
+                    searchStatus.textContent = 'Error: ' + (err.message || err);
+                    return;
+                }
+            } else {
+                searchStatus.textContent = 'Ready. Type a phrase and press Search.';
+            }
+            searchQuery.focus();
+        }
+
+        function closeSearch() {
+            searchPanel.style.display = 'none';
+        }
+
+        function runBookSearch() {
+            const q = searchQuery.value.trim();
+            searchResults.innerHTML = '';
+            if (!q || !searchBookText) {
+                searchStatus.textContent = 'Enter a search term.';
+                return;
+            }
+            const lowerText = searchBookText.toLowerCase();
+            const lowerQ = q.toLowerCase();
+            const matches = [];
+            let idx = 0;
+            while (matches.length < 40) {
+                const found = lowerText.indexOf(lowerQ, idx);
+                if (found === -1) break;
+                matches.push(found);
+                idx = found + Math.max(1, lowerQ.length);
+            }
+            if (matches.length === 0) {
+                searchStatus.textContent = 'No matches found.';
+                return;
+            }
+            searchStatus.textContent = matches.length === 40
+                ? 'Showing first 40 matches (click any result to jump):'
+                : `Found ${matches.length} match${matches.length === 1 ? '' : 'es'} (click any result to jump):`;
+
+            const enc = new TextEncoder();
+            for (const pos of matches) {
+                const byteOffset = enc.encode(searchBookText.slice(0, pos)).length;
+                const pct = searchBookByteLen > 0 ? Math.min(100, Math.round((byteOffset * 100) / searchBookByteLen)) : 0;
+                const sStart = Math.max(0, pos - 35);
+                const sEnd = Math.min(searchBookText.length, pos + q.length + 55);
+                const snippet = searchBookText.slice(sStart, sEnd).replace(/\s+/g, ' ');
+
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.style.cssText = 'text-align:left;padding:0.65rem 0.85rem;border-radius:10px;border:1px solid var(--surface-border);background:rgba(255,255,255,0.03);color:var(--text-main);cursor:pointer;font-size:0.88rem;line-height:1.4;';
+                btn.textContent = `[${pct}%] ...${snippet}...`;
+                btn.onclick = () => jumpToOffset(searchBookName, byteOffset, pct);
+                searchResults.appendChild(btn);
+            }
+        }
+
+        function jumpToOffset(filename, byteOffset, pct) {
+            fetch('/progress?file=' + encodeURIComponent(filename) + '&offset=' + byteOffset, { method: 'POST' })
+                .then(async res => {
+                    if (res.ok) {
+                        toast.textContent = `Jumped "${filename}" to ${pct}%!`;
+                        toast.classList.add('show');
+                        setTimeout(() => window.location.reload(), 1200);
+                    } else {
+                        alert(await res.text() || 'Failed to jump.');
+                    }
+                });
+        }
+
         function uploadScreensaver() {
             if (!ssPackedBin) return;
-            const file = new File([ssPackedBin], 'sleep.bin', { type: 'application/octet-stream' });
-            uploadFile(file, true);
+            const ssStatus = document.getElementById('ssStatus');
+            ssStatus.textContent = 'Uploading lock screen...';
+            ssUploadBtn.disabled = true;
+            fetch('/upload?file=sleep.bin&overwrite=1', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: ssPackedBin
+            }).then(async res => {
+                if (res.ok) {
+                    ssStatus.textContent = 'Lock screen updated!';
+                    toast.textContent = 'Lock screen updated!';
+                    toast.classList.add('show');
+                    setTimeout(() => window.location.reload(), 1500);
+                } else {
+                    const msg = await res.text();
+                    ssStatus.textContent = 'Error: ' + (msg || res.statusText);
+                    ssUploadBtn.disabled = false;
+                }
+            }).catch(() => {
+                ssStatus.textContent = 'Network error while uploading lock screen.';
+                ssUploadBtn.disabled = false;
+            });
         }
 
         function resetScreensaver() {

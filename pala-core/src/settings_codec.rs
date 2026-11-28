@@ -1,11 +1,18 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DeviceSettings {
-    pub font_size: u8,     // 0=8pt, 1=10pt, 2=12pt, 3=14pt
-    pub sleep_timeout: u8, // Minutes: 1, 5, 15, 30, 0=Never
-    pub dark_mode: bool,   // true=Black bg, false=White bg
-    pub margins: u8,       // 0=Narrow, 1=Normal, 2=Wide
-    pub is_locked: bool,   // true=Screen is locked
-    pub rotate_180: bool,  // true=Rotate display 180 degrees
+    pub font_size: u8,         // 0=8pt, 1=10pt, 2=12pt, 3=14pt
+    pub sleep_timeout: u8,     // Minutes: 1, 5, 15, 30, 0=Never
+    pub dark_mode: bool,       // true=Black bg, false=White bg
+    pub margins: u8,           // 0=Narrow, 1=Normal, 2=Wide
+    pub is_locked: bool,       // true=Screen is locked
+    pub rotate_180: bool,      // true=Rotate display 180 degrees
+    pub status_bar_mode: u8,   // 0=Full, 1=Minimal, 2=Hidden
+    pub line_spacing: u8,      // 0..=3 extra pixels between lines
+    pub half_para_gaps: bool,  // true=Half-height blank lines between paragraphs
+    pub bionic_reading: bool,  // true=Bold leading ~40% of each word
+    pub font_family: u8,       // 0=Helvetica, 1=OpenDyslexic
+    pub keep_page_on_sleep: bool, // true=Keep current reading page instead of screensaver
 }
 
 impl Default for DeviceSettings {
@@ -17,38 +24,70 @@ impl Default for DeviceSettings {
             margins: 1,
             is_locked: false,
             rotate_180: false,
+            status_bar_mode: 0,
+            line_spacing: 0,
+            half_para_gaps: false,
+            bionic_reading: false,
+            font_family: 0,
+            keep_page_on_sleep: false,
         }
     }
 }
 
 impl DeviceSettings {
+    pub const SERIALIZED_LEN: usize = 12;
+
     #[must_use]
     pub fn from_bytes(buf: &[u8]) -> Self {
         let mut settings = Self::default();
         if buf.len() >= 4 {
-            settings.font_size = buf[0];
+            settings.font_size = buf[0].min(3);
             settings.sleep_timeout = buf[1];
             settings.dark_mode = buf[2] != 0;
-            settings.margins = buf[3];
+            settings.margins = buf[3].min(2);
             if buf.len() >= 5 {
                 settings.is_locked = buf[4] != 0;
             }
             if buf.len() >= 6 {
                 settings.rotate_180 = buf[5] != 0;
             }
+            if buf.len() >= 7 {
+                settings.status_bar_mode = buf[6].min(2);
+            }
+            if buf.len() >= 8 {
+                settings.line_spacing = buf[7].min(3);
+            }
+            if buf.len() >= 9 {
+                settings.half_para_gaps = buf[8] != 0;
+            }
+            if buf.len() >= 10 {
+                settings.bionic_reading = buf[9] != 0;
+            }
+            if buf.len() >= 11 {
+                settings.font_family = buf[10].min(1);
+            }
+            if buf.len() >= 12 {
+                settings.keep_page_on_sleep = buf[11] != 0;
+            }
         }
         settings
     }
 
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; 6] {
+    pub fn to_bytes(&self) -> [u8; Self::SERIALIZED_LEN] {
         [
-            self.font_size,
+            self.font_size.min(3),
             self.sleep_timeout,
             u8::from(self.dark_mode),
-            self.margins,
+            self.margins.min(2),
             u8::from(self.is_locked),
             u8::from(self.rotate_180),
+            self.status_bar_mode.min(2),
+            self.line_spacing.min(3),
+            u8::from(self.half_para_gaps),
+            u8::from(self.bionic_reading),
+            self.font_family.min(1),
+            u8::from(self.keep_page_on_sleep),
         ]
     }
 }
@@ -58,7 +97,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_legacy_and_v2_settings() {
+    fn decodes_legacy_and_v3_settings() {
         let legacy = [2, 30, 1, 0, 1];
         let parsed = DeviceSettings::from_bytes(&legacy);
         assert_eq!(parsed.font_size, 2);
@@ -67,11 +106,34 @@ mod tests {
         assert_eq!(parsed.margins, 0);
         assert!(parsed.is_locked);
         assert!(!parsed.rotate_180);
+        assert_eq!(parsed.status_bar_mode, 0);
+        assert_eq!(parsed.line_spacing, 0);
+        assert!(!parsed.half_para_gaps);
+        assert!(!parsed.bionic_reading);
+        assert_eq!(parsed.font_family, 0);
+        assert!(!parsed.keep_page_on_sleep);
 
         let full = DeviceSettings {
             rotate_180: true,
+            status_bar_mode: 2,
+            line_spacing: 3,
+            half_para_gaps: true,
+            bionic_reading: true,
+            font_family: 1,
+            keep_page_on_sleep: true,
             ..parsed
         };
         assert_eq!(DeviceSettings::from_bytes(&full.to_bytes()), full);
+    }
+
+    #[test]
+    fn clamps_out_of_range_values() {
+        let garbage = [99, 15, 1, 50, 0, 0, 99, 99, 1, 1, 99, 1];
+        let parsed = DeviceSettings::from_bytes(&garbage);
+        assert_eq!(parsed.font_size, 3);
+        assert_eq!(parsed.margins, 2);
+        assert_eq!(parsed.status_bar_mode, 2);
+        assert_eq!(parsed.line_spacing, 3);
+        assert_eq!(parsed.font_family, 1);
     }
 }

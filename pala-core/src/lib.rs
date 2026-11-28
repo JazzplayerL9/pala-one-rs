@@ -7,7 +7,9 @@
 
 extern crate alloc;
 
+pub mod battery;
 pub mod bookmarks;
 pub mod http_util;
 pub mod page_history;
+pub mod pbt;
 pub mod settings_codec;

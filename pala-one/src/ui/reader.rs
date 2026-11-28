@@ -1,20 +1,23 @@
+use crate::book_stream::BookStream;
 use crate::input::ButtonEvent;
+use crate::ui::fonts::ReaderFont;
 use crate::ui::{Screen, ScreenType};
+use alloc::vec::Vec;
+use alloc::{format, string::String};
 use embedded_graphics::{
     pixelcolor::BinaryColor,
     prelude::*,
+    primitives::{PrimitiveStyle, Rectangle},
     text::Text,
 };
 use heltec_wireless_paper::HeltecDisplay;
-use alloc::vec::Vec;
-use u8g2_fonts::{fonts, U8g2TextStyle};
-
-use alloc::{format, string::String};
 use pala_core::bookmarks::{Bookmark, decode_bookmarks, encode_bookmarks, toggle_bookmark};
 use pala_core::page_history::{decode_page_history, encode_page_history};
+use u8g2_fonts::{U8g2TextStyle, fonts};
 
 pub struct ReaderScreen {
     filename: String,
+    stream: Option<BookStream>,
     page_offset: usize,
     page_history: Vec<usize>,
     progress_loaded: bool,
@@ -32,6 +35,7 @@ impl ReaderScreen {
     pub fn new(filename: String) -> Self {
         Self {
             filename,
+            stream: None,
             page_offset: 0,
             page_history: Vec::new(),
             progress_loaded: false,
@@ -50,7 +54,17 @@ impl ReaderScreen {
         &self.filename
     }
 
-    fn get_meta_path<'b>(&self, ext: &[u8], buf: &'b mut [u8; 64]) -> Result<&'b str, core::str::Utf8Error> {
+    /// Returns `true` when the reader menu or bookmark picker overlay is active.
+    #[must_use]
+    pub const fn is_overlay_open(&self) -> bool {
+        self.menu_open || self.bookmark_list_open
+    }
+
+    fn get_meta_path<'b>(
+        &self,
+        ext: &[u8],
+        buf: &'b mut [u8; 64],
+    ) -> Result<&'b str, core::str::Utf8Error> {
         buf[0] = b'/';
         buf[1] = b'.';
         let name_bytes = self.filename.as_bytes();
@@ -74,46 +88,49 @@ impl ReaderScreen {
     fn save_progress(&self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
         let mut buf = [0u8; 64];
         if let Ok(path_str) = self.get_meta_path(b"p", &mut buf)
-            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
-                let offset_str = format!("{}", self.page_offset);
-                let _ = fs.open_file_with_options_and_then(
-                    |opts| opts.write(true).create(true).truncate(true),
-                    path,
-                    |file| {
-                        file.write(offset_str.as_bytes())?;
-                        Ok(())
-                    },
-                );
-            }
+            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
+        {
+            let offset_str = format!("{}", self.page_offset);
+            let _ = fs.open_file_with_options_and_then(
+                |opts| opts.write(true).create(true).truncate(true),
+                path,
+                |file| {
+                    file.write(offset_str.as_bytes())?;
+                    Ok(())
+                },
+            );
+        }
         let mut hbuf = [0u8; 64];
         if let Ok(path_str) = self.get_meta_path(b"h", &mut hbuf)
-            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
-                let encoded = encode_page_history(&self.page_history);
-                let _ = fs.open_file_with_options_and_then(
-                    |opts| opts.write(true).create(true).truncate(true),
-                    path,
-                    |file| {
-                        file.write(&encoded)?;
-                        Ok(())
-                    },
-                );
-            }
+            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
+        {
+            let encoded = encode_page_history(&self.page_history);
+            let _ = fs.open_file_with_options_and_then(
+                |opts| opts.write(true).create(true).truncate(true),
+                path,
+                |file| {
+                    file.write(&encoded)?;
+                    Ok(())
+                },
+            );
+        }
     }
 
     fn save_bookmarks(&self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
         let mut buf = [0u8; 64];
         if let Ok(path_str) = self.get_meta_path(b"bm", &mut buf)
-            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
-                let encoded = encode_bookmarks(&self.bookmarks);
-                let _ = fs.open_file_with_options_and_then(
-                    |opts| opts.write(true).create(true).truncate(true),
-                    path,
-                    |file| {
-                        file.write(&encoded)?;
-                        Ok(())
-                    },
-                );
-            }
+            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
+        {
+            let encoded = encode_bookmarks(&self.bookmarks);
+            let _ = fs.open_file_with_options_and_then(
+                |opts| opts.write(true).create(true).truncate(true),
+                path,
+                |file| {
+                    file.write(&encoded)?;
+                    Ok(())
+                },
+            );
+        }
     }
 }
 
@@ -122,48 +139,65 @@ impl Screen for ReaderScreen {
         &self.filename
     }
 
-    fn draw(&mut self, display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, settings: &crate::settings::DeviceSettings) -> Result<(), core::convert::Infallible> {
-        let bg_color = if settings.dark_mode { BinaryColor::On } else { BinaryColor::Off };
-        let fg_color = if settings.dark_mode { BinaryColor::Off } else { BinaryColor::On };
+    fn draw(
+        &mut self,
+        display: &mut HeltecDisplay,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        settings: &crate::settings::DeviceSettings,
+    ) -> Result<(), core::convert::Infallible> {
+        let bg_color = if settings.dark_mode {
+            BinaryColor::On
+        } else {
+            BinaryColor::Off
+        };
+        let fg_color = if settings.dark_mode {
+            BinaryColor::Off
+        } else {
+            BinaryColor::On
+        };
         display.clear_buffer(bg_color);
-        
+
         if !self.progress_loaded {
             self.progress_loaded = true;
             let mut buf = [0u8; 64];
             if let Ok(path_str) = self.get_meta_path(b"p", &mut buf)
-                && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
-                    let _ = fs.open_file_and_then(path, |file| {
-                        let mut offset_buf = [0u8; 16];
-                        if let Ok(len) = file.read(&mut offset_buf)
-                            && let Ok(s) = core::str::from_utf8(&offset_buf[..len])
-                                && let Ok(offset) = s.parse::<usize>() {
-                                    self.page_offset = offset;
-                                }
-                        Ok(())
-                    });
-                }
+                && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
+            {
+                let _ = fs.open_file_and_then(path, |file| {
+                    let mut offset_buf = [0u8; 16];
+                    if let Ok(len) = file.read(&mut offset_buf)
+                        && let Ok(s) = core::str::from_utf8(&offset_buf[..len])
+                        && let Ok(offset) = s.trim().parse::<usize>()
+                    {
+                        self.page_offset = offset;
+                    }
+                    Ok(())
+                });
+            }
             let mut hbuf = [0u8; 64];
             if let Ok(path_str) = self.get_meta_path(b"h", &mut hbuf)
-                && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
-                    let _ = fs.open_file_and_then(path, |file| {
-                        let mut raw = [0u8; 256];
-                        if let Ok(len) = file.read(&mut raw) {
-                            self.page_history = decode_page_history(&raw[..len]);
-                        }
-                        Ok(())
-                    });
-                }
+                && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
+            {
+                let _ = fs.open_file_and_then(path, |file| {
+                    let mut raw = [0u8; 256];
+                    if let Ok(len) = file.read(&mut raw) {
+                        self.page_history = decode_page_history(&raw[..len]);
+                    }
+                    Ok(())
+                });
+            }
             let mut bm_buf = [0u8; 64];
             if let Ok(path_str) = self.get_meta_path(b"bm", &mut bm_buf)
-                && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
-                    let _ = fs.open_file_and_then(path, |file| {
-                        let mut raw = alloc::vec![0u8; 1024];
-                        if let Ok(len) = file.read(&mut raw) {
-                            self.bookmarks = decode_bookmarks(&raw[..len]);
-                        }
-                        Ok(())
-                    });
-                }
+                && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
+            {
+                let _ = fs.open_file_and_then(path, |file| {
+                    let mut raw = alloc::vec![0u8; 1024];
+                    if let Ok(len) = file.read(&mut raw) {
+                        self.bookmarks = decode_bookmarks(&raw[..len]);
+                    }
+                    Ok(())
+                });
+            }
         }
 
         if self.bookmark_list_open {
@@ -179,8 +213,10 @@ impl Screen for ReaderScreen {
                 for (i, bm) in self.bookmarks.iter().enumerate().skip(offset).take(5) {
                     let y = 36 + ((i - offset) as i32 * 18);
                     if i == self.bookmark_cursor {
-                        let _ = Text::new(">", Point::new(4, y), selected_style.clone()).draw(display);
-                        let _ = Text::new(&bm.label, Point::new(14, y), selected_style.clone()).draw(display);
+                        let _ =
+                            Text::new(">", Point::new(4, y), selected_style.clone()).draw(display);
+                        let _ = Text::new(&bm.label, Point::new(14, y), selected_style.clone())
+                            .draw(display);
                     } else {
                         let _ = Text::new(&bm.label, Point::new(14, y), style.clone()).draw(display);
                     }
@@ -192,14 +228,13 @@ impl Screen for ReaderScreen {
         if self.menu_open {
             let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
             let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
-            let bm_action = if self.is_bookmarked() { "Remove Bookmark" } else { "Bookmark Page" };
+            let bm_action = if self.is_bookmarked() {
+                "Remove Bookmark"
+            } else {
+                "Bookmark Page"
+            };
             let bm_list = format!("Bookmarks ({})", self.bookmarks.len());
-            let items: [&str; 4] = [
-                "Resume",
-                bm_action,
-                &bm_list,
-                "Back to Books",
-            ];
+            let items: [&str; 4] = ["Resume", bm_action, &bm_list, "Back to Books"];
             for (i, item) in items.iter().enumerate() {
                 let y = 34 + (i as i32 * 18);
                 if i == self.menu_cursor {
@@ -212,26 +247,18 @@ impl Screen for ReaderScreen {
             return Ok(());
         }
 
-        let mut text_buf = [0u8; 512]; 
-        let mut read_len = 0;
+        if self.stream.is_none() {
+            self.stream = BookStream::open(&self.filename, fs);
+        }
 
-        let mut path_buf = [0u8; 64];
-        
-        path_buf[0] = b'/';
-        let name_bytes = self.filename.as_bytes();
-        let copy_len = core::cmp::min(name_bytes.len(), 62);
-        path_buf[1..=copy_len].copy_from_slice(&name_bytes[..copy_len]);
-        path_buf[1+copy_len] = 0;
-        
-        if let Ok(path_str) = core::str::from_utf8(&path_buf[..=(1 + copy_len)])
-            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
-                && let Ok(()) = fs.open_file_and_then(path, |file| {
-                    self.file_size = file.len().unwrap_or(0);
-                    if file.seek(littlefs2::io::SeekFrom::Start(self.page_offset as u32)).is_ok() {
-                        read_len = file.read(&mut text_buf).unwrap_or(0);
-                    }
-                    Ok(())
-                }) {}
+        let Some(ref mut stream) = self.stream else {
+            let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
+            let _ = Text::new("Unable to open book.", Point::new(10, 40), style).draw(display);
+            self.current_page_bytes = 0;
+            return Ok(());
+        };
+
+        self.file_size = stream.logical_size();
 
         if self.file_size > 0 && self.page_offset >= self.file_size {
             let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
@@ -239,6 +266,9 @@ impl Screen for ReaderScreen {
             self.current_page_bytes = 0;
             return Ok(());
         }
+
+        let mut text_buf = alloc::vec![0u8; 1024];
+        let read_len = stream.read_at(fs, self.page_offset, &mut text_buf);
 
         let mut skip = 0;
         while skip < read_len && skip < 3 && (text_buf[skip] & 0xC0) == 0x80 {
@@ -250,36 +280,52 @@ impl Screen for ReaderScreen {
             Err(e) => core::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or(""),
         };
 
-        let style = match settings.font_size {
-            0 => U8g2TextStyle::new(fonts::u8g2_font_helvR08_te, fg_color),
-            1 => U8g2TextStyle::new(fonts::u8g2_font_helvR10_te, fg_color),
-            2 => U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color),
-            _ => U8g2TextStyle::new(fonts::u8g2_font_helvR14_te, fg_color),
-        };
+        let font = ReaderFont::new(settings.font_family, settings.font_size);
         let at_eof = self.page_offset + read_len >= self.file_size;
-        let mut bytes_consumed = skip + render_page(display, &style, valid_str, settings, at_eof);
+        let mut bytes_consumed =
+            skip + render_page(display, &font, fg_color, valid_str, settings, at_eof);
 
         if bytes_consumed == skip && !valid_str.is_empty() {
-            bytes_consumed = skip + valid_str.len(); // force progress
+            bytes_consumed = skip + valid_str.len();
         }
 
         self.current_page_bytes = bytes_consumed;
 
-        // Draw reading progress bar at the very bottom
+        // Draw reading progress indicator according to status_bar_mode
         if self.file_size > 0 {
-            use embedded_graphics::primitives::{Rectangle, PrimitiveStyle};
-            let progress_width = ((self.page_offset as f32 / self.file_size as f32) * 250.0) as u32;
-            let progress_width = core::cmp::min(progress_width, 250);
-            
-            let _ = Rectangle::new(Point::new(0, 118), Size::new(progress_width, 4))
-                .into_styled(PrimitiveStyle::with_fill(fg_color))
-                .draw(display);
+            match settings.status_bar_mode {
+                0 => {
+                    let progress_width =
+                        ((self.page_offset as f32 / self.file_size as f32) * 250.0) as u32;
+                    let progress_width = core::cmp::min(progress_width, 250);
+                    let _ = Rectangle::new(Point::new(0, 118), Size::new(progress_width, 4))
+                        .into_styled(PrimitiveStyle::with_fill(fg_color))
+                        .draw(display);
+                }
+                1 => {
+                    let margin_x = match settings.margins {
+                        0 => 2,
+                        1 => 8,
+                        _ => 16,
+                    };
+                    let track_w = (250 - margin_x * 2) as u32;
+                    let filled = ((self.page_offset as u64 * u64::from(track_w))
+                        / (self.file_size as u64)) as u32;
+                    let filled = core::cmp::min(filled, track_w);
+                    if filled > 0 {
+                        let _ = Rectangle::new(Point::new(margin_x, 121), Size::new(filled, 1))
+                            .into_styled(PrimitiveStyle::with_fill(fg_color))
+                            .draw(display);
+                    }
+                }
+                _ => {}
+            }
         }
 
         // Draw bookmark ribbon indicator if current page is bookmarked
         if self.is_bookmarked() {
-            use embedded_graphics::primitives::{Rectangle, PrimitiveStyle};
-            let _ = Rectangle::new(Point::new(240, 18), Size::new(6, 10))
+            let ribbon_y = if settings.status_bar_mode == 0 { 18 } else { 2 };
+            let _ = Rectangle::new(Point::new(240, ribbon_y), Size::new(6, 10))
                 .into_styled(PrimitiveStyle::with_fill(fg_color))
                 .draw(display);
         }
@@ -287,7 +333,12 @@ impl Screen for ReaderScreen {
         Ok(())
     }
 
-    fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, stats: &mut crate::statistics::Statistics) -> Option<super::ScreenType> {
+    fn on_button(
+        &mut self,
+        event: crate::input::ButtonEvent,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        stats: &mut crate::statistics::Statistics,
+    ) -> Option<super::ScreenType> {
         if self.bookmark_list_open {
             match event {
                 ButtonEvent::ShortPress if !self.bookmarks.is_empty() => {
@@ -376,39 +427,30 @@ impl Screen for ReaderScreen {
 
 fn render_page(
     display: &mut HeltecDisplay,
-    style: &U8g2TextStyle<BinaryColor>,
+    font: &ReaderFont,
+    fg_color: BinaryColor,
     valid_str: &str,
     settings: &crate::settings::DeviceSettings,
     at_eof: bool,
 ) -> usize {
-    use embedded_graphics::text::renderer::TextRenderer;
-
     let margin_x = match settings.margins {
         0 => 2,
         1 => 8,
         _ => 16,
     };
-    let line_height = match settings.font_size {
-        0 => 12,
-        1 => 15,
-        2 => 18,
-        _ => 21,
-    };
-    let max_lines = match settings.font_size {
-        0 => 8,
-        1 => 6,
-        2 => 5,
-        _ => 4,
+    let line_height = font.base_line_height() + i32::from(settings.line_spacing);
+    let half_para_step = (line_height / 2).max(4);
+    let (top_y, bottom_limit) = match settings.status_bar_mode {
+        0 => (18, 115),
+        1 => (3, 118),
+        _ => (3, 120),
     };
     let max_width = 250 - (margin_x * 2);
-    let space_width = style
-        .measure_string(" ", Point::zero(), embedded_graphics::text::Baseline::Top)
-        .next_position
-        .x;
+    let space_width = font.measure_str(" ", false).max(3);
+    let bionic = settings.bionic_reading;
 
-    let mut lines = 0;
     let mut bytes_consumed = 0;
-    let mut cursor_y = 18 + line_height;
+    let mut cursor_y = top_y + font.base_line_height() - 1;
     let mut cursor_x = margin_x;
 
     let mut word_buf = [0u8; 128];
@@ -418,7 +460,7 @@ fn render_page(
     let mut line_has_content = false;
 
     for (byte_idx, c) in valid_str.char_indices() {
-        if lines >= max_lines {
+        if cursor_y > bottom_limit {
             break;
         }
         let mapped_c = match c {
@@ -446,25 +488,28 @@ fn render_page(
 
             if word_len_bytes > 0 {
                 let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                let word_width = style
-                    .measure_string(draw_str, Point::zero(), embedded_graphics::text::Baseline::Top)
-                    .next_position
-                    .x;
+                let word_width = font.measure_word(draw_str, bionic);
 
                 if current_line_width + word_width > max_width && line_has_content {
-                    lines += 1;
                     cursor_x = margin_x;
                     cursor_y += line_height;
                     current_line_width = 0;
                     line_has_content = false;
-                    if lines >= max_lines {
+                    if cursor_y > bottom_limit {
                         break;
                     }
                 }
 
-                let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
-                cursor_x += word_width;
-                current_line_width += word_width;
+                let drawn_w = font.draw_word(
+                    draw_str,
+                    Point::new(cursor_x, cursor_y),
+                    fg_color,
+                    bionic,
+                    display,
+                );
+                let advance = drawn_w.max(word_width);
+                cursor_x += advance;
+                current_line_width += advance;
                 line_has_content = true;
             }
 
@@ -473,9 +518,13 @@ fn render_page(
             orig_word_bytes = 0;
 
             if mapped_c == '\n' {
-                lines += 1;
+                let step = if !line_has_content && settings.half_para_gaps {
+                    half_para_step
+                } else {
+                    line_height
+                };
                 cursor_x = margin_x;
-                cursor_y += line_height;
+                cursor_y += step;
                 current_line_width = 0;
                 line_has_content = false;
             } else if is_whitespace && line_has_content {
@@ -486,37 +535,35 @@ fn render_page(
             let mut encode_buf = [0u8; 4];
             let encoded = mapped_c.encode_utf8(&mut encode_buf);
             let current_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-            let current_str_width = style
-                .measure_string(current_str, Point::zero(), embedded_graphics::text::Baseline::Top)
-                .next_position
-                .x;
-            let char_width = style
-                .measure_string(encoded, Point::zero(), embedded_graphics::text::Baseline::Top)
-                .next_position
-                .x;
+            let current_str_width = font.measure_word(current_str, bionic);
+            let char_width = font.measure_str(encoded, false);
 
             if current_str_width + char_width > max_width {
                 if line_has_content && current_line_width + current_str_width > max_width {
-                    lines += 1;
                     cursor_x = margin_x;
                     cursor_y += line_height;
                     current_line_width = 0;
                     line_has_content = false;
-                    if lines >= max_lines {
+                    if cursor_y > bottom_limit {
                         break;
                     }
                 }
                 let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
+                let _ = font.draw_word(
+                    draw_str,
+                    Point::new(cursor_x, cursor_y),
+                    fg_color,
+                    bionic,
+                    display,
+                );
                 bytes_consumed = byte_idx;
-                lines += 1;
                 cursor_x = margin_x;
                 cursor_y += line_height;
                 current_line_width = 0;
                 line_has_content = false;
                 word_len_bytes = 0;
                 orig_word_bytes = 0;
-                if lines >= max_lines {
+                if cursor_y > bottom_limit {
                     break;
                 }
             }
@@ -530,24 +577,26 @@ fn render_page(
         }
     }
 
-    if word_len_bytes > 0 && lines < max_lines && (at_eof || bytes_consumed == 0) {
+    if word_len_bytes > 0 && cursor_y <= bottom_limit && (at_eof || bytes_consumed == 0) {
         let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-        let word_width = style
-            .measure_string(draw_str, Point::zero(), embedded_graphics::text::Baseline::Top)
-            .next_position
-            .x;
+        let word_width = font.measure_word(draw_str, bionic);
         let mut fits = true;
         if current_line_width + word_width > max_width && line_has_content {
-            lines += 1;
-            if lines >= max_lines {
+            cursor_y += line_height;
+            if cursor_y > bottom_limit {
                 fits = false;
             } else {
                 cursor_x = margin_x;
-                cursor_y += line_height;
             }
         }
         if fits {
-            let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
+            let _ = font.draw_word(
+                draw_str,
+                Point::new(cursor_x, cursor_y),
+                fg_color,
+                bionic,
+                display,
+            );
             bytes_consumed += orig_word_bytes;
         }
     }

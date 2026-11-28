@@ -61,5 +61,6 @@ RUSTUP_TOOLCHAIN=stable RUSTFLAGS="" cargo test -p pala-core --target x86_64-unk
 ## Credits & License
 
 - Built for the **Pala One** e-reader project created by **Paul Lagier** ([`pala-one-firmware`](https://github.com/PaulLagier/pala-one-firmware)).
-- The built-in sleep icon (`SLEEP_ICON` in `pala-one/src/ui/sleep_icon.rs`), default button click timings, and padlock badge geometry are derived from `pala-one-firmware`. Pala One design, branding, documentation, and paid Ko-fi project assets remain copyright © Paul Lagier.
+- The built-in sleep icon (`SLEEP_ICON` in `pala-one/src/ui/sleep_icon.rs`), default button click timings, padlock badge geometry, LiPo OCV battery curve, and PBT1 packed-book specification are derived from `pala-one-firmware`. Pala One design, branding, documentation, and paid Ko-fi project assets remain copyright © Paul Lagier.
+- Bundled `OpenDyslexic` bitmap faces (`pala-one/assets/fonts/`) are licensed under the **SIL Open Font License 1.1** (Copyright Abbie Gonzalez; see [`OpenDyslexic-LICENSE`](pala-one/assets/fonts/OpenDyslexic-LICENSE)).
 - Firmware source in this repository is licensed under **GPLv3** — see [`LICENSE`](LICENSE).

@@ -11,6 +11,7 @@ pub mod statistics;
 pub mod sleep_icon;
 pub mod about;
 pub mod storage_recovery;
+pub mod fonts;
 
 pub trait Screen {
     /// Return the title of the screen to be displayed in the status bar
