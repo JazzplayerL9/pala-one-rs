@@ -154,7 +154,7 @@ impl Screen for ReaderScreen {
             if let Ok(path_str) = self.get_meta_path(b"bm", &mut bm_buf)
                 && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) {
                     let _ = fs.open_file_and_then(path, |file| {
-                        let mut raw = [0u8; 1024];
+                        let mut raw = alloc::vec![0u8; 1024];
                         if let Ok(len) = file.read(&mut raw) {
                             self.bookmarks = decode_bookmarks(&raw[..len]);
                         }
@@ -230,191 +230,28 @@ impl Screen for ReaderScreen {
                     Ok(())
                 }) {}
 
-        let valid_str = match core::str::from_utf8(&text_buf[..read_len]) {
+        let mut skip = 0;
+        while skip < read_len && skip < 3 && (text_buf[skip] & 0xC0) == 0x80 {
+            skip += 1;
+        }
+        let slice = &text_buf[skip..read_len];
+        let valid_str = match core::str::from_utf8(slice) {
             Ok(s) => s,
-            Err(e) => core::str::from_utf8(&text_buf[..e.valid_up_to()]).unwrap_or(""),
+            Err(e) => core::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or(""),
         };
 
-        let final_bytes_consumed;
+        let style = match settings.font_size {
+            0 => U8g2TextStyle::new(fonts::u8g2_font_helvR08_te, fg_color),
+            1 => U8g2TextStyle::new(fonts::u8g2_font_helvR10_te, fg_color),
+            2 => U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color),
+            _ => U8g2TextStyle::new(fonts::u8g2_font_helvR14_te, fg_color),
+        };
+        let mut bytes_consumed = skip + render_page(display, &style, valid_str, settings);
 
-        macro_rules! draw_with_font {
-            ($font:expr) => {
-                {
-                    let style = U8g2TextStyle::new($font, fg_color);
-                    let margin_x = match settings.margins { 0 => 2, 1 => 8, _ => 16 };
-                    let line_height = match settings.font_size { 0 => 12, 1 => 15, 2 => 18, _ => 21 };
-                    let max_lines = match settings.font_size { 0 => 8, 1 => 6, 2 => 5, _ => 4 };
-                    
-                    let max_width = 250 - (margin_x * 2);
-                    let space_width = {
-                        use embedded_graphics::text::renderer::TextRenderer;
-                        style.measure_string(" ", Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
-                    };
-                    
-                    let mut lines = 0;
-                    let mut bytes_consumed = 0;
-                    
-                    let mut cursor_y = 18 + line_height; // Status bar is 16px, 2px gap, plus line_height to baseline
-                    let mut cursor_x = margin_x;
-                    
-                    let mut word_buf = [0u8; 128];
-                    let mut word_len_chars = 0;
-                    let mut word_len_bytes = 0;
-                    
-                    let mut current_line_width = 0;
-                    let mut line_has_content = false;
-                    
-                    let mut char_iter = valid_str.char_indices().peekable();
-                    
-                    while let Some((byte_idx, c)) = char_iter.next() {
-                        if lines >= max_lines {
-                            break;
-                        }
-                        
-                        let mapped_c = match c {
-                            '‘' | '’' | '`' => '\'',
-                            '“' | '”' | '«' | '»' => '"',
-                            '—' | '–' => '-',
-                            '…' => '.',
-                            '\r' => ' ',
-                            _ => c,
-                        };
-                        
-                        let is_whitespace = mapped_c.is_whitespace();
-                        let is_hyphen = mapped_c == '-';
-                        
-                        if is_whitespace || is_hyphen {
-                            let is_newline = mapped_c == '\n';
-                            
-                            if is_hyphen {
-                                let mut encode_buf = [0u8; 4];
-                                let encoded = mapped_c.encode_utf8(&mut encode_buf);
-                                if word_len_bytes + encoded.len() <= 128 {
-                                    word_buf[word_len_bytes..word_len_bytes + encoded.len()].copy_from_slice(encoded.as_bytes());
-                                    word_len_bytes += encoded.len();
-                                    word_len_chars += 1;
-                                }
-                            }
-
-                            if word_len_chars > 0 {
-                                let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                                let word_width = {
-                                    use embedded_graphics::text::renderer::TextRenderer;
-                                    style.measure_string(draw_str, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
-                                };
-
-                                if current_line_width + word_width > max_width && line_has_content {
-                                    lines += 1;
-                                    cursor_x = margin_x;
-                                    cursor_y += line_height;
-                                    current_line_width = 0;
-                                    line_has_content = false;
-                                    
-                                    if lines >= max_lines {
-                                        break;
-                                    }
-                                }
-                                
-                                let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
-                                cursor_x += word_width;
-                                current_line_width += word_width;
-                                line_has_content = true;
-                            }
-                            
-                            bytes_consumed = byte_idx + c.len_utf8();
-                            word_len_bytes = 0;
-                            word_len_chars = 0;
-                            
-                            if is_newline {
-                                lines += 1;
-                                cursor_x = margin_x;
-                                cursor_y += line_height;
-                                current_line_width = 0;
-                                line_has_content = false;
-                            } else if is_whitespace && line_has_content {
-                                cursor_x += space_width;
-                                current_line_width += space_width;
-                            }
-                        } else {
-                            let mut encode_buf = [0u8; 4];
-                            let encoded = mapped_c.encode_utf8(&mut encode_buf);
-                            
-                            let current_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                            let current_str_width = {
-                                use embedded_graphics::text::renderer::TextRenderer;
-                                style.measure_string(current_str, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
-                            };
-                            let char_width = {
-                                use embedded_graphics::text::renderer::TextRenderer;
-                                style.measure_string(encoded, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
-                            };
-                            
-                            if current_str_width + char_width > max_width {
-                                if line_has_content && current_line_width + current_str_width > max_width {
-                                    lines += 1;
-                                    cursor_x = margin_x;
-                                    cursor_y += line_height;
-                                    current_line_width = 0;
-                                    line_has_content = false;
-                                    if lines >= max_lines { break; }
-                                }
-                                
-                                let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                                let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
-                                
-                                lines += 1;
-                                cursor_x = margin_x;
-                                cursor_y += line_height;
-                                current_line_width = 0;
-                                line_has_content = false;
-                                
-                                word_len_bytes = 0;
-                                word_len_chars = 0;
-                                if lines >= max_lines { break; }
-                            }
-                            
-                            for &b in encoded.as_bytes() {
-                                if word_len_bytes < word_buf.len() {
-                                    word_buf[word_len_bytes] = b;
-                                    word_len_bytes += 1;
-                                }
-                            }
-                            word_len_chars += 1;
-                        }
-                    }
-                    
-                    if word_len_chars > 0 && lines < max_lines {
-                        let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                        let word_width = {
-                            use embedded_graphics::text::renderer::TextRenderer;
-                            style.measure_string(draw_str, Point::zero(), embedded_graphics::text::Baseline::Top).next_position.x as i32
-                        };
-                        if current_line_width + word_width > max_width && line_has_content {
-                            cursor_x = margin_x;
-                            cursor_y += line_height;
-                        }
-                        let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
-                        bytes_consumed += word_len_bytes;
-                    }
-                    
-                    final_bytes_consumed = bytes_consumed;
-                }
-            }
+        if bytes_consumed == skip && !valid_str.is_empty() {
+            bytes_consumed = skip + valid_str.len(); // force progress
         }
 
-        match settings.font_size {
-            0 => draw_with_font!(fonts::u8g2_font_helvR08_te),
-            1 => draw_with_font!(fonts::u8g2_font_helvR10_te),
-            2 => draw_with_font!(fonts::u8g2_font_helvR12_te),
-            _ => draw_with_font!(fonts::u8g2_font_helvR14_te),
-        }
-        
-        let mut bytes_consumed = final_bytes_consumed;
-        
-        if bytes_consumed == 0 && !valid_str.is_empty() {
-            bytes_consumed = valid_str.len(); // force progress
-        }
-        
         self.current_page_bytes = bytes_consumed;
 
         // Draw reading progress bar at the very bottom
@@ -521,4 +358,176 @@ impl Screen for ReaderScreen {
         }
         None
     }
+}
+
+fn render_page(
+    display: &mut HeltecDisplay,
+    style: &U8g2TextStyle<BinaryColor>,
+    valid_str: &str,
+    settings: &crate::settings::DeviceSettings,
+) -> usize {
+    use embedded_graphics::text::renderer::TextRenderer;
+
+    let margin_x = match settings.margins {
+        0 => 2,
+        1 => 8,
+        _ => 16,
+    };
+    let line_height = match settings.font_size {
+        0 => 12,
+        1 => 15,
+        2 => 18,
+        _ => 21,
+    };
+    let max_lines = match settings.font_size {
+        0 => 8,
+        1 => 6,
+        2 => 5,
+        _ => 4,
+    };
+    let max_width = 250 - (margin_x * 2);
+    let space_width = style
+        .measure_string(" ", Point::zero(), embedded_graphics::text::Baseline::Top)
+        .next_position
+        .x;
+
+    let mut lines = 0;
+    let mut bytes_consumed = 0;
+    let mut cursor_y = 18 + line_height;
+    let mut cursor_x = margin_x;
+
+    let mut word_buf = [0u8; 128];
+    let mut word_len_bytes = 0;
+    let mut orig_word_bytes = 0;
+    let mut current_line_width = 0;
+    let mut line_has_content = false;
+
+    for (byte_idx, c) in valid_str.char_indices() {
+        if lines >= max_lines {
+            break;
+        }
+        let mapped_c = match c {
+            '‘' | '’' | '`' => '\'',
+            '“' | '”' | '«' | '»' => '"',
+            '—' | '–' => '-',
+            '…' => '.',
+            '\r' => ' ',
+            _ => c,
+        };
+
+        let is_whitespace = mapped_c.is_whitespace();
+        let is_hyphen = mapped_c == '-';
+
+        if is_whitespace || is_hyphen {
+            if is_hyphen {
+                let mut encode_buf = [0u8; 4];
+                let encoded = mapped_c.encode_utf8(&mut encode_buf);
+                if word_len_bytes + encoded.len() <= word_buf.len() {
+                    word_buf[word_len_bytes..word_len_bytes + encoded.len()]
+                        .copy_from_slice(encoded.as_bytes());
+                    word_len_bytes += encoded.len();
+                }
+            }
+
+            if word_len_bytes > 0 {
+                let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
+                let word_width = style
+                    .measure_string(draw_str, Point::zero(), embedded_graphics::text::Baseline::Top)
+                    .next_position
+                    .x;
+
+                if current_line_width + word_width > max_width && line_has_content {
+                    lines += 1;
+                    cursor_x = margin_x;
+                    cursor_y += line_height;
+                    current_line_width = 0;
+                    line_has_content = false;
+                    if lines >= max_lines {
+                        break;
+                    }
+                }
+
+                let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
+                cursor_x += word_width;
+                current_line_width += word_width;
+                line_has_content = true;
+            }
+
+            bytes_consumed = byte_idx + c.len_utf8();
+            word_len_bytes = 0;
+            orig_word_bytes = 0;
+
+            if mapped_c == '\n' {
+                lines += 1;
+                cursor_x = margin_x;
+                cursor_y += line_height;
+                current_line_width = 0;
+                line_has_content = false;
+            } else if is_whitespace && line_has_content {
+                cursor_x += space_width;
+                current_line_width += space_width;
+            }
+        } else {
+            let mut encode_buf = [0u8; 4];
+            let encoded = mapped_c.encode_utf8(&mut encode_buf);
+            let current_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
+            let current_str_width = style
+                .measure_string(current_str, Point::zero(), embedded_graphics::text::Baseline::Top)
+                .next_position
+                .x;
+            let char_width = style
+                .measure_string(encoded, Point::zero(), embedded_graphics::text::Baseline::Top)
+                .next_position
+                .x;
+
+            if current_str_width + char_width > max_width {
+                if line_has_content && current_line_width + current_str_width > max_width {
+                    lines += 1;
+                    cursor_x = margin_x;
+                    cursor_y += line_height;
+                    current_line_width = 0;
+                    line_has_content = false;
+                    if lines >= max_lines {
+                        break;
+                    }
+                }
+                let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
+                let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
+                bytes_consumed = byte_idx;
+                lines += 1;
+                cursor_x = margin_x;
+                cursor_y += line_height;
+                current_line_width = 0;
+                line_has_content = false;
+                word_len_bytes = 0;
+                orig_word_bytes = 0;
+                if lines >= max_lines {
+                    break;
+                }
+            }
+
+            if word_len_bytes + encoded.len() <= word_buf.len() {
+                word_buf[word_len_bytes..word_len_bytes + encoded.len()]
+                    .copy_from_slice(encoded.as_bytes());
+                word_len_bytes += encoded.len();
+            }
+            orig_word_bytes += c.len_utf8();
+        }
+    }
+
+    if word_len_bytes > 0 && lines < max_lines {
+        let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
+        let word_width = style
+            .measure_string(draw_str, Point::zero(), embedded_graphics::text::Baseline::Top)
+            .next_position
+            .x;
+        if current_line_width + word_width > max_width && line_has_content {
+            cursor_x = margin_x;
+            cursor_y += line_height;
+        }
+        let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
+        bytes_consumed += orig_word_bytes;
+    }
+
+    bytes_consumed
 }
