@@ -333,7 +333,12 @@ impl HttpServer {
                         }
                         had_activity = true;
                         let req_data = &buf[..size];
-                        let req = core::str::from_utf8(req_data).unwrap_or("");
+                        let headers_end_pos = req_data.windows(4).position(|w| w == b"\r\n\r\n");
+                        let header_bytes = match headers_end_pos {
+                            Some(pos) => &req_data[..pos],
+                            None => req_data,
+                        };
+                        let req = core::str::from_utf8(header_bytes).unwrap_or("");
                         
                         if req.starts_with("GET / ") || req.starts_with("GET /?") {
                             let book_list = build_book_list(fs);
@@ -359,11 +364,11 @@ impl HttpServer {
                                 offset: 0,
                             };
                         } else if req.starts_with("POST /upload") {
-                            if let Some(headers_end) = req.find("\r\n\r\n") {
+                            if let Some(headers_end) = headers_end_pos {
                                 let body_start = headers_end + 4;
                                 let filename = extract_query_param(req, "file").unwrap_or_else(|| String::from("upload.txt"));
                                 let allow_overwrite = extract_query_param(req, "overwrite").as_deref() == Some("1");
-                                let mut content_length = parse_content_length(&req[..headers_end]);
+                                let mut content_length = parse_content_length(req);
 
                                 let mut path_buf = [0u8; 64];
                                 if let Some(path) = build_lfs_path(&filename, &mut path_buf) {

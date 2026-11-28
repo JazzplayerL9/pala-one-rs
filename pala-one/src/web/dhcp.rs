@@ -48,7 +48,9 @@ impl DhcpServer {
                     let opt = req[i];
                     if opt == 255 { break; } // End
                     if opt == 0 { i += 1; continue; } // Pad
+                    if i + 1 >= size { break; }
                     let len = req[i+1] as usize;
+                    if i + 2 + len > size { break; }
                     if opt == 53 && len == 1 {
                         msg_type = req[i+2];
                     }

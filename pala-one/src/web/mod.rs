@@ -103,6 +103,10 @@ impl ImprovParser {
         if self.position > 8 {
             let data_len = self.buffer[8] as usize;
             let expected_total_len = 9 + data_len + 1;
+            if expected_total_len > self.buffer.len() {
+                self.position = 0;
+                return ParseResult::InvalidChecksum;
+            }
             
             if self.position == expected_total_len {
                 let mut calculated_checksum = 0u8;
