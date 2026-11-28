@@ -13,6 +13,7 @@ pub struct DeviceSettings {
     pub bionic_reading: bool,  // true=Bold leading ~40% of each word
     pub font_family: u8,       // 0=Helvetica, 1=OpenDyslexic
     pub keep_page_on_sleep: bool, // true=Keep current reading page instead of screensaver
+    pub full_refresh_every: u8,   // 0=Off, 10, 20, 50 fast refreshes between full refreshes
 }
 
 impl Default for DeviceSettings {
@@ -30,12 +31,13 @@ impl Default for DeviceSettings {
             bionic_reading: false,
             font_family: 0,
             keep_page_on_sleep: false,
+            full_refresh_every: 20,
         }
     }
 }
 
 impl DeviceSettings {
-    pub const SERIALIZED_LEN: usize = 12;
+    pub const SERIALIZED_LEN: usize = 13;
 
     #[must_use]
     pub fn from_bytes(buf: &[u8]) -> Self {
@@ -69,6 +71,12 @@ impl DeviceSettings {
             if buf.len() >= 12 {
                 settings.keep_page_on_sleep = buf[11] != 0;
             }
+            if buf.len() >= 13 {
+                settings.full_refresh_every = match buf[12] {
+                    0 | 10 | 20 | 50 => buf[12],
+                    _ => 20,
+                };
+            }
         }
         settings
     }
@@ -88,6 +96,7 @@ impl DeviceSettings {
             u8::from(self.bionic_reading),
             self.font_family.min(1),
             u8::from(self.keep_page_on_sleep),
+            self.full_refresh_every,
         ]
     }
 }
@@ -112,6 +121,7 @@ mod tests {
         assert!(!parsed.bionic_reading);
         assert_eq!(parsed.font_family, 0);
         assert!(!parsed.keep_page_on_sleep);
+        assert_eq!(parsed.full_refresh_every, 20);
 
         let full = DeviceSettings {
             rotate_180: true,
@@ -121,6 +131,7 @@ mod tests {
             bionic_reading: true,
             font_family: 1,
             keep_page_on_sleep: true,
+            full_refresh_every: 50,
             ..parsed
         };
         assert_eq!(DeviceSettings::from_bytes(&full.to_bytes()), full);
@@ -128,12 +139,13 @@ mod tests {
 
     #[test]
     fn clamps_out_of_range_values() {
-        let garbage = [99, 15, 1, 50, 0, 0, 99, 99, 1, 1, 99, 1];
+        let garbage = [99, 15, 1, 50, 0, 0, 99, 99, 1, 1, 99, 1, 77];
         let parsed = DeviceSettings::from_bytes(&garbage);
         assert_eq!(parsed.font_size, 3);
         assert_eq!(parsed.margins, 2);
         assert_eq!(parsed.status_bar_mode, 2);
         assert_eq!(parsed.line_spacing, 3);
         assert_eq!(parsed.font_family, 1);
+        assert_eq!(parsed.full_refresh_every, 20);
     }
 }

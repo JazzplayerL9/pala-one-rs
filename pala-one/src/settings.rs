@@ -85,3 +85,56 @@ pub fn save_wifi_credentials(
     );
 }
 
+pub fn save_last_book(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
+    let _ = fs.open_file_with_options_and_then(
+        |o| o.write(true).create(true).truncate(true),
+        littlefs2::path!("/.last_book"),
+        |file| {
+            file.write(filename.as_bytes())?;
+            Ok(())
+        },
+    );
+}
+
+#[must_use]
+pub fn load_last_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
+    let mut name = None;
+    let _ = fs.open_file_and_then(littlefs2::path!("/.last_book"), |file| {
+        let mut buf = [0u8; 64];
+        let len = file.read(&mut buf).unwrap_or(0);
+        if len > 0
+            && let Ok(s) = core::str::from_utf8(&buf[..len])
+        {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                name = Some(alloc::string::String::from(trimmed));
+            }
+        }
+        Ok(())
+    });
+
+    // Verify the book file still exists on disk before showing "Continue"
+    let book = name?;
+    let mut path_buf = [0u8; 64];
+    path_buf[0] = b'/';
+    let bytes = book.as_bytes();
+    if bytes.len() > 62 {
+        return None;
+    }
+    path_buf[1..=bytes.len()].copy_from_slice(bytes);
+    path_buf[1 + bytes.len()] = 0;
+    let path_str = core::str::from_utf8(&path_buf[..=(1 + bytes.len())]).ok()?;
+    let path = littlefs2::path::Path::from_str_with_nul(path_str).ok()?;
+    if fs.metadata(path).is_ok() {
+        Some(book)
+    } else {
+        None
+    }
+}
+
+pub fn clear_last_book_if_matches(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
+    if load_last_book(fs).as_deref() == Some(filename) {
+        let _ = fs.remove(littlefs2::path!("/.last_book"));
+    }
+}
+

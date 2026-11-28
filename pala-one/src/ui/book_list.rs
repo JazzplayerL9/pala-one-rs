@@ -1,16 +1,19 @@
+use crate::book_stream::logical_book_size;
 use crate::ui::{Screen, ScreenType};
-use embedded_graphics::{
-    pixelcolor::BinaryColor,
-    prelude::*,
-    text::Text,
-};
-use heltec_wireless_paper::HeltecDisplay;
-use u8g2_fonts::{fonts, U8g2TextStyle};
-use alloc::vec::Vec;
+use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
+use embedded_graphics::{pixelcolor::BinaryColor, prelude::*, text::Text};
+use heltec_wireless_paper::HeltecDisplay;
+use u8g2_fonts::{U8g2TextStyle, fonts};
+
+struct BookEntry {
+    filename: String,
+    label: String,
+}
 
 pub struct BookListScreen {
-    books: Vec<String>,
+    books: Vec<BookEntry>,
     cursor: usize,
     loaded: bool,
 }
@@ -32,36 +35,125 @@ impl BookListScreen {
     }
 }
 
+fn read_progress_pct(
+    fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    filename: &str,
+) -> usize {
+    let Some(logical_size) = logical_book_size(filename, fs) else {
+        return 0;
+    };
+    if logical_size == 0 {
+        return 0;
+    }
+
+    let mut buf = [0u8; 64];
+    buf[0] = b'/';
+    buf[1] = b'.';
+    let name_bytes = filename.as_bytes();
+    let max_name = 64 - 4;
+    let mut copy_len = core::cmp::min(name_bytes.len(), max_name);
+    while copy_len > 0 && !filename.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
+    buf[2..2 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    buf[2 + copy_len] = b'.';
+    buf[3 + copy_len] = b'p';
+    buf[4 + copy_len] = 0;
+
+    let mut offset = 0usize;
+    if let Ok(path_str) = core::str::from_utf8(&buf[..=(4 + copy_len)])
+        && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
+    {
+        let _ = fs.open_file_and_then(path, |file| {
+            let mut raw = [0u8; 16];
+            let len = file.read(&mut raw).unwrap_or(0);
+            if let Ok(s) = core::str::from_utf8(&raw[..len])
+                && let Ok(v) = s.trim().parse::<usize>()
+            {
+                offset = v;
+            }
+            Ok(())
+        });
+    }
+    (offset * 100).checked_div(logical_size).unwrap_or(0).min(100)
+}
+
+fn format_book_label(filename: &str, pct: usize) -> String {
+    let stem = filename
+        .strip_suffix(".txt")
+        .or_else(|| filename.strip_suffix(".pbt"))
+        .or_else(|| filename.strip_suffix(".TXT"))
+        .or_else(|| filename.strip_suffix(".PBT"))
+        .unwrap_or(filename);
+    let max_chars = if pct > 0 { 22 } else { 27 };
+    let mut short = String::new();
+    for (i, ch) in stem.chars().enumerate() {
+        if i >= max_chars {
+            short.push_str("...");
+            break;
+        }
+        short.push(ch);
+    }
+    if pct > 0 {
+        format!("{short} ({pct}%)")
+    } else {
+        short
+    }
+}
+
 impl Screen for BookListScreen {
     fn title(&self) -> &'static str {
         "Books"
     }
 
-    fn draw(&mut self, display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, settings: &crate::settings::DeviceSettings) -> Result<(), core::convert::Infallible> {
+    fn draw(
+        &mut self,
+        display: &mut HeltecDisplay,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        settings: &crate::settings::DeviceSettings,
+    ) -> Result<(), core::convert::Infallible> {
         if !self.loaded {
-            let mut dir_books = Vec::new();
-            let _ = fs.read_dir_and_then(
-                littlefs2::path!("/"),
-                |dir| {
-                    for entry in dir {
-                        if let Ok(entry) = entry
-                            && entry.file_type().is_file() {
-                                let name_str: &str = entry.file_name().as_ref();
-                                if !name_str.starts_with('.') && pala_core::pbt::is_book_filename(name_str) {
-                                    dir_books.push(String::from(name_str));
-                                }
-                            }
+            let mut names = Vec::new();
+            let _ = fs.read_dir_and_then(littlefs2::path!("/"), |dir| {
+                for entry in dir.flatten() {
+                    if entry.file_type().is_file() {
+                        let name_str: &str = entry.file_name().as_ref();
+                        if !name_str.starts_with('.') && pala_core::pbt::is_book_filename(name_str)
+                        {
+                            names.push(String::from(name_str));
+                        }
                     }
-                    Ok(())
                 }
-            );
-            self.books = dir_books;
+                Ok(())
+            });
+            names.sort_unstable_by(|a, b| {
+                a.bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+            });
+
+            self.books = names
+                .into_iter()
+                .map(|filename| {
+                    let pct = read_progress_pct(fs, &filename);
+                    let label = format_book_label(&filename, pct);
+                    BookEntry { filename, label }
+                })
+                .collect();
             self.loaded = true;
         }
 
-        let bg_color = if settings.dark_mode { BinaryColor::On } else { BinaryColor::Off };
-        let fg_color = if settings.dark_mode { BinaryColor::Off } else { BinaryColor::On };
-        
+        let bg_color = if settings.dark_mode {
+            BinaryColor::On
+        } else {
+            BinaryColor::Off
+        };
+        let fg_color = if settings.dark_mode {
+            BinaryColor::Off
+        } else {
+            BinaryColor::On
+        };
+
         display.clear_buffer(bg_color);
 
         let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
@@ -71,7 +163,8 @@ impl Screen for BookListScreen {
         let line_height = 20;
 
         if self.books.is_empty() {
-            Text::new("No books found. Upload via Web UI.", Point::new(10, y_start), style).draw(display)?;
+            Text::new("No books found. Upload via Web UI.", Point::new(10, y_start), style)
+                .draw(display)?;
             return Ok(());
         }
 
@@ -83,28 +176,29 @@ impl Screen for BookListScreen {
 
         for (i, item) in self.books.iter().enumerate().skip(offset).take(5) {
             let y = y_start + ((i - offset) as i32 * line_height);
-            let is_selected = i == self.cursor;
-
-            if is_selected {
+            if i == self.cursor {
                 Text::new(">", Point::new(4, y), selected_style.clone()).draw(display)?;
-                Text::new(item, Point::new(14, y), selected_style.clone()).draw(display)?;
+                Text::new(&item.label, Point::new(14, y), selected_style.clone()).draw(display)?;
             } else {
-                Text::new(item, Point::new(14, y), style.clone()).draw(display)?;
+                Text::new(&item.label, Point::new(14, y), style.clone()).draw(display)?;
             }
         }
 
         Ok(())
     }
 
-    fn on_button(&mut self, event: crate::input::ButtonEvent, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> Option<ScreenType> {
+    fn on_button(
+        &mut self,
+        event: crate::input::ButtonEvent,
+        _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        _stats: &mut crate::statistics::Statistics,
+    ) -> Option<ScreenType> {
         match event {
             crate::input::ButtonEvent::ShortPress if !self.books.is_empty() => {
                 self.cursor = (self.cursor + 1) % self.books.len();
             }
             crate::input::ButtonEvent::DoublePress if !self.books.is_empty() => {
-                let mut cloned = String::new();
-                cloned.push_str(&self.books[self.cursor]);
-                return Some(ScreenType::Reader(cloned));
+                return Some(ScreenType::Reader(self.books[self.cursor].filename.clone()));
             }
             crate::input::ButtonEvent::TriplePress => {
                 return Some(ScreenType::Library);

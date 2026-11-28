@@ -532,7 +532,7 @@ impl<'a> WebManager<'a> {
                             CMD_GET_DEVICE_INFO => {
                                 send_rpc_response(uart, CMD_GET_DEVICE_INFO, &[
                                     "pala-one",
-                                    "1.0.0",
+                                    env!("CARGO_PKG_VERSION"),
                                     "ESP32-S3",
                                     "Pala One E-Reader"
                                 ]);

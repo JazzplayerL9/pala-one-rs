@@ -129,31 +129,41 @@ impl<'d> HeltecDisplay<'d> {
         self.do_refresh(true)
     }
 
-    fn do_refresh(&mut self, fast: bool) -> Result<(), DisplayError> {
-        let mut out_buf = [0u8; 4000];
-        let mut idx = 0;
-        for x in 0..250 {
-            for y in (0..16).rev() {
-                let current_byte = self.buffer[x + y * 250];
-                let shifted = if y == 0 {
-                    current_byte << 6
-                } else {
-                    let prev_byte = self.buffer[x + (y - 1) * 250];
-                    (current_byte << 6) | (prev_byte >> 2)
-                };
-                out_buf[idx] = !shifted;
-                idx += 1;
+    fn send_frame_data(&mut self) -> Result<(), DisplayError> {
+        // Stream 16 columns (256 bytes) at a time instead of allocating a 4000-byte buffer on the stack
+        let mut chunk = [0u8; 256];
+        let mut x = 0;
+        while x < 250 {
+            let cols = core::cmp::min(16, 250 - x);
+            let mut idx = 0;
+            for cx in x..(x + cols) {
+                for y in (0..16).rev() {
+                    let current_byte = self.buffer[cx + y * 250];
+                    let shifted = if y == 0 {
+                        current_byte << 6
+                    } else {
+                        let prev_byte = self.buffer[cx + (y - 1) * 250];
+                        (current_byte << 6) | (prev_byte >> 2)
+                    };
+                    chunk[idx] = !shifted;
+                    idx += 1;
+                }
             }
+            self.send_data(&chunk[..idx])?;
+            x += cols;
         }
+        Ok(())
+    }
 
+    fn do_refresh(&mut self, fast: bool) -> Result<(), DisplayError> {
         match self.revision {
             BoardRevision::V1_1 => {
                 self.send_command(0x13)?; // Write "RED / NEW" memory
-                self.send_data(&out_buf)?;
+                self.send_frame_data()?;
 
                 if !fast {
                     self.send_command(0x10)?; // Write "BLACK / OLD" memory
-                    self.send_data(&out_buf)?;
+                    self.send_frame_data()?;
                 }
                 
                 // Activate
@@ -196,7 +206,7 @@ impl<'d> HeltecDisplay<'d> {
 
                 // Send black data (new frame)
                 self.send_command(0x24)?;
-                self.send_data(&out_buf)?;
+                self.send_frame_data()?;
 
                 if !fast {
                     // Set memory cursor back to 0,0 for second buffer
@@ -206,7 +216,7 @@ impl<'d> HeltecDisplay<'d> {
                     self.send_data(&[0x00])?;
                     
                     self.send_command(0x26)?;
-                    self.send_data(&out_buf)?;
+                    self.send_frame_data()?;
                 }
 
                 // Activate update
@@ -230,7 +240,7 @@ impl<'d> HeltecDisplay<'d> {
                     // For fast refresh, store the new frame into the red memory buffer 
                     // so it can be used as the "previous frame" for the NEXT partial update.
                     self.send_command(0x26)?;
-                    self.send_data(&out_buf)?;
+                    self.send_frame_data()?;
                     // Terminate frame write silently
                     self.send_command(0x7F)?;
                     self.wait_until_idle();

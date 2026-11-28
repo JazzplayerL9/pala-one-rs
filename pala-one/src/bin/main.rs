@@ -481,6 +481,8 @@ async fn main(_spawner: Spawner) -> ! {
     let mut battery_monitor = BatteryMonitor::new();
     let mut last_battery =
         read_battery_status(&mut adc, &mut battery_pin, &mut board.battery_ctrl, &mut battery_monitor);
+    let mut last_battery_read_us = rtc.current_time_us();
+    let mut fast_refresh_count: u8 = 0;
 
     let start_time = Instant::now();
     let mut last_activity_us = rtc.current_time_us();
@@ -686,14 +688,20 @@ async fn main(_spawner: Spawner) -> ! {
                 .draw(&mut board.display, &mut fs, &global_settings)
                 .unwrap();
 
-            last_battery = read_battery_status(
-                &mut adc,
-                &mut battery_pin,
-                &mut board.battery_ctrl,
-                &mut battery_monitor,
-            );
+            let draw_bar = should_draw_status_bar(&current_screen, &global_settings);
+            let now_us = rtc.current_time_us();
+            // Cache battery reading for 60s to avoid ~40ms blocking ADC delay on every page turn
+            if draw_bar && now_us.saturating_sub(last_battery_read_us) >= 60_000_000 {
+                last_battery = read_battery_status(
+                    &mut adc,
+                    &mut battery_pin,
+                    &mut board.battery_ctrl,
+                    &mut battery_monitor,
+                );
+                last_battery_read_us = now_us;
+            }
 
-            if should_draw_status_bar(&current_screen, &global_settings) {
+            if draw_bar {
                 let title = current_screen.title();
                 let mut status_bar = pala_one::ui::statusbar::StatusBar {
                     title,
@@ -703,11 +711,15 @@ async fn main(_spawner: Spawner) -> ! {
                 status_bar.draw(&mut board.display).unwrap();
             }
 
-            if force_full_refresh {
+            let cadence_due = global_settings.full_refresh_every > 0
+                && fast_refresh_count >= global_settings.full_refresh_every;
+            if force_full_refresh || cadence_due {
                 board.display.refresh().unwrap();
                 force_full_refresh = false;
+                fast_refresh_count = 0;
             } else {
                 board.display.refresh_fast().unwrap();
+                fast_refresh_count = fast_refresh_count.saturating_add(1);
             }
             needs_redraw = false;
         }

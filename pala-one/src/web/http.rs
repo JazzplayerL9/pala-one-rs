@@ -20,6 +20,7 @@ use alloc::{format, string::String};
 use core::fmt::Write as _;
 use littlefs2::fs::Filesystem;
 use log::{error, info};
+use pala_core::bookmarks::decode_bookmarks;
 use pala_core::http_util::{
     escape_html, extract_query_param, format_bytes, parse_content_length, sanitize_flat_filename,
 };
@@ -264,6 +265,54 @@ fn finalize_upload(
     text_response("200 OK", "OK")
 }
 
+fn safe_disposition_stem(filename: &str) -> String {
+    let stem = filename
+        .strip_suffix(".txt")
+        .or_else(|| filename.strip_suffix(".pbt"))
+        .or_else(|| filename.strip_suffix(".TXT"))
+        .or_else(|| filename.strip_suffix(".PBT"))
+        .unwrap_or(filename);
+    let mut out = String::with_capacity(stem.len());
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ' ' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        String::from("book")
+    } else {
+        out
+    }
+}
+
+fn export_bookmarks_text(
+    fs: &Filesystem<'_, crate::storage::PalaStorage>,
+    filename: &str,
+) -> String {
+    let mut bm_buf = [0u8; 64];
+    let mut marks = Vec::new();
+    if let Some(path) = build_meta_path(filename, b"bm", &mut bm_buf) {
+        let _ = fs.open_file_and_then(path, |file| {
+            let mut raw = alloc::vec![0u8; 1024];
+            if let Ok(len) = file.read(&mut raw) {
+                marks = decode_bookmarks(&raw[..len]);
+            }
+            Ok(())
+        });
+    }
+    let mut body = format!("Bookmarks for {filename}\n\n");
+    if marks.is_empty() {
+        body.push_str("No bookmarks saved.\n");
+    } else {
+        for bm in marks {
+            let _ = writeln!(body, "- {} (byte {})", bm.label, bm.offset);
+        }
+    }
+    body
+}
+
 fn build_book_list(fs: &mut Filesystem<'_, crate::storage::PalaStorage>) -> String {
     let mut entries: Vec<(String, usize)> = Vec::new();
     let _ = fs.read_dir_and_then(littlefs2::path!("/"), |dir| {
@@ -278,6 +327,16 @@ fn build_book_list(fs: &mut Filesystem<'_, crate::storage::PalaStorage>) -> Stri
         Ok(())
     });
 
+    entries.sort_unstable_by(|(a, _), (b, _)| {
+        let a_sleep = a == "sleep.bin";
+        let b_sleep = b == "sleep.bin";
+        a_sleep.cmp(&b_sleep).then_with(|| {
+            a.bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+        })
+    });
+
     let mut book_list = String::new();
     for (name, size) in entries {
         let escaped = escape_html(&name);
@@ -285,7 +344,7 @@ fn build_book_list(fs: &mut Filesystem<'_, crate::storage::PalaStorage>) -> Stri
         if name == "sleep.bin" {
             let _ = write!(
                 book_list,
-                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str} &middot; Lock screen</span></div><button class='btn-delete' onclick='deleteBook(\"{escaped}\")'>Delete</button></li>"
+                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str} &middot; Lock screen</span></div><button class='btn-delete' data-file=\"{escaped}\" onclick=\"deleteBook(this.dataset.file)\">Delete</button></li>"
             );
         } else {
             let logical_size = logical_book_size(&name, fs).unwrap_or(size);
@@ -301,7 +360,7 @@ fn build_book_list(fs: &mut Filesystem<'_, crate::storage::PalaStorage>) -> Stri
             };
             let _ = write!(
                 book_list,
-                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str}{tag} &middot; {pct}% read</span></div><div style='display:flex;gap:0.4rem;flex-wrap:wrap;'><button class='btn-delete' style='color:#a78bfa;border-color:rgba(167,139,250,0.35);' onclick='openSearch(\"{escaped}\")'>Find</button><button class='btn-delete' style='color:var(--accent);border-color:rgba(56,189,248,0.35);' onclick='setProgress(\"{escaped}\", {pct})'>Jump %</button><button class='btn-delete' onclick='deleteBook(\"{escaped}\")'>Delete</button></div></li>"
+                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str}{tag} &middot; {pct}% read</span></div><div style='display:flex;gap:0.35rem;flex-wrap:wrap;'><button class='btn-delete' style='color:#a78bfa;border-color:rgba(167,139,250,0.35);' data-file=\"{escaped}\" onclick=\"openSearch(this.dataset.file)\">Find</button><button class='btn-delete' style='color:var(--accent);border-color:rgba(56,189,248,0.35);' data-file=\"{escaped}\" data-pct=\"{pct}\" onclick=\"setProgress(this.dataset.file, Number(this.dataset.pct))\">Jump %</button><button class='btn-delete' style='color:#34d399;border-color:rgba(52,211,153,0.35);' data-file=\"{escaped}\" onclick=\"downloadBook(this.dataset.file)\">Save</button><button class='btn-delete' style='color:#fbbf24;border-color:rgba(251,191,36,0.35);' data-file=\"{escaped}\" onclick=\"downloadBookmarks(this.dataset.file)\">BM</button><button class='btn-delete' data-file=\"{escaped}\" onclick=\"deleteBook(this.dataset.file)\">Delete</button></div></li>"
             );
         }
     }
@@ -324,6 +383,8 @@ fn dispatch_request(
     req_data: &[u8],
     headers_end: usize,
     fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+    reserved_upload_bytes: usize,
+    active_upload_files: &[String],
 ) -> HttpState {
     let header_bytes = &req_data[..headers_end];
     let body_prefix = &req_data[headers_end + 4..];
@@ -365,8 +426,15 @@ fn dispatch_request(
             && sanitize_flat_filename(&filename).is_some()
             && let Some(stream) = BookStream::open(&filename, fs)
         {
+            let download = extract_query_param(req, "download").as_deref() == Some("1");
+            let disp = if download {
+                let stem = safe_disposition_stem(&filename);
+                format!("Content-Disposition: attachment; filename=\"{stem}.txt\"\r\n")
+            } else {
+                String::new()
+            };
             let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n{disp}Connection: close\r\nContent-Length: {}\r\n\r\n",
                 stream.logical_size()
             );
             HttpState::StreamingBookText {
@@ -383,49 +451,96 @@ fn dispatch_request(
                 offset: 0,
             }
         }
+    } else if req.starts_with("GET /bookmarks") {
+        if let Some(filename) = extract_query_param(req, "file")
+            && sanitize_flat_filename(&filename).is_some()
+        {
+            let body = export_bookmarks_text(fs, &filename);
+            let stem = safe_disposition_stem(&filename);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: attachment; filename=\"{stem}_bookmarks.txt\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            HttpState::SendingResponse {
+                response,
+                offset: 0,
+            }
+        } else {
+            HttpState::SendingResponse {
+                response: text_response("400 Bad Request", "Invalid filename."),
+                offset: 0,
+            }
+        }
     } else if req.starts_with("POST /upload") {
         let filename =
             extract_query_param(req, "file").unwrap_or_else(|| String::from("upload.txt"));
         let allow_overwrite = extract_query_param(req, "overwrite").as_deref() == Some("1");
         let mut content_length = parse_content_length(req);
 
+        if active_upload_files.iter().any(|f| f == &filename) {
+            return HttpState::SendingResponse {
+                response: text_response("409 Conflict", "Upload already in progress for this file."),
+                offset: 0,
+            };
+        }
+
         let mut path_buf = [0u8; 64];
         if let Some(path) = build_lfs_path(&filename, &mut path_buf) {
-            if !allow_overwrite && fs.metadata(path).is_ok() {
+            let existing_meta = fs.metadata(path).ok();
+            if !allow_overwrite && existing_meta.is_some() {
                 return HttpState::SendingResponse {
                     response: text_response("409 Conflict", "File already exists. Delete it first."),
                     offset: 0,
                 };
             }
-            if allow_overwrite {
-                let _ = fs.remove(path);
-                if filename != "sleep.bin" {
-                    remove_book_sidecars(fs, &filename);
-                }
-            }
-            if content_length > free_space_bytes(fs).saturating_sub(8192) {
+
+            // Check free space (accounting for active uploads & reclaimable overwrite size) BEFORE deleting existing file
+            let reclaimable = if allow_overwrite {
+                existing_meta.map_or(0, |m| m.len())
+            } else {
+                0
+            };
+            let usable_space = free_space_bytes(fs)
+                .saturating_add(reclaimable)
+                .saturating_sub(reserved_upload_bytes)
+                .saturating_sub(8192);
+            if content_length > usable_space {
                 return HttpState::SendingResponse {
                     response: text_response("507 Insufficient Storage", "Not enough free space."),
                     offset: 0,
                 };
             }
 
+            if allow_overwrite {
+                let _ = fs.remove(path);
+                if filename != "sleep.bin" {
+                    remove_book_sidecars(fs, &filename);
+                }
+            }
+
             let initial_len = core::cmp::min(body_prefix.len(), content_length);
             let initial_chunk = &body_prefix[..initial_len];
-            if !initial_chunk.is_empty()
-                && fs
-                    .open_file_with_options_and_then(
-                        |opts| opts.write(true).create(true).truncate(false),
-                        path,
-                        |file| {
-                            file.write(initial_chunk)?;
-                            Ok(())
-                        },
-                    )
-                    .is_ok()
-            {
-                content_length = content_length.saturating_sub(initial_chunk.len());
+            let write_res = fs.open_file_with_options_and_then(
+                |opts| opts.write(true).create(true).truncate(true),
+                path,
+                |file| {
+                    if !initial_chunk.is_empty() {
+                        file.write(initial_chunk)?;
+                    }
+                    Ok(())
+                },
+            );
+            if write_res.is_err() {
+                let _ = fs.remove(path);
+                return HttpState::SendingResponse {
+                    response: text_response(
+                        "507 Insufficient Storage",
+                        "Write failed: storage full or I/O error.",
+                    ),
+                    offset: 0,
+                };
             }
+            content_length = content_length.saturating_sub(initial_chunk.len());
 
             if content_length > 0 {
                 HttpState::ReceivingUpload {
@@ -452,6 +567,7 @@ fn dispatch_request(
                 let _ = fs.remove(path);
             }
             remove_book_sidecars(fs, &filename);
+            crate::settings::clear_last_book_if_matches(fs, &filename);
         }
         HttpState::SendingResponse {
             response: text_response("200 OK", "OK"),
@@ -541,8 +657,28 @@ impl HttpServer {
         fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
     ) {
         let mut activity = false;
-        for conn in &mut self.connections {
-            if Self::process_connection(conn, sockets, fs) {
+        for idx in 0..self.connections.len() {
+            let mut reserved_bytes = 0usize;
+            let mut active_files: Vec<String> = Vec::new();
+            for (other_idx, other) in self.connections.iter().enumerate() {
+                if other_idx != idx
+                    && let HttpState::ReceivingUpload {
+                        filename,
+                        remaining,
+                        buffer,
+                    } = &other.state
+                {
+                    reserved_bytes = reserved_bytes.saturating_add(*remaining + buffer.len());
+                    active_files.push(filename.clone());
+                }
+            }
+            if Self::process_connection(
+                &mut self.connections[idx],
+                sockets,
+                fs,
+                reserved_bytes,
+                &active_files,
+            ) {
                 activity = true;
             }
         }
@@ -555,6 +691,8 @@ impl HttpServer {
         conn: &mut HttpConnection,
         sockets: &mut smoltcp::iface::SocketSet,
         fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+        reserved_upload_bytes: usize,
+        active_upload_files: &[String],
     ) -> bool {
         let socket = sockets.get_mut::<tcp::Socket>(conn.socket_handle);
 
@@ -603,7 +741,13 @@ impl HttpServer {
 
                     if let Some(headers_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         let req_bytes = core::mem::take(buf);
-                        conn.state = dispatch_request(&req_bytes, headers_end, fs);
+                        conn.state = dispatch_request(
+                            &req_bytes,
+                            headers_end,
+                            fs,
+                            reserved_upload_bytes,
+                            active_upload_files,
+                        );
                     } else if buf.len() >= MAX_HEADER_BYTES {
                         conn.state = HttpState::SendingResponse {
                             response: text_response(
@@ -661,6 +805,7 @@ impl HttpServer {
 
                     if (buffer.len() >= UPLOAD_BUF_SIZE || *remaining == 0) && !buffer.is_empty() {
                         let mut path_buf = [0u8; 64];
+                        let mut write_failed = false;
                         if let Some(path) = build_lfs_path(filename, &mut path_buf) {
                             match fs.open_file_with_options_and_then(
                                 |opts| opts.write(true).create(true),
@@ -677,11 +822,25 @@ impl HttpServer {
                                 }
                                 Err(e) => {
                                     error!("FS Error during upload: {e:?}");
+                                    let _ = fs.remove(path);
                                     buffer.clear();
+                                    write_failed = true;
                                 }
                             }
                         } else {
                             buffer.clear();
+                            write_failed = true;
+                        }
+
+                        if write_failed {
+                            conn.state = HttpState::SendingResponse {
+                                response: text_response(
+                                    "507 Insufficient Storage",
+                                    "Write failed: storage full or I/O error.",
+                                ),
+                                offset: 0,
+                            };
+                            return true;
                         }
                     }
 

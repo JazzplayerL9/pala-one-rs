@@ -159,6 +159,7 @@ impl Screen for ReaderScreen {
 
         if !self.progress_loaded {
             self.progress_loaded = true;
+            crate::settings::save_last_book(fs, &self.filename);
             let mut buf = [0u8; 64];
             if let Ok(path_str) = self.get_meta_path(b"p", &mut buf)
                 && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
@@ -458,10 +459,16 @@ fn render_page(
     let mut orig_word_bytes = 0;
     let mut current_line_width = 0;
     let mut line_has_content = false;
+    let mut page_has_content = false;
 
     for (byte_idx, c) in valid_str.char_indices() {
         if cursor_y > bottom_limit {
             break;
+        }
+        // Skip leading blank newlines/CR at the very top of a page (e.g. after a paragraph break straddling pages)
+        if !page_has_content && word_len_bytes == 0 && matches!(c, '\n' | '\r') {
+            bytes_consumed = byte_idx + c.len_utf8();
+            continue;
         }
         let mapped_c = match c {
             '‘' | '’' | '`' => '\'',
@@ -511,6 +518,7 @@ fn render_page(
                 cursor_x += advance;
                 current_line_width += advance;
                 line_has_content = true;
+                page_has_content = true;
             }
 
             bytes_consumed = byte_idx + c.len_utf8();
@@ -556,6 +564,7 @@ fn render_page(
                     bionic,
                     display,
                 );
+                page_has_content = true;
                 bytes_consumed = byte_idx;
                 cursor_x = margin_x;
                 cursor_y += line_height;

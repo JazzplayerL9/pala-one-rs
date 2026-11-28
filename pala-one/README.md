@@ -1,44 +1,47 @@
 # Pala One Rust Firmware
 
-This is a modern, Rust-based firmware rewrite for the **Pala One E-Reader**, built on top of the Heltec Wireless Paper (ESP32-S3) development board. 
+This is a minimalist, `no_std` Rust firmware for the **Pala One E-Reader**, built on top of the Heltec Wireless Paper (ESP32-S3) development board.
 
-The goal of this firmware is to provide a highly robust, memory-safe, and performant reading experience utilizing the `embedded-graphics` and `esp-hal` ecosystems.
+The goal of this firmware is to provide a fast, memory-safe, distraction-free reading experience utilizing the `esp-hal`, `embassy`, `embedded-graphics`, and `littlefs2` ecosystems while maximizing flash space for books (**6.50 MB** LittleFS).
 
 ## Features
-- **Library Management**: View, read, and manage your local `.txt` books directly from the device.
-- **Reading Engine**: A robust text-layout engine that supports smart line-breaking (including hyphens and punctuation) and persistent bookmarking. Your reading progress is saved automatically.
-- **Web Portal (Wi-Fi AP)**: Boot into an Access Point mode ("Pala-One") to access a polished Web UI, or provision your home Wi-Fi over Improv Serial. Drag and drop `.txt` books and `.bin` screensavers directly to your device.
-- **Settings & Customization**: Toggle between Dark Mode and Light Mode, adjust font size, margins, and sleep timeout.
-- **Deep Sleep & Screensavers**: To preserve battery life, the device enters deep sleep. It can display a built-in Pala One icon or a custom user-uploaded `sleep.bin` screensaver. 
-- **Statistics**: Tracks lifetime pages read and total button presses, continuously persisted to flash.
+- **Library Management**: `"Continue"` shortcut on the home screen, alphabetically sorted `.txt` / `.pbt` (PBT1) book list with `%` progress, and persistent backward page history.
+- **Reading Typography & Anti-Ghosting**: Helvetica and OpenDyslexic fonts (`8pt`–`14pt`), adjustable line spacing (`+0px`–`+3px`), half paragraph gaps, Bionic Reading, 3 margin presets, Dark Mode, 180° screen rotation, Full / Minimal / Hidden reading status bar modes, and configurable periodic full refresh (`10`/`20`/`50` pages or `Off`).
+- **Bookmarks & Reader Menu**: Triple-press while reading to toggle bookmarks, jump to saved bookmarks, or return to the book list.
+- **Web Portal (Wi-Fi AP & Station)**:
+  - Drag and drop `.txt`, `.pbt`, or `.epub` books (`.epub` is converted offline in the browser, with optional in-browser `.pbt` compression).
+  - Search inside any book and jump directly to a phrase/chapter offset (or jump by percentage), plus download books (`Save`) and export bookmarks (`BM`).
+  - Convert any PNG/JPG/WebP or `sleep.bin` into a 250×122 1-bit lock screen with Floyd-Steinberg dithering.
+  - Configure home Wi-Fi via Web UI or Improv Serial over USB.
+- **Battery & Deep Sleep**: Factory-calibrated LiPo OCV battery gauge with charging/low-battery indicators, idle Light Sleep while reading, immediate Deep Sleep on lock (`LongPress`) with compact padlock badge, and optional **Keep Page** sleep view.
+- **Statistics**: Tracks lifetime pages read and total button presses, persisted to flash.
 
 ## Hardware Requirements
-- **Heltec Wireless Paper** (v1.1 or v1.2) - ESP32-S3 with e-ink display.
-- Optional 3D printed Pala One enclosure and custom tactile buttons.
+- **Heltec Wireless Paper** (v1.1 or v1.2) — ESP32-S3 with 250×122 e-ink display.
+- Optional 3D printed Pala One enclosure and custom tactile button.
 
 ## Setup and Flashing
-This project uses the `esp-hal` ecosystem. To flash the firmware to your board, you will need the standard Rust embedded toolchain for ESP32.
+This project uses the `esp-hal` ecosystem. To flash the firmware to your board, you will need the standard Rust embedded toolchain for ESP32 (`espup`) and `espflash`:
 
-1. Install `cargo-espflash` (or `espflash`).
-2. Run the following command to build and flash the firmware:
-   ```sh
-   cargo run --release -p pala-one
-   ```
+```sh
+cargo run --release -p pala-one
+```
 
 ## Controls
 - **Short Press**: Next item, turn page, or scroll down lists.
-- **Double Press**: Select menu item, toggle setting, or reset Wi-Fi on Upload screen.
-- **Triple Press**: Return to the Library (saves settings when leaving Settings).
-- **Long Press** (>800ms): Lock/unlock the device and display the screensaver (or exit Upload mode).
+- **Double Press**: Select menu item, toggle setting, go back one page while reading, or reset Wi-Fi on Upload screen.
+- **Triple Press**: Open Reader Menu (while reading) or return to the Library (saves settings when leaving Settings).
+- **Long Press** (>850 ms): Lock/unlock the device and enter Deep Sleep immediately.
 
 ## Uploading Books & Screensavers
-1. In the main Library menu, select **Upload**.
+1. In the main Library menu, select **Upload** (press button during Wi-Fi connect to cancel).
 2. Connect your computer or smartphone to the **Pala-One** Wi-Fi network (or use saved Station Wi-Fi).
 3. Open a browser and navigate to `http://192.168.71.1/` (or the displayed Station IP).
-4. Drag and drop `.txt` or `.epub` files to add books (`.epub` files are converted to `.txt` in the browser).
-5. Use the **Lock Screen / Screensaver** card to convert any image or upload a `sleep.bin` file (250×122 1-bit XBM format).
+4. Drag and drop `.txt`, `.pbt`, or `.epub` files to add books (keep **"Compress books as `.pbt`"** checked to fit ~2.5× more books).
+5. Use **Find** or **Jump %** beside any book to seek directly to a passage, or use the **Lock Screen / Screensaver** card to customize `sleep.bin`.
 
 ## Credits & Attribution
 - Built for the **Pala One** e-reader project by **Paul Lagier** ([pala-one-firmware](https://github.com/PaulLagier/pala-one-firmware)).
-- The built-in sleep icon (`SLEEP_ICON` in `src/ui/sleep_icon.rs`), default button click timings, and padlock badge geometry are derived from `pala-one-firmware`.
+- The built-in sleep icon (`SLEEP_ICON` in `src/ui/sleep_icon.rs`), default button click timings, padlock badge geometry, LiPo OCV battery curve, and PBT1 packed-book specification are derived from `pala-one-firmware`.
+- Bundled `OpenDyslexic` bitmap faces (`assets/fonts/`) are licensed under the **SIL Open Font License 1.1** (Copyright Abbie Gonzalez; see [`assets/fonts/OpenDyslexic-LICENSE`](assets/fonts/OpenDyslexic-LICENSE)).
 - **Upstream notice**: Pala One design, branding, documentation, and paid Ko-fi project assets remain copyright © Paul Lagier. This firmware is shared for personal and educational use only; do not reupload or commercially redistribute paid project assets.

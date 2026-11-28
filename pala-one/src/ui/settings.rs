@@ -12,7 +12,7 @@ use u8g2_fonts::{U8g2TextStyle, fonts};
 
 use super::Screen;
 
-const SETTINGS_COUNT: usize = 11;
+const SETTINGS_COUNT: usize = 12;
 const VISIBLE_ROWS: usize = 5;
 
 pub struct SettingsScreen {
@@ -76,6 +76,14 @@ impl SettingsScreen {
                 self.settings.keep_page_on_sleep = !self.settings.keep_page_on_sleep;
             }
             10 => {
+                let cadences = [10, 20, 50, 0];
+                let idx = cadences
+                    .iter()
+                    .position(|&x| x == self.settings.full_refresh_every)
+                    .unwrap_or(1);
+                self.settings.full_refresh_every = cadences[(idx + 1) % cadences.len()];
+            }
+            11 => {
                 self.settings.rotate_180 = !self.settings.rotate_180;
             }
             _ => {}
@@ -135,6 +143,10 @@ impl Screen for SettingsScreen {
             0 => String::from("Never"),
             x => format!("{x} min"),
         };
+        let refresh_str = match self.settings.full_refresh_every {
+            0 => String::from("Off"),
+            x => format!("{x} pg"),
+        };
 
         let items = [
             format!("Font Size: {font_str}"),
@@ -163,6 +175,7 @@ impl Screen for SettingsScreen {
                     "Screensaver"
                 }
             ),
+            format!("Full Refresh: {refresh_str}"),
             format!(
                 "Rotation: {}",
                 if self.settings.rotate_180 {
