@@ -35,7 +35,7 @@ This document describes the architecture, hardware abstraction, storage layout, 
 
 ## 3. Storage Layout & Safe Recovery (`storage.rs`, `storage_recovery.rs`)
 
-- **Partition**: 4.31 MB LittleFS2 volume starting at flash offset `0x3B0000` (`4096`-byte erase blocks, `128`-byte read/write/cache/lookahead).
+- **Partition**: 6.50 MB LittleFS2 volume starting at flash offset `0x180000` (`4096`-byte erase blocks, `128`-byte read/write, `512`-byte cache, `128`-byte lookahead). App partition `factory` is `0x170000` (1.44 MB).
 - **Safe Mount Recovery**: If `Filesystem::mount` fails at boot, [main.rs](pala-one/src/bin/main.rs) enters [`StorageRecoveryScreen`](pala-one/src/ui/storage_recovery.rs) instead of auto-formatting:
   - **Try Again** retries mounting without touching flash.
   - **Erase Storage** requires a two-step confirmation (**Cancel** / **Erase Everything** + `LongPress`), re-checks `mount` one final time, and only then formats LittleFS.

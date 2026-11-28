@@ -11,9 +11,9 @@ The original C++ [`pala-one-firmware`](https://github.com/PaulLagier/pala-one-fi
 | Firmware | App Partition Layout | Binary Size | Book Storage (`spiffs`/LittleFS) |
 | :--- | :--- | :--- | :--- |
 | `pala-one-firmware` (C++) | Dual OTA (`0x1D0000` × 2 = 3.625 MB) | ~1.5–1.8 MB per slot | 4.31 MB (`0x450000`) |
-| `pala-one-rs` (Rust) | Single `factory` (`0x3A0000` default) | **~661 KB** (`661,360` B) | 4.31 MB default — **up to ~7 MB** if `factory` is shrunk to `0x100000` |
+| `pala-one-rs` (Rust) | Single `factory` (`0x170000` = 1.44 MB) | **~661 KB** (`661,360` B, 43.9%) | **6.50 MB** (`0x680000`, +50% more space) |
 
-> **Note:** `pala-one/partitions.csv` currently keeps the `0x3B0000` storage offset for compatibility, and because the binary is only ~661 KB, you can shrink `factory` (and update `STORAGE_OFFSET` / `STORAGE_SIZE` in `pala-one/src/storage.rs`) whenever you want ~7 MB of book space.
+> **Note:** `pala-one/partitions.csv` allocates `0x170000` (~1.44 MB) for the `factory` app (leaving >845 KB of headroom for firmware growth) and `0x680000` (**6.50 MB**, starting at `0x180000`) for LittleFS book storage.
 
 ---
 
