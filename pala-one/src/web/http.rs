@@ -38,17 +38,21 @@ pub enum HttpState {
     SendingHeaders {
         headers: String,
         book_list: String,
+        free_space: String,
         offset: usize,
     },
     SendingPart1 {
         book_list: String,
+        free_space: String,
         offset: usize,
     },
     SendingBookList {
         books: String,
+        free_space: String,
         offset: usize,
     },
     SendingPart2 {
+        free_space: String,
         offset: usize,
     },
     SendingFreeSpace {
@@ -80,6 +84,7 @@ pub enum HttpState {
 struct HttpConnection {
     socket_handle: SocketHandle,
     state: HttpState,
+    last_activity_ms: u64,
 }
 
 pub struct HttpServer {
@@ -90,6 +95,8 @@ pub struct HttpServer {
 const INDEX_HTML: &str = include_str!("index.html");
 const UPLOAD_BUF_SIZE: usize = 16384;
 const MAX_HEADER_BYTES: usize = 4096;
+const HEADER_TIMEOUT_MS: u64 = 10_000;
+const TRANSFER_TIMEOUT_MS: u64 = 30_000;
 
 fn build_lfs_path<'a>(
     filename: &str,
@@ -104,19 +111,20 @@ fn build_lfs_path<'a>(
     littlefs2::path::Path::from_str_with_nul(path_str).ok()
 }
 
-fn send_slice_step(socket: &mut tcp::Socket, data: &[u8], offset: &mut usize) -> bool {
+/// Send next slice chunk; returns `(finished, bytes_written)`.
+fn send_slice_step(socket: &mut tcp::Socket, data: &[u8], offset: &mut usize) -> (bool, usize) {
     if !socket.can_send() {
-        return false;
+        return (false, 0);
     }
     let chunk = &data[*offset..];
     if chunk.is_empty() {
-        return true;
+        return (true, 0);
     }
     if let Ok(written) = socket.send_slice(chunk) {
         *offset += written;
-        return *offset >= data.len();
+        return (*offset >= data.len(), written);
     }
-    false
+    (false, 0)
 }
 
 fn free_space_bytes(fs: &Filesystem<'_, crate::storage::PalaStorage>) -> usize {
@@ -307,7 +315,11 @@ fn export_bookmarks_text(
         body.push_str("No bookmarks saved.\n");
     } else {
         for bm in marks {
-            let _ = writeln!(body, "- {} (byte {})", bm.label, bm.offset);
+            if bm.label.contains("(byte ") {
+                let _ = writeln!(body, "- {}", bm.label);
+            } else {
+                let _ = writeln!(body, "- {} (byte {})", bm.label, bm.offset);
+            }
         }
     }
     body
@@ -414,6 +426,7 @@ fn dispatch_request(
         HttpState::SendingHeaders {
             headers,
             book_list,
+            free_space,
             offset: 0,
         }
     } else if req.starts_with("GET /favicon.ico") {
@@ -475,7 +488,12 @@ fn dispatch_request(
         let filename =
             extract_query_param(req, "file").unwrap_or_else(|| String::from("upload.txt"));
         let allow_overwrite = extract_query_param(req, "overwrite").as_deref() == Some("1");
-        let mut content_length = parse_content_length(req);
+        let Some(mut content_length) = parse_content_length(req) else {
+            return HttpState::SendingResponse {
+                response: text_response("411 Length Required", "Missing Content-Length header."),
+                offset: 0,
+            };
+        };
 
         if active_upload_files.iter().any(|f| f == &filename) {
             return HttpState::SendingResponse {
@@ -641,6 +659,7 @@ impl HttpServer {
         self.connections.push(HttpConnection {
             socket_handle,
             state: HttpState::Idle,
+            last_activity_ms: 0,
         });
     }
 
@@ -655,6 +674,7 @@ impl HttpServer {
         &mut self,
         sockets: &mut smoltcp::iface::SocketSet,
         fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+        now_ms: u64,
     ) {
         let mut activity = false;
         for idx in 0..self.connections.len() {
@@ -678,6 +698,7 @@ impl HttpServer {
                 fs,
                 reserved_bytes,
                 &active_files,
+                now_ms,
             ) {
                 activity = true;
             }
@@ -693,17 +714,46 @@ impl HttpServer {
         fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
         reserved_upload_bytes: usize,
         active_upload_files: &[String],
+        now_ms: u64,
     ) -> bool {
         let socket = sockets.get_mut::<tcp::Socket>(conn.socket_handle);
 
         if !socket.is_active() && !socket.is_listening() {
+            if let HttpState::ReceivingUpload { filename, .. } = &conn.state {
+                let mut path_buf = [0u8; 64];
+                if let Some(path) = build_lfs_path(filename, &mut path_buf) {
+                    let _ = fs.remove(path);
+                }
+            }
             let _ = socket.listen(80);
             conn.state = HttpState::Idle;
+            conn.last_activity_ms = now_ms;
             return false;
         }
 
         if !socket.is_active() {
             return false;
+        }
+
+        // Enforce inactivity timeouts so half-open/stalled clients cannot leak slots or reserve space
+        if !matches!(conn.state, HttpState::Idle) {
+            let limit = if matches!(conn.state, HttpState::ReadingHeaders { .. }) {
+                HEADER_TIMEOUT_MS
+            } else {
+                TRANSFER_TIMEOUT_MS
+            };
+            if now_ms.saturating_sub(conn.last_activity_ms) >= limit {
+                if let HttpState::ReceivingUpload { filename, .. } = &conn.state {
+                    let mut path_buf = [0u8; 64];
+                    if let Some(path) = build_lfs_path(filename, &mut path_buf) {
+                        let _ = fs.remove(path);
+                    }
+                }
+                socket.abort();
+                conn.state = HttpState::Idle;
+                conn.last_activity_ms = now_ms;
+                return false;
+            }
         }
 
         if !matches!(
@@ -713,6 +763,7 @@ impl HttpServer {
         {
             socket.close();
             conn.state = HttpState::Idle;
+            conn.last_activity_ms = now_ms;
             return false;
         }
 
@@ -722,6 +773,7 @@ impl HttpServer {
             conn.state = HttpState::ReadingHeaders {
                 buf: Vec::with_capacity(1024),
             };
+            conn.last_activity_ms = now_ms;
         }
 
         match &mut conn.state {
@@ -870,7 +922,8 @@ impl HttpServer {
                 chunk_pos,
             } => {
                 if *header_offset < headers.len() {
-                    if send_slice_step(socket, headers.as_bytes(), header_offset) {
+                    let (_, written) = send_slice_step(socket, headers.as_bytes(), header_offset);
+                    if written > 0 {
                         had_activity = true;
                     }
                 } else {
@@ -878,6 +931,7 @@ impl HttpServer {
                         if *text_offset >= stream.logical_size() {
                             socket.close();
                             conn.state = HttpState::Idle;
+                            conn.last_activity_ms = now_ms;
                             return true;
                         }
                         chunk.resize(1024, 0);
@@ -885,13 +939,15 @@ impl HttpServer {
                         if n == 0 {
                             socket.close();
                             conn.state = HttpState::Idle;
+                            conn.last_activity_ms = now_ms;
                             return true;
                         }
                         chunk.truncate(n);
                         *text_offset += n;
                         *chunk_pos = 0;
                     }
-                    if send_slice_step(socket, chunk, chunk_pos) {
+                    let (_, written) = send_slice_step(socket, chunk, chunk_pos);
+                    if written > 0 {
                         had_activity = true;
                     }
                 }
@@ -899,40 +955,81 @@ impl HttpServer {
             HttpState::SendingHeaders {
                 headers,
                 book_list,
+                free_space,
                 offset,
             } => {
-                if send_slice_step(socket, headers.as_bytes(), offset) {
+                let (done, written) = send_slice_step(socket, headers.as_bytes(), offset);
+                if written > 0 {
+                    had_activity = true;
+                }
+                if done {
                     let books = core::mem::take(book_list);
+                    let space = core::mem::take(free_space);
                     conn.state = HttpState::SendingPart1 {
                         book_list: books,
+                        free_space: space,
                         offset: 0,
                     };
                 }
             }
-            HttpState::SendingPart1 { book_list, offset } => {
+            HttpState::SendingPart1 {
+                book_list,
+                free_space,
+                offset,
+            } => {
                 let end_idx = INDEX_HTML.find("{BOOK_LIST}").unwrap_or(0);
-                if send_slice_step(socket, &INDEX_HTML.as_bytes()[..end_idx], offset) {
+                let (done, written) = send_slice_step(socket, &INDEX_HTML.as_bytes()[..end_idx], offset);
+                if written > 0 {
+                    had_activity = true;
+                }
+                if done {
                     let books = core::mem::take(book_list);
-                    conn.state = HttpState::SendingBookList { books, offset: 0 };
+                    let space = core::mem::take(free_space);
+                    conn.state = HttpState::SendingBookList {
+                        books,
+                        free_space: space,
+                        offset: 0,
+                    };
                 }
             }
-            HttpState::SendingBookList { books, offset } => {
-                if send_slice_step(socket, books.as_bytes(), offset) {
-                    conn.state = HttpState::SendingPart2 { offset: 0 };
+            HttpState::SendingBookList {
+                books,
+                free_space,
+                offset,
+            } => {
+                let (done, written) = send_slice_step(socket, books.as_bytes(), offset);
+                if written > 0 {
+                    had_activity = true;
+                }
+                if done {
+                    let space = core::mem::take(free_space);
+                    conn.state = HttpState::SendingPart2 {
+                        free_space: space,
+                        offset: 0,
+                    };
                 }
             }
-            HttpState::SendingPart2 { offset } => {
+            HttpState::SendingPart2 { free_space, offset } => {
                 let p1_end = INDEX_HTML.find("{BOOK_LIST}").unwrap_or(0) + "{BOOK_LIST}".len();
                 let p2_end = INDEX_HTML[p1_end..]
                     .find("{FREE_SPACE}")
                     .map_or(p1_end, |i| p1_end + i);
-                if send_slice_step(socket, &INDEX_HTML.as_bytes()[p1_end..p2_end], offset) {
-                    let space = free_space_str(fs);
+                let (done, written) =
+                    send_slice_step(socket, &INDEX_HTML.as_bytes()[p1_end..p2_end], offset);
+                if written > 0 {
+                    had_activity = true;
+                }
+                if done {
+                    let space = core::mem::take(free_space);
                     conn.state = HttpState::SendingFreeSpace { space, offset: 0 };
                 }
             }
             HttpState::SendingFreeSpace { space, offset } => {
-                if send_slice_step(socket, space.as_bytes(), offset) {
+                let (done, written) = send_slice_step(socket, space.as_bytes(), offset);
+                if written > 0 {
+                    had_activity = true;
+                }
+                if done {
                     conn.state = HttpState::SendingPart3 { offset: 0 };
                 }
             }
@@ -942,17 +1039,29 @@ impl HttpServer {
                     .find("{FREE_SPACE}")
                     .map_or(p1_end, |i| p1_end + i);
                 let p3_start = p2_end + "{FREE_SPACE}".len();
-                if send_slice_step(socket, &INDEX_HTML.as_bytes()[p3_start..], offset) {
+                let (done, written) =
+                    send_slice_step(socket, &INDEX_HTML.as_bytes()[p3_start..], offset);
+                if written > 0 {
+                    had_activity = true;
+                }
+                if done {
                     socket.close();
                     conn.state = HttpState::Idle;
                 }
             }
             HttpState::SendingResponse { response, offset } => {
-                if send_slice_step(socket, response.as_bytes(), offset) {
+                let (done, written) = send_slice_step(socket, response.as_bytes(), offset);
+                if written > 0 {
+                    had_activity = true;
+                }
+                if done {
                     socket.close();
                     conn.state = HttpState::Idle;
                 }
             }
+        }
+        if had_activity {
+            conn.last_activity_ms = now_ms;
         }
         had_activity
     }

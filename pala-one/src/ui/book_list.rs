@@ -85,19 +85,15 @@ fn format_book_label(filename: &str, pct: usize) -> String {
         .or_else(|| filename.strip_suffix(".TXT"))
         .or_else(|| filename.strip_suffix(".PBT"))
         .unwrap_or(filename);
-    let max_chars = if pct > 0 { 22 } else { 27 };
-    let mut short = String::new();
-    for (i, ch) in stem.chars().enumerate() {
-        if i >= max_chars {
-            short.push_str("...");
-            break;
-        }
-        short.push(ch);
-    }
+    // Text starts at x=14 on a 250px wide screen -> 230px budget with right margin
+    let max_px = 230;
     if pct > 0 {
-        format!("{short} ({pct}%)")
+        let suffix = format!(" ({pct}%)");
+        let suffix_px = crate::ui::fonts::measure_menu_bold_px(&suffix);
+        let short = crate::ui::fonts::truncate_menu_label(stem, (max_px - suffix_px).max(20));
+        format!("{short}{suffix}")
     } else {
-        short
+        crate::ui::fonts::truncate_menu_label(stem, max_px)
     }
 }
 

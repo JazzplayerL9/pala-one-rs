@@ -485,13 +485,11 @@ async fn main(_spawner: Spawner) -> ! {
     let mut last_battery_read_us = rtc.current_time_us();
     let mut fast_refresh_count: u8 = 0;
 
-    let start_time = Instant::now();
     let mut last_activity_us = rtc.current_time_us();
     loop {
         // Poll WiFi / Web Server only if we are on the Upload Screen
         if let Some(wm) = &mut web_manager {
-            wm.poll(start_time.elapsed().as_millis(), &mut fs, Some(&mut uart))
-                .await;
+            wm.poll(&mut fs, Some(&mut uart)).await;
             if wm.take_activity() {
                 last_activity_us = rtc.current_time_us();
             }
@@ -607,6 +605,7 @@ async fn main(_spawner: Spawner) -> ! {
                                 &mut board.battery_ctrl,
                                 &mut battery_monitor,
                             );
+                            last_battery_read_us = rtc.current_time_us();
                             let mut status_bar = pala_one::ui::statusbar::StatusBar {
                                 title: "Web Upload",
                                 battery: last_battery,

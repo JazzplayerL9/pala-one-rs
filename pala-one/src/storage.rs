@@ -45,14 +45,18 @@ impl Storage for PalaStorage {
     type LOOKAHEAD_SIZE = consts::U128;
 
     fn read(&mut self, offset: usize, buffer: &mut [u8]) -> littlefs2::io::Result<usize> {
-        // log::info!("LFS Read: offset=0x{:x}, len={}", offset, buffer.len());
+        if offset.checked_add(buffer.len()).is_none_or(|end| end > STORAGE_SIZE) {
+            return Err(littlefs2::io::Error::IO);
+        }
         self.flash.read((STORAGE_OFFSET + offset) as u32, buffer)
             .map_err(|_| littlefs2::io::Error::IO)?;
         Ok(buffer.len())
     }
 
     fn write(&mut self, offset: usize, data: &[u8]) -> littlefs2::io::Result<usize> {
-        // log::info!("LFS Write: offset=0x{:x}, len={}", offset, data.len());
+        if offset.checked_add(data.len()).is_none_or(|end| end > STORAGE_SIZE) {
+            return Err(littlefs2::io::Error::IO);
+        }
         self.flash.write((STORAGE_OFFSET + offset) as u32, data)
             .map_err(|_| littlefs2::io::Error::IO)?;
         Ok(data.len())
@@ -60,6 +64,9 @@ impl Storage for PalaStorage {
 
     fn erase(&mut self, offset: usize, len: usize) -> littlefs2::io::Result<usize> {
         use embedded_storage::nor_flash::NorFlash;
+        if offset.checked_add(len).is_none_or(|end| end > STORAGE_SIZE) {
+            return Err(littlefs2::io::Error::IO);
+        }
         self.flash.erase(
             (STORAGE_OFFSET + offset) as u32,
             (STORAGE_OFFSET + offset + len) as u32

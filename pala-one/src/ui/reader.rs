@@ -85,6 +85,52 @@ impl ReaderScreen {
         self.bookmarks.iter().any(|b| b.offset == self.page_offset)
     }
 
+    fn push_history(&mut self, offset: usize) {
+        if self.page_history.len() >= 64 {
+            self.page_history.remove(0);
+        }
+        self.page_history.push(offset);
+    }
+
+    /// Estimate a clean previous-page byte offset when `page_history` is empty
+    /// (for example after jumping via the Web UI).
+    fn step_back_without_history(
+        &mut self,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    ) -> usize {
+        if self.page_offset == 0 {
+            return 0;
+        }
+        let step = self.current_page_bytes.clamp(128, 1024);
+        let candidate = self.page_offset.saturating_sub(step);
+        if candidate == 0 {
+            return 0;
+        }
+        let Some(ref mut stream) = self.stream else {
+            return candidate;
+        };
+        let mut probe = [0u8; 64];
+        let n = stream.read_at(fs, candidate, &mut probe);
+        let mut adj = 0usize;
+        while adj < n && (probe[adj] & 0xC0) == 0x80 {
+            adj += 1;
+        }
+        // Snap forward to the start of the next word if it still stays strictly before current page
+        let mut ws = adj;
+        while ws < n && ws < adj + 32 && !probe[ws].is_ascii_whitespace() {
+            ws += 1;
+        }
+        while ws < n && ws < adj + 40 && probe[ws].is_ascii_whitespace() {
+            ws += 1;
+        }
+        let snapped = if ws < n && candidate + ws < self.page_offset {
+            candidate + ws
+        } else {
+            candidate + adj
+        };
+        snapped.min(self.page_offset.saturating_sub(1))
+    }
+
     fn save_progress(&self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
         let mut buf = [0u8; 64];
         if let Ok(path_str) = self.get_meta_path(b"p", &mut buf)
@@ -297,7 +343,7 @@ impl Screen for ReaderScreen {
             match settings.status_bar_mode {
                 0 => {
                     let progress_width =
-                        ((self.page_offset as f32 / self.file_size as f32) * 250.0) as u32;
+                        ((self.page_offset as u64 * 250) / (self.file_size as u64)) as u32;
                     let progress_width = core::cmp::min(progress_width, 250);
                     let _ = Rectangle::new(Point::new(0, 118), Size::new(progress_width, 4))
                         .into_styled(PrimitiveStyle::with_fill(fg_color))
@@ -346,7 +392,7 @@ impl Screen for ReaderScreen {
                     self.bookmark_cursor = (self.bookmark_cursor + 1) % self.bookmarks.len();
                 }
                 ButtonEvent::DoublePress if !self.bookmarks.is_empty() => {
-                    self.page_history.push(self.page_offset);
+                    self.push_history(self.page_offset);
                     self.page_offset = self.bookmarks[self.bookmark_cursor].offset;
                     self.bookmark_list_open = false;
                     self.menu_open = false;
@@ -400,17 +446,18 @@ impl Screen for ReaderScreen {
             {
                 stats.pages_read += 1;
                 stats.save(fs);
-                self.page_history.push(self.page_offset);
+                self.push_history(self.page_offset);
                 self.page_offset += self.current_page_bytes;
                 changed = true;
             }
             ButtonEvent::DoublePress => {
                 if let Some(prev_offset) = self.page_history.pop() {
                     self.page_offset = prev_offset;
-                } else {
-                    self.page_offset = 0;
+                    changed = true;
+                } else if self.page_offset > 0 {
+                    self.page_offset = self.step_back_without_history(fs);
+                    changed = true;
                 }
-                changed = true;
             }
             ButtonEvent::TriplePress => {
                 self.menu_cursor = 0;

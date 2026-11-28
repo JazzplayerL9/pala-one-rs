@@ -233,6 +233,14 @@ fn parse_wifi_settings(data: &[u8]) -> Option<(alloc::string::String, alloc::str
 const STATION_DHCP_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_SOCKET_COUNT: usize = 3;
 
+fn current_uptime_ms() -> u64 {
+    HalInstant::now().duration_since_epoch().as_millis()
+}
+
+fn smoltcp_now() -> Instant {
+    Instant::from_millis(current_uptime_ms() as i64)
+}
+
 fn create_http_socket<'a>() -> tcp::Socket<'a> {
     let rx_buf = tcp::SocketBuffer::new(alloc::vec![0; 16384]);
     let tx_buf = tcp::SocketBuffer::new(alloc::vec![0; 4096]);
@@ -307,7 +315,7 @@ impl<'a> WebManager<'a> {
         )));
         
         let mut smoltcp_device = SmoltcpDevice { interface: &mut ap_device };
-        let mut iface = Interface::new(config, &mut smoltcp_device, Instant::from_millis(0));
+        let mut iface = Interface::new(config, &mut smoltcp_device, smoltcp_now());
         iface.update_ip_addrs(|addrs| {
             let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::new(192, 168, 71, 1), 24)));
         });
@@ -348,7 +356,7 @@ impl<'a> WebManager<'a> {
         )));
         
         let mut smoltcp_device = SmoltcpDevice { interface: &mut self.ap_device };
-        let mut iface = Interface::new(config, &mut smoltcp_device, Instant::from_millis(0));
+        let mut iface = Interface::new(config, &mut smoltcp_device, smoltcp_now());
         iface.update_ip_addrs(|addrs| {
             let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::new(192, 168, 71, 1), 24)));
         });
@@ -395,7 +403,7 @@ impl<'a> WebManager<'a> {
         )));
         
         let mut smoltcp_device = SmoltcpDevice { interface: &mut self.station_device };
-        let iface = Interface::new(config, &mut smoltcp_device, Instant::from_millis(0));
+        let iface = Interface::new(config, &mut smoltcp_device, smoltcp_now());
         
         let mut sockets = SocketSet::new(alloc::vec![]);
         
@@ -419,11 +427,11 @@ impl<'a> WebManager<'a> {
 
     pub async fn poll(
         &mut self,
-        timestamp_ms: u64,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
         uart: Option<&mut esp_hal::uart::Uart<'_, esp_hal::Blocking>>,
     ) {
-        let timestamp = smoltcp::time::Instant::from_millis(timestamp_ms as i64);
+        let now_ms = current_uptime_ms();
+        let timestamp = Instant::from_millis(now_ms as i64);
 
         let mut fallback_to_ap = false;
         let mut uart = uart;
@@ -436,7 +444,7 @@ impl<'a> WebManager<'a> {
                 self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
                 self.dhcp_server.process(&mut self.sockets);
                 self.dns_server.process(&mut self.sockets);
-                self.http_server.process(&mut self.sockets, fs);
+                self.http_server.process(&mut self.sockets, fs, now_ms);
                 if self.http_server.is_busy() || self.http_server.had_activity {
                     self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
                 }
@@ -501,7 +509,7 @@ impl<'a> WebManager<'a> {
                 }
 
                 if *connected {
-                    self.http_server.process(&mut self.sockets, fs);
+                    self.http_server.process(&mut self.sockets, fs, now_ms);
                     if self.http_server.is_busy() || self.http_server.had_activity {
                         self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
                     }

@@ -45,22 +45,28 @@ pub fn extract_query_param(req: &str, key: &str) -> Option<String> {
 
 /// Parse `Content-Length` case-insensitively from raw HTTP headers.
 #[must_use]
-pub fn parse_content_length(headers: &str) -> usize {
+pub fn parse_content_length(headers: &str) -> Option<usize> {
     for line in headers.split("\r\n") {
         if let Some((name, value)) = line.split_once(':')
             && name.trim().eq_ignore_ascii_case("Content-Length")
-                && let Ok(val) = value.trim().parse::<usize>() {
-                    return val;
-                }
+        {
+            return value.trim().parse::<usize>().ok();
+        }
     }
-    0
+    None
 }
 
 /// Sanitize a filename into a flat `/name\0` `LittleFS` path buffer.
+///
+/// Rejects empty names, directory traversal, internal dotfiles (leading `.`),
+/// ASCII control characters, and names exceeding `LittleFS`'s 62-byte flat limit.
 #[must_use]
 pub fn sanitize_flat_filename(filename: &str) -> Option<&str> {
     let clean = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
-    if clean.is_empty() || clean == "." || clean == ".." || clean.contains('\0') {
+    if clean.is_empty()
+        || clean.starts_with('.')
+        || clean.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
         return None;
     }
     if clean.len() > 62 {
@@ -115,15 +121,24 @@ mod tests {
     #[test]
     fn parses_content_length_case_insensitively() {
         let headers = "POST /upload HTTP/1.1\r\nhost: 192.168.71.1\r\ncontent-length: 12345\r\n";
-        assert_eq!(parse_content_length(headers), 12345);
+        assert_eq!(parse_content_length(headers), Some(12345));
+        assert_eq!(parse_content_length("POST /upload HTTP/1.1\r\n"), None);
+        assert_eq!(
+            parse_content_length("POST /upload HTTP/1.1\r\nContent-Length: nope\r\n"),
+            None
+        );
     }
 
     #[test]
-    fn sanitizes_filenames_against_traversal() {
+    fn sanitizes_filenames_against_traversal_and_dotfiles() {
         assert_eq!(sanitize_flat_filename("../../etc/passwd"), Some("passwd"));
         assert_eq!(sanitize_flat_filename(".."), None);
+        assert_eq!(sanitize_flat_filename("."), None);
+        assert_eq!(sanitize_flat_filename(".wifi_pass"), None);
+        assert_eq!(sanitize_flat_filename("/.settings"), None);
         assert_eq!(sanitize_flat_filename(""), None);
         assert_eq!(sanitize_flat_filename("bad\0name"), None);
+        assert_eq!(sanitize_flat_filename("bad\nname.txt"), None);
     }
 
     #[test]

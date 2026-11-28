@@ -426,16 +426,37 @@
         }
 
         function truncateUtf8Bytes(str, maxBytes) {
+            const clean = str.replace(/^\.+/, '').replace(/[\x00-\x1f\x7f]/g, '').trim();
             const enc = new TextEncoder();
             let out = '';
             let bytes = 0;
-            for (const ch of str) {
+            for (const ch of clean) {
                 const len = enc.encode(ch).length;
                 if (bytes + len > maxBytes) break;
                 out += ch;
                 bytes += len;
             }
             return out || 'book';
+        }
+
+        function ensureSafeUploadName(file) {
+            const dotIdx = file.name.lastIndexOf('.');
+            const hasExt = dotIdx > 0;
+            const ext = hasExt ? file.name.slice(dotIdx) : '';
+            const base = hasExt ? file.name.slice(0, dotIdx) : file.name;
+            const maxBase = Math.max(1, 62 - new TextEncoder().encode(ext).length);
+            const safeName = truncateUtf8Bytes(base, maxBase) + ext;
+            if (safeName === file.name) return file;
+            return new File([file], safeName, { type: file.type || 'application/octet-stream' });
+        }
+
+        let uploadResetTimer = null;
+        function scheduleUploadReset(ms) {
+            if (uploadResetTimer) clearTimeout(uploadResetTimer);
+            uploadResetTimer = setTimeout(() => {
+                uploadResetTimer = null;
+                resetUploadUI();
+            }, ms);
         }
 
         const CRC32_TABLE = (() => {
@@ -518,6 +539,10 @@
 
         async function handleFiles() {
             if (fileInput.files.length === 0) return;
+            if (uploadResetTimer) {
+                clearTimeout(uploadResetTimer);
+                uploadResetTimer = null;
+            }
             const file = fileInput.files[0];
             const lower = file.name.toLowerCase();
             const wantPbt = compressPbtCheckbox.checked && typeof CompressionStream !== 'undefined';
@@ -543,14 +568,14 @@
                         progressStatus.textContent = `Uploading .pbt (${ratio}% of original)...`;
                         targetFile = pbtFile;
                     }
-                    uploadFile(targetFile);
+                    uploadFile(ensureSafeUploadName(targetFile));
                 } catch (err) {
                     progressStatus.textContent = 'Error: ' + (err.message || err);
                     progressBar.style.background = '#ef4444';
-                    setTimeout(() => resetUploadUI(), 3500);
+                    scheduleUploadReset(3500);
                 }
             } else {
-                uploadFile(file);
+                uploadFile(ensureSafeUploadName(file));
             }
         }
 
@@ -653,13 +678,13 @@
             if (!opfXml) throw new Error('Unreadable OPF');
             const opfDoc = new DOMParser().parseFromString(opfXml, 'application/xml');
             const manifest = new Map();
-            opfDoc.querySelectorAll('manifest > item').forEach(item => {
+            Array.from(opfDoc.getElementsByTagNameNS('*', 'item')).forEach(item => {
                 const id = item.getAttribute('id');
                 const href = item.getAttribute('href');
                 if (id && href) manifest.set(id, href);
             });
             const spineIds = [];
-            opfDoc.querySelectorAll('spine > itemref').forEach(ref => {
+            Array.from(opfDoc.getElementsByTagNameNS('*', 'itemref')).forEach(ref => {
                 const idref = ref.getAttribute('idref');
                 if (idref) spineIds.push(idref);
             });
@@ -679,8 +704,18 @@
         }
 
         function uploadFile(file, overwrite = false) {
+            if (uploadResetTimer) {
+                clearTimeout(uploadResetTimer);
+                uploadResetTimer = null;
+            }
             progressContainer.style.display = 'block';
             dropZone.style.display = 'none';
+            progressBar.style.width = '0%';
+            progressBar.style.background = '';
+            progressPercent.textContent = '0%';
+            if (!progressStatus.textContent || progressStatus.textContent.startsWith('Error')) {
+                progressStatus.textContent = 'Uploading...';
+            }
 
             const xhr = new XMLHttpRequest();
 
@@ -707,18 +742,14 @@
                     progressStatus.textContent = xhr.responseText || ('Error: ' + xhr.statusText);
                     progressPercent.textContent = '';
                     progressBar.style.background = '#ef4444';
-                    setTimeout(() => {
-                        resetUploadUI();
-                    }, 3000);
+                    scheduleUploadReset(3000);
                 }
             });
 
             xhr.addEventListener('error', () => {
                 progressStatus.textContent = 'Network Error';
                 progressBar.style.background = '#ef4444';
-                setTimeout(() => {
-                    resetUploadUI();
-                }, 3000);
+                scheduleUploadReset(3000);
             });
 
             xhr.open('POST', '/upload?file=' + encodeURIComponent(file.name) + (overwrite ? '&overwrite=1' : ''), true);

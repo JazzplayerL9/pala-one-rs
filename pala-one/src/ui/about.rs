@@ -39,25 +39,26 @@ impl Screen for AboutScreen {
         let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
         let bold_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
 
-        let mut y = 30;
-        let line_height = 18;
+        let mut y = 32;
+        let line_height = 17;
 
         let _ = Text::new(
-            concat!("Pala One Firmware v", env!("CARGO_PKG_VERSION")),
-            Point::new(4, y),
-            bold_style.clone(),
+            concat!("Pala One Rust v", env!("CARGO_PKG_VERSION")),
+            Point::new(6, y),
+            bold_style,
         )
         .draw(display);
         y += line_height + 4;
 
         let gestures = [
-            "Short press: Next / Scroll",
-            "Double press: Select / Toggle",
-            "Triple press: Go to Library",
+            "1x: Next / Scroll",
+            "2x: Select / Prev page",
+            "3x: Menu / Library",
+            "Hold: Lock & Sleep",
         ];
 
         for gesture in &gestures {
-            let _ = Text::new(gesture, Point::new(4, y), style.clone()).draw(display);
+            let _ = Text::new(gesture, Point::new(6, y), style.clone()).draw(display);
             y += line_height;
         }
 

@@ -42,15 +42,9 @@ fn format_continue_label(filename: &str) -> String {
         .or_else(|| filename.strip_suffix(".TXT"))
         .or_else(|| filename.strip_suffix(".PBT"))
         .unwrap_or(filename);
-    let mut short = String::new();
-    for (i, ch) in stem.chars().enumerate() {
-        if i >= 16 {
-            short.push_str("...");
-            break;
-        }
-        short.push(ch);
-    }
-    format!("Continue: {short}")
+    let full = format!("Continue: {stem}");
+    // Text starts at x=18 on a 250px wide screen -> 226px budget with right margin
+    crate::ui::fonts::truncate_menu_label(&full, 226)
 }
 
 impl Screen for LibraryScreen {
