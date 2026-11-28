@@ -455,12 +455,13 @@ async fn main(_spawner: Spawner) -> ! {
                 None,
             );
         }
-        // Wait for button release after unlock so the held button doesn't fire another event
-        while board.button.is_low() {
-            embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
-        }
-        button_state = ButtonState::new();
     }
+
+    // Ignore any button hold carried over from waking/unlocking until released once,
+    // so the screen refreshes immediately while the button is still held without
+    // firing a stray click or re-locking.
+    let mut ignore_until_release = board.button.is_low();
+    button_state = ButtonState::new();
 
     let mut current_screen = if let Some(book) = take_wake_book(&mut fs) {
         ActiveScreen::Reader(ReaderScreen::new(book))
@@ -498,7 +499,14 @@ async fn main(_spawner: Spawner) -> ! {
 
         // Read button (pull-up means LOW is pressed)
         let is_pressed = board.button.is_low();
-        let event = button_state.update(is_pressed);
+        if ignore_until_release && !is_pressed {
+            ignore_until_release = false;
+        }
+        let event = if ignore_until_release {
+            ButtonEvent::None
+        } else {
+            button_state.update(is_pressed)
+        };
 
         if event != ButtonEvent::None {
             last_activity_us = rtc.current_time_us();
