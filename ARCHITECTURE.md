@@ -78,7 +78,7 @@ Entering **Upload** starts [`WebManager`](pala-one/src/web/mod.rs):
    - **Captive-Portal DNS** ([dns.rs](pala-one/src/web/dns.rs)): UDP port 53, answers all queries with `192.168.71.1` (60s TTL).
 3. **Multi-Socket HTTP Server** ([http.rs](pala-one/src/web/http.rs)):
    - Uses a **3-socket TCP pool** (16 KB RX / 4 KB TX per socket) so concurrent browser requests (`/favicon.ico`, speculative connections) do not stall.
-   - `GET /`: Streams [index.html](file:///home/zajones/Projects/pala-one-rs/pala-one/src/web/index.html) with the live LittleFS book list and actual `available_blocks()` free space. Dropping `.epub` files converts them client-side (offline ZIP + `DecompressionStream('deflate-raw')` + OPF spine/HTML extraction) to `.txt` before uploading.
+   - `GET /`: Streams [index.html](pala-one/src/web/index.html) with the live LittleFS book list and actual `available_blocks()` free space. Dropping `.epub` files converts them client-side (offline ZIP + `DecompressionStream('deflate-raw')` + OPF spine/HTML extraction) to `.txt` before uploading.
    - `POST /upload?file=...`: Sanitizes filenames, rejects collisions with **`409 Conflict`** (unless `&overwrite=1`), checks free space (**`507 Insufficient Storage`**), and streams uploads via an 8 KB RAM buffer.
    - `POST /del?file=...`: Deletes a file from LittleFS.
    - `POST /wifi?ssid=...&pass=...`: Saves Station Wi-Fi credentials from the browser UI.
@@ -106,3 +106,11 @@ Entering **Upload** starts [`WebManager`](pala-one/src/web/mod.rs):
   cargo check -p pala-one
   cargo run --release -p pala-one
   ```
+
+---
+
+## 8. Credits & Attribution
+
+- Inspired by and compatible with the **Pala One** hardware & UX by **Paul Lagier** ([pala-one-firmware](https://github.com/PaulLagier/pala-one-firmware)).
+- The built-in `SLEEP_ICON` bitmap ([sleep_icon.rs](pala-one/src/ui/sleep_icon.rs)) originates from `pala_one_sleep_black_icon_v4.h` in `pala-one-firmware` (design & branding copyright © Paul Lagier).
+- Default button timing constants in [input.rs](pala-one/src/input.rs) (`14 ms` debounce, `175 ms` gap, `550 ms` sequence, `850 ms` long press) and the 15×13 padlock badge layout in [main.rs](pala-one/src/bin/main.rs) follow `pala-one-firmware`.

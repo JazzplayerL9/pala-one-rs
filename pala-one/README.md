@@ -36,4 +36,9 @@ This project uses the `esp-hal` ecosystem. To flash the firmware to your board, 
 2. Connect your computer or smartphone to the **Pala-One** Wi-Fi network (or use saved Station Wi-Fi).
 3. Open a browser and navigate to `http://192.168.71.1/` (or the displayed Station IP).
 4. Drag and drop `.txt` or `.epub` files to add books (`.epub` files are converted to `.txt` in the browser).
-5. Drag and drop a `sleep.bin` file (250x122 1-bit XBM format) to set a custom screensaver.
+5. Use the **Lock Screen / Screensaver** card to convert any image or upload a `sleep.bin` file (250×122 1-bit XBM format).
+
+## Credits & Attribution
+- Built for the **Pala One** e-reader project by **Paul Lagier** ([pala-one-firmware](https://github.com/PaulLagier/pala-one-firmware)).
+- The built-in sleep icon (`SLEEP_ICON` in `src/ui/sleep_icon.rs`), default button click timings, and padlock badge geometry are derived from `pala-one-firmware`.
+- **Upstream notice**: Pala One design, branding, documentation, and paid Ko-fi project assets remain copyright © Paul Lagier. This firmware is shared for personal and educational use only; do not reupload or commercially redistribute paid project assets.

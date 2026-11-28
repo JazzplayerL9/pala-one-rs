@@ -22,3 +22,6 @@ target
 /.idea
 /.vscode
 .idea/
+
+# Local environment
+.envrc
