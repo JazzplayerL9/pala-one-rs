@@ -373,7 +373,7 @@ async fn main(_spawner: Spawner) -> ! {
         ActiveScreen::Library(LibraryScreen::new())
     };
     let mut needs_redraw = true;
-    let mut force_full_refresh = false;
+    let mut force_full_refresh = true;
 
     // Initialize ADC
     info!("Initializing ADC...");
@@ -381,19 +381,6 @@ async fn main(_spawner: Spawner) -> ! {
     let mut battery_pin =
         adc_config.enable_pin(board.battery_adc.take().unwrap(), Attenuation::_11dB);
     let mut adc = Adc::new(board.adc2.take().unwrap(), adc_config);
-
-    info!("Clearing display buffer...");
-    // Initial clear
-    board
-        .display
-        .clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
-
-    info!("Refreshing display (this might take a second)...");
-
-    // Blink LED during the slow display refresh!
-    board.led.set_high();
-    board.display.refresh().unwrap();
-    board.led.set_low();
 
     let start_time = Instant::now();
     let mut last_activity_us = rtc.current_time_us();

@@ -111,7 +111,10 @@ fn build_meta_path<'a>(
     let clean = sanitize_flat_filename(filename)?;
     let name_bytes = clean.as_bytes();
     let max_name = 64 - 3 - ext.len();
-    let copy_len = core::cmp::min(name_bytes.len(), max_name);
+    let mut copy_len = core::cmp::min(name_bytes.len(), max_name);
+    while copy_len > 0 && !clean.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
     buf[0] = b'/';
     buf[1] = b'.';
     buf[2..2 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
@@ -318,6 +321,12 @@ impl HttpServer {
         }
 
         if !socket.is_active() {
+            return false;
+        }
+
+        if !matches!(conn.state, HttpState::Idle | HttpState::ReceivingUpload { .. }) && !socket.may_send() {
+            socket.close();
+            conn.state = HttpState::Idle;
             return false;
         }
 
@@ -545,6 +554,14 @@ impl HttpServer {
                             offset: 0,
                         };
                     }
+                } else if !socket.may_recv() {
+                    // Peer disconnected mid-upload: clean up partial file and reset socket
+                    let mut path_buf = [0u8; 64];
+                    if let Some(path) = build_lfs_path(filename, &mut path_buf) {
+                        let _ = fs.remove(path);
+                    }
+                    socket.close();
+                    conn.state = HttpState::Idle;
                 }
             }
             HttpState::SendingHeaders { headers, book_list, offset } => {

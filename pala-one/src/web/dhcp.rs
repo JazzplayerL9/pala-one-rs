@@ -93,6 +93,9 @@ impl DhcpServer {
                     
                     // Router
                     resp[idx] = 3; resp[idx+1] = 4; resp[idx+2..idx+6].copy_from_slice(&[192, 168, 71, 1]); idx += 6;
+
+                    // DNS Server (enables captive portal DNS on port 53)
+                    resp[idx] = 6; resp[idx+1] = 4; resp[idx+2..idx+6].copy_from_slice(&[192, 168, 71, 1]); idx += 6;
                     
                     // IP Address Lease Time (1 day)
                     resp[idx] = 51; resp[idx+1] = 4; resp[idx+2..idx+6].copy_from_slice(&[0, 0, 0x15, 0x18]); idx += 6;

@@ -450,53 +450,60 @@ impl<'a> WebManager<'a> {
                     interface: &mut self.station_device,
                 };
                 self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
-                
+
+                let dhcp_event = {
+                    let dhcp_socket = self.sockets.get_mut::<smoltcp::socket::dhcpv4::Socket>(*dhcp_client_handle);
+                    dhcp_socket.poll()
+                };
+                if let Some(event) = dhcp_event {
+                    match event {
+                        smoltcp::socket::dhcpv4::Event::Configured(config) => {
+                            self.iface.update_ip_addrs(|addrs| {
+                                addrs.clear();
+                                let _ = addrs.push(IpCidr::Ipv4(config.address));
+                            });
+                            if let Some(router) = config.router {
+                                let _ = self.iface.routes_mut().add_default_ipv4_route(router);
+                            }
+                            let addr = config.address.address();
+                            let octets = addr.octets();
+                            *ip = alloc::format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]);
+                            *connected = true;
+
+                            if *improv_pending {
+                                *improv_pending = false;
+                                if let Some(u) = uart.as_deref_mut() {
+                                    send_error(u, ImprovError::NoError);
+                                    self.improv_state = ImprovState::Provisioned;
+                                    send_state(u, self.improv_state);
+                                    let local_url = alloc::format!("http://{ip}");
+                                    send_rpc_response(u, CMD_WIFI_SETTINGS, &[&local_url]);
+                                }
+                            }
+                        }
+                        smoltcp::socket::dhcpv4::Event::Deconfigured => {
+                            #[allow(clippy::redundant_closure_for_method_calls)]
+                            self.iface.update_ip_addrs(|addrs| addrs.clear());
+                            self.iface.routes_mut().remove_default_ipv4_route();
+                            *connected = false;
+                            ip.clear();
+                            *started_at = HalInstant::now();
+                        }
+                    }
+                } else if !*connected && started_at.elapsed() >= STATION_DHCP_TIMEOUT {
+                    if *improv_pending {
+                        *improv_pending = false;
+                        if let Some(u) = uart.as_deref_mut() {
+                            send_error(u, ImprovError::UnableToConnect);
+                        }
+                    }
+                    fallback_to_ap = true;
+                }
+
                 if *connected {
                     self.http_server.process(&mut self.sockets, fs);
                     if self.http_server.is_busy() || self.http_server.had_activity {
                         self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
-                    }
-                } else {
-                    let dhcp_socket = self.sockets.get_mut::<smoltcp::socket::dhcpv4::Socket>(*dhcp_client_handle);
-                    if let Some(event) = dhcp_socket.poll() {
-                        match event {
-                            smoltcp::socket::dhcpv4::Event::Configured(config) => {
-                                self.iface.update_ip_addrs(|addrs| {
-                                    let _ = addrs.push(IpCidr::Ipv4(config.address));
-                                });
-                                if let Some(router) = config.router {
-                                    let _ = self.iface.routes_mut().add_default_ipv4_route(router);
-                                }
-                                let addr = config.address.address();
-                                let octets = addr.octets();
-                                *ip = alloc::format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]);
-                                *connected = true;
-
-                                if *improv_pending {
-                                    *improv_pending = false;
-                                    if let Some(u) = uart.as_deref_mut() {
-                                        send_error(u, ImprovError::NoError);
-                                        self.improv_state = ImprovState::Provisioned;
-                                        send_state(u, self.improv_state);
-                                        let local_url = alloc::format!("http://{ip}");
-                                        send_rpc_response(u, CMD_WIFI_SETTINGS, &[&local_url]);
-                                    }
-                                }
-                            }
-                            smoltcp::socket::dhcpv4::Event::Deconfigured => {
-                                *connected = false;
-                                ip.clear();
-                                *started_at = HalInstant::now();
-                            }
-                        }
-                    } else if started_at.elapsed() >= STATION_DHCP_TIMEOUT {
-                        if *improv_pending {
-                            *improv_pending = false;
-                            if let Some(u) = uart.as_deref_mut() {
-                                send_error(u, ImprovError::UnableToConnect);
-                            }
-                        }
-                        fallback_to_ap = true;
                     }
                 }
             }

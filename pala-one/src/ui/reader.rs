@@ -55,7 +55,10 @@ impl ReaderScreen {
         buf[1] = b'.';
         let name_bytes = self.filename.as_bytes();
         let max_name = 64 - 3 - ext.len();
-        let copy_len = core::cmp::min(name_bytes.len(), max_name);
+        let mut copy_len = core::cmp::min(name_bytes.len(), max_name);
+        while copy_len > 0 && !self.filename.is_char_boundary(copy_len) {
+            copy_len -= 1;
+        }
         buf[2..2 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
         buf[2 + copy_len] = b'.';
         let ext_start = 3 + copy_len;
@@ -253,7 +256,8 @@ impl Screen for ReaderScreen {
             2 => U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color),
             _ => U8g2TextStyle::new(fonts::u8g2_font_helvR14_te, fg_color),
         };
-        let mut bytes_consumed = skip + render_page(display, &style, valid_str, settings);
+        let at_eof = self.page_offset + read_len >= self.file_size;
+        let mut bytes_consumed = skip + render_page(display, &style, valid_str, settings, at_eof);
 
         if bytes_consumed == skip && !valid_str.is_empty() {
             bytes_consumed = skip + valid_str.len(); // force progress
@@ -375,6 +379,7 @@ fn render_page(
     style: &U8g2TextStyle<BinaryColor>,
     valid_str: &str,
     settings: &crate::settings::DeviceSettings,
+    at_eof: bool,
 ) -> usize {
     use embedded_graphics::text::renderer::TextRenderer;
 
@@ -525,18 +530,26 @@ fn render_page(
         }
     }
 
-    if word_len_bytes > 0 && lines < max_lines {
+    if word_len_bytes > 0 && lines < max_lines && (at_eof || bytes_consumed == 0) {
         let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
         let word_width = style
             .measure_string(draw_str, Point::zero(), embedded_graphics::text::Baseline::Top)
             .next_position
             .x;
+        let mut fits = true;
         if current_line_width + word_width > max_width && line_has_content {
-            cursor_x = margin_x;
-            cursor_y += line_height;
+            lines += 1;
+            if lines >= max_lines {
+                fits = false;
+            } else {
+                cursor_x = margin_x;
+                cursor_y += line_height;
+            }
         }
-        let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
-        bytes_consumed += orig_word_bytes;
+        if fits {
+            let _ = Text::new(draw_str, Point::new(cursor_x, cursor_y), style.clone()).draw(display);
+            bytes_consumed += orig_word_bytes;
+        }
     }
 
     bytes_consumed
