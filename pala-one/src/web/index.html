@@ -560,13 +560,17 @@
                         targetFile = await convertEpubToTxt(file);
                     }
                     if (wantPbt) {
-                        progressStatus.textContent = 'Compressing to .pbt...';
                         const rawBytes = new Uint8Array(await targetFile.arrayBuffer());
-                        const baseName = targetFile.name.replace(/\.(txt|epub)$/i, '');
-                        const pbtFile = await packToPbt(rawBytes, baseName);
-                        const ratio = Math.round((pbtFile.size / Math.max(1, rawBytes.length)) * 100);
-                        progressStatus.textContent = `Uploading .pbt (${ratio}% of original)...`;
-                        targetFile = pbtFile;
+                        if (rawBytes.length > 0 && rawBytes.length <= 2097152) {
+                            progressStatus.textContent = 'Compressing to .pbt...';
+                            const baseName = targetFile.name.replace(/\.(txt|epub)$/i, '');
+                            const pbtFile = await packToPbt(rawBytes, baseName);
+                            const ratio = Math.round((pbtFile.size / Math.max(1, rawBytes.length)) * 100);
+                            progressStatus.textContent = `Uploading .pbt (${ratio}% of original)...`;
+                            targetFile = pbtFile;
+                        } else if (rawBytes.length > 2097152) {
+                            progressStatus.textContent = 'Book > 2 MB, uploading as plain .txt...';
+                        }
                     }
                     uploadFile(ensureSafeUploadName(targetFile));
                 } catch (err) {
@@ -593,6 +597,7 @@
             const entries = new Map();
             const dec = new TextDecoder();
             for (let i = 0; i < cdCount; i++) {
+                if (cdOff + 46 > bytes.length) throw new Error('Truncated ZIP directory');
                 if (view.getUint32(cdOff, true) !== 0x02014b50) break;
                 const method = view.getUint16(cdOff + 10, true);
                 const compSize = view.getUint32(cdOff + 20, true);
@@ -600,6 +605,7 @@
                 const extraLen = view.getUint16(cdOff + 30, true);
                 const commentLen = view.getUint16(cdOff + 32, true);
                 const localOff = view.getUint32(cdOff + 42, true);
+                if (cdOff + 46 + nameLen > bytes.length) throw new Error('Truncated ZIP entry');
                 const name = dec.decode(bytes.subarray(cdOff + 46, cdOff + 46 + nameLen));
                 entries.set(name, { method, compSize, localOff });
                 cdOff += 46 + nameLen + extraLen + commentLen;
@@ -609,9 +615,11 @@
                 async readText(path) {
                     const e = entries.get(path);
                     if (!e) return null;
+                    if (e.localOff + 30 > bytes.length) throw new Error('Corrupt ZIP header');
                     const lfhNameLen = view.getUint16(e.localOff + 26, true);
                     const lfhExtraLen = view.getUint16(e.localOff + 28, true);
                     const dataStart = e.localOff + 30 + lfhNameLen + lfhExtraLen;
+                    if (dataStart + e.compSize > bytes.length) throw new Error('Truncated ZIP payload');
                     const slice = bytes.subarray(dataStart, dataStart + e.compSize);
                     if (e.method === 0) return dec.decode(slice);
                     if (e.method === 8) {
@@ -845,13 +853,19 @@
                 enableSsUpload();
                 return;
             }
+            const objUrl = URL.createObjectURL(file);
             const img = new Image();
             img.onload = () => {
+                URL.revokeObjectURL(objUrl);
                 ssSourceImg = img;
                 renderScreensaverPreview();
                 enableSsUpload();
             };
-            img.src = URL.createObjectURL(file);
+            img.onerror = () => {
+                URL.revokeObjectURL(objUrl);
+                alert('Unable to decode image file.');
+            };
+            img.src = objUrl;
         });
 
         [ssFit, ssDither, ssInvert, ssThresh].forEach(el => {

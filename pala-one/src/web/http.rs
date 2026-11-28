@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use alloc::{format, string::String};
 use core::fmt::Write as _;
 use littlefs2::fs::Filesystem;
+use littlefs2::io::Write as _;
 use log::{error, info};
 use pala_core::bookmarks::decode_bookmarks;
 use pala_core::http_util::{
@@ -85,6 +86,7 @@ struct HttpConnection {
     socket_handle: SocketHandle,
     state: HttpState,
     last_activity_ms: u64,
+    was_active: bool,
 }
 
 pub struct HttpServer {
@@ -95,6 +97,7 @@ pub struct HttpServer {
 const INDEX_HTML: &str = include_str!("index.html");
 const UPLOAD_BUF_SIZE: usize = 16384;
 const MAX_HEADER_BYTES: usize = 4096;
+const IDLE_CONNECTED_TIMEOUT_MS: u64 = 10_000;
 const HEADER_TIMEOUT_MS: u64 = 10_000;
 const TRANSFER_TIMEOUT_MS: u64 = 30_000;
 
@@ -243,7 +246,7 @@ fn set_book_progress(
             |opts| opts.write(true).create(true).truncate(true),
             prog_path,
             |file| {
-                file.write(offset_str.as_bytes())?;
+                file.write_all(offset_str.as_bytes())?;
                 Ok(())
             },
         )
@@ -543,7 +546,7 @@ fn dispatch_request(
                 path,
                 |file| {
                     if !initial_chunk.is_empty() {
-                        file.write(initial_chunk)?;
+                        file.write_all(initial_chunk)?;
                     }
                     Ok(())
                 },
@@ -660,6 +663,7 @@ impl HttpServer {
             socket_handle,
             state: HttpState::Idle,
             last_activity_ms: 0,
+            was_active: false,
         });
     }
 
@@ -728,32 +732,38 @@ impl HttpServer {
             let _ = socket.listen(80);
             conn.state = HttpState::Idle;
             conn.last_activity_ms = now_ms;
+            conn.was_active = false;
             return false;
         }
 
         if !socket.is_active() {
+            conn.was_active = false;
             return false;
         }
 
-        // Enforce inactivity timeouts so half-open/stalled clients cannot leak slots or reserve space
-        if !matches!(conn.state, HttpState::Idle) {
-            let limit = if matches!(conn.state, HttpState::ReadingHeaders { .. }) {
-                HEADER_TIMEOUT_MS
-            } else {
-                TRANSFER_TIMEOUT_MS
-            };
-            if now_ms.saturating_sub(conn.last_activity_ms) >= limit {
-                if let HttpState::ReceivingUpload { filename, .. } = &conn.state {
-                    let mut path_buf = [0u8; 64];
-                    if let Some(path) = build_lfs_path(filename, &mut path_buf) {
-                        let _ = fs.remove(path);
-                    }
+        if !conn.was_active {
+            conn.was_active = true;
+            conn.last_activity_ms = now_ms;
+        }
+
+        // Enforce inactivity timeouts (including idle browser preconnect sockets)
+        let limit = match conn.state {
+            HttpState::Idle => IDLE_CONNECTED_TIMEOUT_MS,
+            HttpState::ReadingHeaders { .. } => HEADER_TIMEOUT_MS,
+            _ => TRANSFER_TIMEOUT_MS,
+        };
+        if now_ms.saturating_sub(conn.last_activity_ms) >= limit {
+            if let HttpState::ReceivingUpload { filename, .. } = &conn.state {
+                let mut path_buf = [0u8; 64];
+                if let Some(path) = build_lfs_path(filename, &mut path_buf) {
+                    let _ = fs.remove(path);
                 }
-                socket.abort();
-                conn.state = HttpState::Idle;
-                conn.last_activity_ms = now_ms;
-                return false;
             }
+            socket.abort();
+            conn.state = HttpState::Idle;
+            conn.last_activity_ms = now_ms;
+            conn.was_active = false;
+            return false;
         }
 
         if !matches!(
@@ -864,7 +874,7 @@ impl HttpServer {
                                 path,
                                 |file| {
                                     file.seek(littlefs2::io::SeekFrom::End(0))?;
-                                    file.write(buffer)?;
+                                    file.write_all(buffer)?;
                                     Ok(())
                                 },
                             ) {
@@ -892,6 +902,7 @@ impl HttpServer {
                                 ),
                                 offset: 0,
                             };
+                            conn.last_activity_ms = now_ms;
                             return true;
                         }
                     }

@@ -67,9 +67,12 @@ impl DhcpServer {
                     resp[2] = 6; // MAC length
                     resp[3] = 0; // Hops
                     resp[4..8].copy_from_slice(&req[4..8]); // XID
-                    
-                    // yiaddr (Your IP) -> 192.168.71.2
-                    resp[16..20].copy_from_slice(&[192, 168, 71, 2]);
+                    resp[10..12].copy_from_slice(&req[10..12]); // Mirror BOOTP flags
+
+                    // Derive deterministic per-client IP in 192.168.71.2..=201 from client MAC
+                    let client_octet = 2u8.wrapping_add(req[33] % 200);
+                    // yiaddr (Your IP)
+                    resp[16..20].copy_from_slice(&[192, 168, 71, client_octet]);
                     // siaddr (Server IP) -> 192.168.71.1
                     resp[20..24].copy_from_slice(&[192, 168, 71, 1]);
                     

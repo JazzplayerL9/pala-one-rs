@@ -13,7 +13,8 @@ pub mod dns;
 pub mod http;
 
 use esp_radio::wifi::{
-    ap::AccessPointConfig, sta::StationConfig, Config as WifiConfig, WifiController,
+    AuthenticationMethod, Config as WifiConfig, WifiController, ap::AccessPointConfig,
+    sta::StationConfig,
 };
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::socket::{tcp, udp};
@@ -376,12 +377,18 @@ impl<'a> WebManager<'a> {
     }
 
     pub async fn setup_station(&mut self, ssid: &str, password: &str) -> Result<(), ()> {
-        let pass = password.into();
-        self.controller.set_config(&WifiConfig::Station(
+        let sta_cfg = if password.is_empty() {
             StationConfig::default()
                 .with_ssid(ssid)
-                .with_password(pass)
-        )).map_err(|_| ())?;
+                .with_auth_method(AuthenticationMethod::None)
+        } else {
+            StationConfig::default()
+                .with_ssid(ssid)
+                .with_password(password.into())
+        };
+        self.controller
+            .set_config(&WifiConfig::Station(sta_cfg))
+            .map_err(|_| ())?;
         
         match embassy_futures::select::select(
             self.controller.connect_async(),

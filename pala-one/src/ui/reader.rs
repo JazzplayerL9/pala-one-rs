@@ -307,7 +307,14 @@ impl Screen for ReaderScreen {
 
         self.file_size = stream.logical_size();
 
-        if self.file_size > 0 && self.page_offset >= self.file_size {
+        if self.file_size == 0 {
+            let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
+            let _ = Text::new("Empty book.", Point::new(10, 40), style).draw(display);
+            self.current_page_bytes = 0;
+            return Ok(());
+        }
+
+        if self.page_offset >= self.file_size {
             let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
             let _ = Text::new("End of book.", Point::new(10, 40), style).draw(display);
             self.current_page_bytes = 0;
@@ -593,7 +600,10 @@ fn render_page(
             let current_str_width = font.measure_word(current_str, bionic);
             let char_width = font.measure_str(encoded, false);
 
-            if current_str_width + char_width > max_width {
+            if (current_str_width + char_width > max_width
+                || word_len_bytes + encoded.len() > word_buf.len())
+                && word_len_bytes > 0
+            {
                 if line_has_content && current_line_width + current_str_width > max_width {
                     cursor_x = margin_x;
                     cursor_y += line_height;
@@ -655,6 +665,14 @@ fn render_page(
             );
             bytes_consumed += orig_word_bytes;
         }
+    }
+
+    // Consume trailing whitespace at EOF so books ending in blank lines don't show a blank final page
+    if at_eof
+        && bytes_consumed < valid_str.len()
+        && valid_str[bytes_consumed..].trim().is_empty()
+    {
+        bytes_consumed = valid_str.len();
     }
 
     bytes_consumed

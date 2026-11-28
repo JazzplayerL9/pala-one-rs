@@ -584,66 +584,67 @@ async fn main(_spawner: Spawner) -> ! {
                     ScreenType::Upload => {
                         info!("Starting WiFi radio");
                         let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
-                        let mut wm = pala_one::web::WebManager::new(wifi).unwrap();
-                        let mut upload_screen = UploadScreen::new();
-                        let mut cancelled = false;
+                        if let Ok(mut wm) = pala_one::web::WebManager::new(wifi) {
+                            let mut upload_screen = UploadScreen::new();
+                            let mut cancelled = false;
 
-                        if let Some((ssid, password)) =
-                            pala_one::settings::load_wifi_credentials(&fs)
-                        {
-                            upload_screen.is_ap = false;
-                            upload_screen.ssid = Some(ssid.clone());
-                            upload_screen.ip = None;
-
-                            // Draw the connecting screen first so the user gets immediate feedback
-                            upload_screen
-                                .draw(&mut board.display, &mut fs, &global_settings)
-                                .unwrap();
-                            last_battery = read_battery_status(
-                                &mut adc,
-                                &mut battery_pin,
-                                &mut board.battery_ctrl,
-                                &mut battery_monitor,
-                            );
-                            last_battery_read_us = rtc.current_time_us();
-                            let mut status_bar = pala_one::ui::statusbar::StatusBar {
-                                title: "Web Upload",
-                                battery: last_battery,
-                                dark_mode: global_settings.dark_mode,
-                            };
-                            status_bar.draw(&mut board.display).unwrap();
-                            let _ = board.display.refresh();
-
-                            match embassy_futures::select::select(
-                                wm.setup_station(&ssid, &password),
-                                wait_for_cancel_button(&board.button),
-                            )
-                            .await
+                            if let Some((ssid, password)) =
+                                pala_one::settings::load_wifi_credentials(&fs)
                             {
-                                embassy_futures::select::Either::First(Ok(())) => {}
-                                embassy_futures::select::Either::First(Err(())) => {
-                                    wm.setup_ap(Some(&mut uart));
-                                    upload_screen.is_ap = true;
-                                }
-                                embassy_futures::select::Either::Second(()) => {
-                                    cancelled = true;
-                                }
-                            }
-                        } else {
-                            wm.setup_ap(Some(&mut uart));
-                        }
+                                upload_screen.is_ap = false;
+                                upload_screen.ssid = Some(ssid.clone());
+                                upload_screen.ip = None;
 
-                        if cancelled {
-                            drop(wm);
-                            while board.button.is_low() {
-                                embassy_time::Timer::after(embassy_time::Duration::from_millis(10))
-                                    .await;
+                                // Draw the connecting screen first so the user gets immediate feedback
+                                upload_screen
+                                    .draw(&mut board.display, &mut fs, &global_settings)
+                                    .unwrap();
+                                last_battery = read_battery_status(
+                                    &mut adc,
+                                    &mut battery_pin,
+                                    &mut board.battery_ctrl,
+                                    &mut battery_monitor,
+                                );
+                                last_battery_read_us = rtc.current_time_us();
+                                let mut status_bar = pala_one::ui::statusbar::StatusBar {
+                                    title: "Web Upload",
+                                    battery: last_battery,
+                                    dark_mode: global_settings.dark_mode,
+                                };
+                                status_bar.draw(&mut board.display).unwrap();
+                                let _ = board.display.refresh();
+
+                                match embassy_futures::select::select(
+                                    wm.setup_station(&ssid, &password),
+                                    wait_for_cancel_button(&board.button),
+                                )
+                                .await
+                                {
+                                    embassy_futures::select::Either::First(Ok(())) => {}
+                                    embassy_futures::select::Either::First(Err(())) => {
+                                        wm.setup_ap(Some(&mut uart));
+                                        upload_screen.is_ap = true;
+                                    }
+                                    embassy_futures::select::Either::Second(()) => {
+                                        cancelled = true;
+                                    }
+                                }
+                            } else {
+                                wm.setup_ap(Some(&mut uart));
                             }
-                            button_state = ButtonState::new();
-                            ActiveScreen::Library(LibraryScreen::new())
+
+                            last_activity_us = rtc.current_time_us();
+                            if cancelled {
+                                drop(wm);
+                                ignore_until_release = board.button.is_low();
+                                button_state = ButtonState::new();
+                                ActiveScreen::Library(LibraryScreen::new())
+                            } else {
+                                web_manager = Some(wm);
+                                ActiveScreen::Upload(upload_screen)
+                            }
                         } else {
-                            web_manager = Some(wm);
-                            ActiveScreen::Upload(upload_screen)
+                            ActiveScreen::Library(LibraryScreen::new())
                         }
                     }
                     ScreenType::Settings => ActiveScreen::Settings(
@@ -740,6 +741,7 @@ async fn main(_spawner: Spawner) -> ! {
         } else if web_manager.is_some() {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(2)).await;
         } else if !needs_redraw && button_state.is_idle() && !board.button.is_low() {
+            button_state.reset_idle_timers();
             let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
             let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
             let ext1 = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(

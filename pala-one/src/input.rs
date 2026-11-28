@@ -55,6 +55,15 @@ impl ButtonState {
         !self.is_pressed && self.click_count == 0
     }
 
+    /// Clear idle edge/release timestamps before light sleep (`SYSTIMER` pauses during light sleep).
+    pub fn reset_idle_timers(&mut self) {
+        if self.is_idle() {
+            self.last_edge_time = None;
+            self.last_release_time = None;
+            self.first_release_time = None;
+        }
+    }
+
     /// Update the button state and return any generated event.
     /// `current_level` should be `true` if the button is physically pressed (e.g., LOW for pull-up).
     pub fn update(&mut self, current_level: bool) -> ButtonEvent {
@@ -127,6 +136,7 @@ impl ButtonState {
                 };
                 self.click_count = 0;
                 self.first_release_time = None;
+                self.last_release_time = None;
             }
         }
 
