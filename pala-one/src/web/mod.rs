@@ -145,6 +145,15 @@ impl ImprovParser {
     }
 }
 
+fn uart_write_all(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, mut data: &[u8]) {
+    while !data.is_empty() {
+        match uart.write(data) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => data = &data[n..],
+        }
+    }
+}
+
 fn send_improv_byte(
     uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>,
     packet_type: u8,
@@ -162,7 +171,7 @@ fn send_improv_byte(
         checksum = checksum.wrapping_add(b);
     }
     data[10] = checksum;
-    let _ = uart.write(&data);
+    uart_write_all(uart, &data);
 }
 
 fn send_state(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, state: ImprovState) {
@@ -176,41 +185,44 @@ fn send_error(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, error: Impr
 fn build_rpc_payload(cmd: u8, items: &[&str]) -> alloc::vec::Vec<u8> {
     let mut payload = alloc::vec::Vec::new();
     payload.push(cmd);
-    payload.push(0); 
-    
+    payload.push(0);
+
     let mut total_len = 0u8;
     for item in items {
         let bytes = item.as_bytes();
-        let len = bytes.len() as u8;
+        let len = bytes.len().min(255) as u8;
+        if usize::from(total_len) + 1 + usize::from(len) > 240 {
+            break;
+        }
         payload.push(len);
-        payload.extend_from_slice(bytes);
-        total_len += len + 1;
+        payload.extend_from_slice(&bytes[..usize::from(len)]);
+        total_len = total_len.saturating_add(len).saturating_add(1);
     }
-    
+
     payload[1] = total_len;
     payload
 }
 
 fn send_rpc_response(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, cmd: u8, items: &[&str]) {
     let payload = build_rpc_payload(cmd, items);
-    
+
     let mut header = [0u8; 9];
     header[0..6].copy_from_slice(b"IMPROV");
     header[6] = 1;
     header[7] = TYPE_RPC_RESPONSE;
     header[8] = payload.len() as u8;
-    
+
     let mut full_packet = alloc::vec::Vec::new();
     full_packet.extend_from_slice(&header);
     full_packet.extend_from_slice(&payload);
-    
+
     let mut checksum = 0u8;
     for &b in &full_packet {
         checksum = checksum.wrapping_add(b);
     }
     full_packet.push(checksum);
-    
-    let _ = uart.write(&full_packet);
+
+    uart_write_all(uart, &full_packet);
 }
 
 fn parse_wifi_settings(data: &[u8]) -> Option<(alloc::string::String, alloc::string::String)> {

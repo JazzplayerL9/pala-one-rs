@@ -965,6 +965,8 @@
         let searchBookName = null;
         let searchBookText = '';
         let searchBookByteLen = 0;
+        let searchReqId = 0;
+        let searchAbortCtrl = null;
 
         searchQuery.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
@@ -974,6 +976,11 @@
         });
 
         async function openSearch(filename) {
+            const reqId = ++searchReqId;
+            if (searchAbortCtrl) {
+                searchAbortCtrl.abort();
+                searchAbortCtrl = null;
+            }
             searchPanel.style.display = 'block';
             searchBookTitle.textContent = 'Find in "' + filename + '"';
             searchResults.innerHTML = '';
@@ -984,17 +991,24 @@
                 searchStatus.textContent = 'Loading book text from Pala One...';
                 searchBookText = '';
                 searchBookByteLen = 0;
+                const ctrl = new AbortController();
+                searchAbortCtrl = ctrl;
                 try {
-                    const res = await fetch('/book-text?file=' + encodeURIComponent(filename));
+                    const res = await fetch('/book-text?file=' + encodeURIComponent(filename), { signal: ctrl.signal });
                     if (!res.ok) throw new Error(await res.text() || 'Failed to load book');
                     const buf = new Uint8Array(await res.arrayBuffer());
+                    if (reqId !== searchReqId) return;
                     searchBookByteLen = buf.length;
                     searchBookText = new TextDecoder('utf-8', { fatal: false }).decode(buf);
                     searchBookName = filename;
                     searchStatus.textContent = `Loaded (${Math.round(buf.length / 1024)} KB). Type a phrase and press Search.`;
                 } catch (err) {
+                    if (err && err.name === 'AbortError') return;
+                    if (reqId !== searchReqId) return;
                     searchStatus.textContent = 'Error: ' + (err.message || err);
                     return;
+                } finally {
+                    if (searchAbortCtrl === ctrl) searchAbortCtrl = null;
                 }
             } else {
                 searchStatus.textContent = 'Ready. Type a phrase and press Search.';
@@ -1003,6 +1017,11 @@
         }
 
         function closeSearch() {
+            if (searchAbortCtrl) {
+                searchAbortCtrl.abort();
+                searchAbortCtrl = null;
+            }
+            searchReqId++;
             searchPanel.style.display = 'none';
         }
 
@@ -1031,9 +1050,14 @@
                 ? 'Showing first 40 matches (click any result to jump):'
                 : `Found ${matches.length} match${matches.length === 1 ? '' : 'es'} (click any result to jump):`;
 
+            // Incremental O(N) UTF-8 byte offset calculation across sorted match indices
             const enc = new TextEncoder();
+            let prevPos = 0;
+            let accBytes = 0;
             for (const pos of matches) {
-                const byteOffset = enc.encode(searchBookText.slice(0, pos)).length;
+                accBytes += enc.encode(searchBookText.slice(prevPos, pos)).length;
+                prevPos = pos;
+                const byteOffset = accBytes;
                 const pct = searchBookByteLen > 0 ? Math.min(100, Math.round((byteOffset * 100) / searchBookByteLen)) : 0;
                 const sStart = Math.max(0, pos - 35);
                 const sEnd = Math.min(searchBookText.length, pos + q.length + 55);

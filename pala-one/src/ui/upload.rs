@@ -65,7 +65,8 @@ impl Screen for UploadScreen {
             let ssid = self.ssid.as_deref().unwrap_or("Unknown");
             let mut ssid_msg = alloc::string::String::new();
             let _ = core::fmt::write(&mut ssid_msg, format_args!("Network: {ssid}"));
-            Text::new(&ssid_msg, Point::new(10, 56), body_style.clone()).draw(display)?;
+            let ssid_fit = crate::ui::fonts::truncate_menu_label(&ssid_msg, 236);
+            Text::new(&ssid_fit, Point::new(10, 56), body_style.clone()).draw(display)?;
             if let Some(ip) = &self.ip {
                 let mut ip_msg = alloc::string::String::new();
                 let _ = core::fmt::write(&mut ip_msg, format_args!("Open http://{ip}/"));

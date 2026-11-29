@@ -45,7 +45,14 @@ fn draw_screensaver(
     let mut drawn_custom = false;
     let _ = fs.open_file_and_then(littlefs2::path!("/sleep.bin"), |file| {
         let mut buf = alloc::vec![0u8; 3904];
-        if file.read(&mut buf).unwrap_or(0) == 3904 {
+        let mut total = 0;
+        while total < buf.len() {
+            match file.read(&mut buf[total..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total += n,
+            }
+        }
+        if total == 3904 {
             draw_mono_image(display, &buf);
             drawn_custom = true;
         }

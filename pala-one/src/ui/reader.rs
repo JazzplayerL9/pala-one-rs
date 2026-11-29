@@ -181,6 +181,20 @@ impl ReaderScreen {
     }
 }
 
+fn read_all_into(
+    file: &littlefs2::fs::File<'_, '_, crate::storage::PalaStorage>,
+    buf: &mut [u8],
+) -> usize {
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n,
+        }
+    }
+    total
+}
+
 impl Screen for ReaderScreen {
     fn title(&self) -> &str {
         &self.filename
@@ -213,8 +227,8 @@ impl Screen for ReaderScreen {
             {
                 let _ = fs.open_file_and_then(path, |file| {
                     let mut offset_buf = [0u8; 16];
-                    if let Ok(len) = file.read(&mut offset_buf)
-                        && let Ok(s) = core::str::from_utf8(&offset_buf[..len])
+                    let len = read_all_into(file, &mut offset_buf);
+                    if let Ok(s) = core::str::from_utf8(&offset_buf[..len])
                         && let Ok(offset) = s.trim().parse::<usize>()
                     {
                         self.page_offset = offset;
@@ -228,9 +242,8 @@ impl Screen for ReaderScreen {
             {
                 let _ = fs.open_file_and_then(path, |file| {
                     let mut raw = [0u8; 256];
-                    if let Ok(len) = file.read(&mut raw) {
-                        self.page_history = decode_page_history(&raw[..len]);
-                    }
+                    let len = read_all_into(file, &mut raw);
+                    self.page_history = decode_page_history(&raw[..len]);
                     Ok(())
                 });
             }
@@ -239,10 +252,10 @@ impl Screen for ReaderScreen {
                 && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
             {
                 let _ = fs.open_file_and_then(path, |file| {
-                    let mut raw = alloc::vec![0u8; 1024];
-                    if let Ok(len) = file.read(&mut raw) {
-                        self.bookmarks = decode_bookmarks(&raw[..len]);
-                    }
+                    let cap = file.len().unwrap_or(0).clamp(1, 4096);
+                    let mut raw = alloc::vec![0u8; cap];
+                    let len = read_all_into(file, &mut raw);
+                    self.bookmarks = decode_bookmarks(&raw[..len]);
                     Ok(())
                 });
             }
@@ -260,13 +273,14 @@ impl Screen for ReaderScreen {
                 let offset = self.bookmark_cursor.saturating_sub(4);
                 for (i, bm) in self.bookmarks.iter().enumerate().skip(offset).take(5) {
                     let y = 36 + ((i - offset) as i32 * 18);
+                    let label = crate::ui::fonts::truncate_menu_label(&bm.label, 230);
                     if i == self.bookmark_cursor {
                         let _ =
                             Text::new(">", Point::new(4, y), selected_style.clone()).draw(display);
-                        let _ = Text::new(&bm.label, Point::new(14, y), selected_style.clone())
+                        let _ = Text::new(&label, Point::new(14, y), selected_style.clone())
                             .draw(display);
                     } else {
-                        let _ = Text::new(&bm.label, Point::new(14, y), style.clone()).draw(display);
+                        let _ = Text::new(&label, Point::new(14, y), style.clone()).draw(display);
                     }
                 }
             }
@@ -431,12 +445,14 @@ impl Screen for ReaderScreen {
                         self.menu_open = false;
                     }
                     1 => {
-                        let pct = (self.page_offset * 100)
-                            .checked_div(self.file_size)
-                            .unwrap_or(0);
-                        let label = format!("{}% (byte {})", pct, self.page_offset);
-                        toggle_bookmark(&mut self.bookmarks, self.page_offset, label);
-                        self.save_bookmarks(fs);
+                        if self.file_size > 0 && self.page_offset < self.file_size {
+                            let pct = (self.page_offset * 100)
+                                .checked_div(self.file_size)
+                                .unwrap_or(0);
+                            let label = format!("{}% (byte {})", pct, self.page_offset);
+                            toggle_bookmark(&mut self.bookmarks, self.page_offset, label);
+                            self.save_bookmarks(fs);
+                        }
                         self.menu_open = false;
                     }
                     2 => {

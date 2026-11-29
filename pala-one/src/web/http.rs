@@ -205,13 +205,17 @@ fn set_book_progress(
     let logical_size = stream.logical_size();
 
     let (raw_offset, snap_word) = if let Some(off) = target_byte_offset {
-        (off.min(logical_size), false)
+        (off.min(logical_size.saturating_sub(1)), false)
     } else if let Some(pct) = target_pct {
         let clamped_pct = pct.min(100);
-        (
-            ((logical_size as u64 * clamped_pct as u64) / 100) as usize,
-            clamped_pct > 0 && clamped_pct < 100,
-        )
+        if clamped_pct == 100 {
+            (logical_size.saturating_sub(256), logical_size > 256)
+        } else {
+            (
+                ((logical_size as u64 * clamped_pct as u64) / 100) as usize,
+                clamped_pct > 0,
+            )
+        }
     } else {
         return false;
     };
@@ -306,10 +310,16 @@ fn export_bookmarks_text(
     let mut marks = Vec::new();
     if let Some(path) = build_meta_path(filename, b"bm", &mut bm_buf) {
         let _ = fs.open_file_and_then(path, |file| {
-            let mut raw = alloc::vec![0u8; 1024];
-            if let Ok(len) = file.read(&mut raw) {
-                marks = decode_bookmarks(&raw[..len]);
+            let cap = file.len().unwrap_or(0).clamp(1, 4096);
+            let mut raw = alloc::vec![0u8; cap];
+            let mut total = 0;
+            while total < raw.len() {
+                match file.read(&mut raw[total..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => total += n,
+                }
             }
+            marks = decode_bookmarks(&raw[..total]);
             Ok(())
         });
     }
