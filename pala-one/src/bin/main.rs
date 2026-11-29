@@ -101,52 +101,6 @@ fn draw_lock_badge(display: &mut HeltecDisplay) {
         .draw(display);
 }
 
-fn save_wake_book(
-    fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
-    screen: &ActiveScreen,
-) {
-    use littlefs2::io::Write as _;
-    if let ActiveScreen::Reader(reader) = screen {
-        let name = reader.filename().as_bytes();
-        let _ = fs.open_file_with_options_and_then(
-            |opts| opts.write(true).create(true).truncate(true),
-            littlefs2::path!("/.wake_book"),
-            |file| {
-                file.write_all(name)?;
-                Ok(())
-            },
-        );
-    } else {
-        let _ = fs.remove(littlefs2::path!("/.wake_book"));
-    }
-}
-
-fn take_wake_book(
-    fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
-) -> Option<alloc::string::String> {
-    let mut name = None;
-    let _ = fs.open_file_and_then(littlefs2::path!("/.wake_book"), |file| {
-        let mut buf = [0u8; 64];
-        let mut len = 0;
-        while len < buf.len() {
-            match file.read(&mut buf[len..]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => len += n,
-            }
-        }
-        if len > 0
-            && let Ok(s) = core::str::from_utf8(&buf[..len])
-        {
-            name = Some(alloc::string::String::from(s));
-        }
-        Ok(())
-    });
-    if name.is_some() {
-        let _ = fs.remove(littlefs2::path!("/.wake_book"));
-    }
-    name
-}
-
 fn should_draw_status_bar(
     screen: &ActiveScreen,
     settings: &pala_one::settings::DeviceSettings,
@@ -477,7 +431,7 @@ async fn main(_spawner: Spawner) -> ! {
     let mut ignore_until_release = board.button.is_low();
     button_state = ButtonState::new();
 
-    let mut current_screen = if let Some(book) = take_wake_book(&mut fs) {
+    let mut current_screen = if let Some(book) = pala_one::settings::load_wake_book(&fs) {
         ActiveScreen::Reader(ReaderScreen::new(book))
     } else {
         ActiveScreen::Library(LibraryScreen::new())
@@ -529,7 +483,6 @@ async fn main(_spawner: Spawner) -> ! {
                 flush_pending_settings(&current_screen, &mut global_settings, &fs);
                 global_settings.is_locked = true;
                 pala_one::settings::save_settings(&global_settings, &fs);
-                save_wake_book(&mut fs, &current_screen);
                 drop(web_manager.take());
                 info!("Screen locked -> entering deep sleep");
                 let keep_page = matches!(
@@ -588,10 +541,16 @@ async fn main(_spawner: Spawner) -> ! {
                     web_manager = None;
                 }
 
+                // Clear active wake-book marker when intentionally exiting the reader
+                if let ActiveScreen::Reader(_) = current_screen {
+                    pala_one::settings::clear_wake_book(&fs);
+                }
+
                 current_screen = match screen_type {
                     ScreenType::Library => ActiveScreen::Library(LibraryScreen::new()),
                     ScreenType::BookList => ActiveScreen::BookList(BookListScreen::new()),
                     ScreenType::Reader(path) => {
+                        pala_one::settings::save_wake_book(&fs, &path);
                         force_full_refresh = true;
                         ActiveScreen::Reader(ReaderScreen::new(path))
                     }
@@ -712,8 +671,8 @@ async fn main(_spawner: Spawner) -> ! {
 
             let draw_bar = should_draw_status_bar(&current_screen, &global_settings);
             let now_us = rtc.current_time_us();
-            // Cache battery reading for 60s to avoid ~40ms blocking ADC delay on every page turn
-            if draw_bar && now_us.saturating_sub(last_battery_read_us) >= 60_000_000 {
+            // Cache battery reading for 30s to avoid ~40ms blocking ADC delay on every page turn
+            if draw_bar && now_us.saturating_sub(last_battery_read_us) >= 30_000_000 {
                 last_battery = read_battery_status(
                     &mut adc,
                     &mut battery_pin,
@@ -785,7 +744,6 @@ async fn main(_spawner: Spawner) -> ! {
             let timeout_us = u64::from(sleep_minutes) * 60 * 1_000_000;
             if rtc.current_time_us().saturating_sub(last_activity_us) > timeout_us {
                 flush_pending_settings(&current_screen, &mut global_settings, &fs);
-                save_wake_book(&mut fs, &current_screen);
                 drop(web_manager.take());
                 let keep_page = matches!(
                     &current_screen,

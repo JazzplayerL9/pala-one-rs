@@ -108,9 +108,12 @@ pub fn save_last_book(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
     );
 }
 
-fn read_last_book_raw(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
+fn read_book_marker_raw(
+    fs: &Filesystem<'_, PalaStorage>,
+    marker_path: &littlefs2::path::Path,
+) -> Option<alloc::string::String> {
     let mut name = None;
-    let _ = fs.open_file_and_then(littlefs2::path!("/.last_book"), |file| {
+    let _ = fs.open_file_and_then(marker_path, |file| {
         let mut buf = [0u8; 64];
         let len = read_all_file(file, &mut buf);
         if len > 0
@@ -126,30 +129,59 @@ fn read_last_book_raw(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string:
     name
 }
 
-#[must_use]
-pub fn load_last_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
-    // Verify the book file still exists on disk before showing "Continue"
-    let book = read_last_book_raw(fs)?;
+fn book_exists(fs: &Filesystem<'_, PalaStorage>, book: &str) -> bool {
     let mut path_buf = [0u8; 64];
     path_buf[0] = b'/';
     let bytes = book.as_bytes();
     if bytes.len() > 62 {
-        return None;
+        return false;
     }
     path_buf[1..=bytes.len()].copy_from_slice(bytes);
     path_buf[1 + bytes.len()] = 0;
-    let path_str = core::str::from_utf8(&path_buf[..=(1 + bytes.len())]).ok()?;
-    let path = littlefs2::path::Path::from_str_with_nul(path_str).ok()?;
-    if fs.metadata(path).is_ok() {
+    core::str::from_utf8(&path_buf[..=(1 + bytes.len())])
+        .ok()
+        .and_then(|s| littlefs2::path::Path::from_str_with_nul(s).ok())
+        .is_some_and(|path| fs.metadata(path).is_ok())
+}
+
+#[must_use]
+pub fn load_last_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
+    let book = read_book_marker_raw(fs, littlefs2::path!("/.last_book"))?;
+    book_exists(fs, &book).then_some(book)
+}
+
+pub fn save_wake_book(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
+    let _ = fs.open_file_with_options_and_then(
+        |o| o.write(true).create(true).truncate(true),
+        littlefs2::path!("/.wake_book"),
+        |file| {
+            file.write_all(filename.as_bytes())?;
+            Ok(())
+        },
+    );
+}
+
+pub fn clear_wake_book(fs: &Filesystem<'_, PalaStorage>) {
+    let _ = fs.remove(littlefs2::path!("/.wake_book"));
+}
+
+#[must_use]
+pub fn load_wake_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
+    let book = read_book_marker_raw(fs, littlefs2::path!("/.wake_book"))?;
+    if book_exists(fs, &book) {
         Some(book)
     } else {
+        clear_wake_book(fs);
         None
     }
 }
 
 pub fn clear_last_book_if_matches(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
-    if read_last_book_raw(fs).as_deref() == Some(filename) {
+    if read_book_marker_raw(fs, littlefs2::path!("/.last_book")).as_deref() == Some(filename) {
         let _ = fs.remove(littlefs2::path!("/.last_book"));
+    }
+    if read_book_marker_raw(fs, littlefs2::path!("/.wake_book")).as_deref() == Some(filename) {
+        clear_wake_book(fs);
     }
 }
 

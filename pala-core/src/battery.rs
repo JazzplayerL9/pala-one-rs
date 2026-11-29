@@ -3,8 +3,15 @@
 //!
 //! Curve and thresholds adapted from `pala-one-firmware/Pala_One_2_1/src/hal/battery.cpp`.
 
-/// Voltage threshold (in mV) above which USB/charger power is considered active.
-pub const CHARGING_VOLTAGE_MV: u32 = 4090;
+/// Static voltage threshold (in mV) above a rested unplugged `LiPo` (4.20 V max),
+/// indicating active USB/charger float voltage.
+pub const CHARGING_VOLTAGE_MV: u32 = 4230;
+/// Hysteresis release threshold (in mV) below which static high-voltage charging clears.
+const CHARGING_RELEASE_MV: u32 = 4205;
+/// Sudden upward voltage jump (in mV) indicating USB was plugged in mid-session.
+const PLUG_JUMP_MV: u32 = 40;
+/// Sudden downward voltage drop (in mV) indicating USB was unplugged.
+const UNPLUG_DROP_MV: u32 = 35;
 
 /// 20-point single-cell `LiPo` OCV table (millivolts -> percentage), descending by voltage.
 const OCV_LUT: &[(u32, u8)] = &[
@@ -84,13 +91,22 @@ impl Default for BatteryStatus {
     }
 }
 
-/// Stateful EMA + hysteresis battery monitor matching `pala-one-firmware` behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChargeState {
+    Discharging,
+    HighVoltage,
+    PlugJump,
+}
+
+/// Stateful EMA + hysteresis battery monitor with strict charging detection.
 #[derive(Clone, Copy, Debug)]
 pub struct BatteryMonitor {
     filtered_mv: u32,
+    prev_raw_mv: u32,
+    peak_charge_mv: u32,
     pct_shown: u8,
     initialized: bool,
-    charging: bool,
+    charge_state: ChargeState,
     low: bool,
 }
 
@@ -105,9 +121,11 @@ impl BatteryMonitor {
     pub const fn new() -> Self {
         Self {
             filtered_mv: 0,
+            prev_raw_mv: 0,
+            peak_charge_mv: 0,
             pct_shown: 100,
             initialized: false,
-            charging: false,
+            charge_state: ChargeState::Discharging,
             low: false,
         }
     }
@@ -115,12 +133,42 @@ impl BatteryMonitor {
     /// Update monitor with a newly sampled battery voltage in millivolts
     /// (already multiplied by the 2:1 board divider).
     pub fn update(&mut self, raw_mv: u32) -> BatteryStatus {
-        self.charging = raw_mv >= CHARGING_VOLTAGE_MV;
-
-        // Ignore implausible readings (< 2.8V or > 4.5V) once initialized.
-        if !(2800..=4500).contains(&raw_mv) {
+        // Ignore implausible readings (< 2.8V or > 4.6V) once initialized.
+        if !(2800..=4600).contains(&raw_mv) {
             return self.status();
         }
+
+        if raw_mv >= CHARGING_VOLTAGE_MV {
+            self.charge_state = ChargeState::HighVoltage;
+            self.peak_charge_mv = self.peak_charge_mv.max(raw_mv);
+        } else if self.initialized {
+            match self.charge_state {
+                ChargeState::PlugJump => {
+                    self.peak_charge_mv = self.peak_charge_mv.max(raw_mv);
+                    if raw_mv.saturating_add(UNPLUG_DROP_MV) <= self.prev_raw_mv
+                        || raw_mv.saturating_add(UNPLUG_DROP_MV + 10) <= self.peak_charge_mv
+                    {
+                        self.charge_state = ChargeState::Discharging;
+                        self.peak_charge_mv = 0;
+                    }
+                }
+                ChargeState::HighVoltage => {
+                    if raw_mv < CHARGING_RELEASE_MV {
+                        self.charge_state = ChargeState::Discharging;
+                        self.peak_charge_mv = 0;
+                    }
+                }
+                ChargeState::Discharging => {
+                    if raw_mv >= self.prev_raw_mv.saturating_add(PLUG_JUMP_MV) {
+                        self.charge_state = ChargeState::PlugJump;
+                        self.peak_charge_mv = raw_mv;
+                    }
+                }
+            }
+        } else {
+            self.charge_state = ChargeState::Discharging;
+        }
+        self.prev_raw_mv = raw_mv;
 
         let clamped_raw = raw_mv.clamp(3000, 4250);
         if self.initialized {
@@ -152,7 +200,7 @@ impl BatteryMonitor {
         BatteryStatus {
             percent: self.pct_shown,
             voltage_mv: self.filtered_mv,
-            charging: self.charging,
+            charging: !matches!(self.charge_state, ChargeState::Discharging),
             low: self.low,
         }
     }
@@ -181,12 +229,33 @@ mod tests {
     #[test]
     fn monitor_tracks_charging_and_low_hysteresis() {
         let mut mon = BatteryMonitor::new();
-        let s = mon.update(3680); // ~5%
+        let s = mon.update(3680); // ~5%, unplugged
         assert!(s.low);
         assert!(!s.charging);
         assert!(s.percent <= 8);
 
-        let s2 = mon.update(4180); // USB plugged in
+        // Plugged in mid-session: sharp upward jump triggers charging
+        let s2 = mon.update(3820);
         assert!(s2.charging);
+
+        // Unplugged mid-session: sharp drop clears charging immediately
+        let s3 = mon.update(3750);
+        assert!(!s3.charging);
+    }
+
+    #[test]
+    fn freshly_charged_unplugged_battery_does_not_show_charging() {
+        let mut mon = BatteryMonitor::new();
+        let s = mon.update(4180); // 98% unplugged LiPo
+        assert!(!s.charging);
+        assert!(s.percent >= 95);
+
+        // Active USB float voltage (> 4.23V) shows charging
+        let s2 = mon.update(4240);
+        assert!(s2.charging);
+
+        // Unplugging drops back to 4.18V -> clears charging
+        let s3 = mon.update(4180);
+        assert!(!s3.charging);
     }
 }
