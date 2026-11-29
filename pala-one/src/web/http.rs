@@ -182,7 +182,13 @@ fn read_book_offset(fs: &Filesystem<'_, crate::storage::PalaStorage>, filename: 
     let mut offset = 0;
     let _ = fs.open_file_and_then(path, |file| {
         let mut raw = [0u8; 16];
-        let len = file.read(&mut raw).unwrap_or(0);
+        let mut len = 0;
+        while len < raw.len() {
+            match file.read(&mut raw[len..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => len += n,
+            }
+        }
         if let Ok(s) = core::str::from_utf8(&raw[..len])
             && let Ok(val) = s.trim().parse::<usize>()
         {

@@ -3,17 +3,22 @@ use littlefs2::io::Write as _;
 use crate::storage::PalaStorage;
 pub use pala_core::settings_codec::DeviceSettings;
 
+fn read_all_file(file: &littlefs2::fs::File<'_, '_, PalaStorage>, buf: &mut [u8]) -> usize {
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n,
+        }
+    }
+    total
+}
+
 pub fn load_settings(fs: &Filesystem<'_, PalaStorage>) -> DeviceSettings {
     let mut settings = DeviceSettings::default();
     let _ = fs.open_file_and_then(littlefs2::path!(".settings"), |file| {
         let mut buf = [0u8; DeviceSettings::SERIALIZED_LEN];
-        let mut n = 0;
-        while n < buf.len() {
-            match file.read(&mut buf[n..]) {
-                Ok(0) | Err(_) => break,
-                Ok(got) => n += got,
-            }
-        }
+        let n = read_all_file(file, &mut buf);
         if n >= 4 {
             settings = DeviceSettings::from_bytes(&buf[..n]);
         }
@@ -42,7 +47,7 @@ pub fn load_wifi_credentials(
 
     let ssid_ok = fs.open_file_and_then(littlefs2::path!(".wifi_ssid"), |file| {
         let mut buf = [0u8; 128];
-        let bytes_read = file.read(&mut buf).unwrap_or(0);
+        let bytes_read = read_all_file(file, &mut buf);
         if bytes_read > 0
             && let Ok(s) = alloc::string::String::from_utf8(buf[..bytes_read].to_vec()) {
                 ssid = s;
@@ -53,7 +58,7 @@ pub fn load_wifi_credentials(
 
     let _ = fs.open_file_and_then(littlefs2::path!(".wifi_pass"), |file| {
         let mut buf = [0u8; 128];
-        let bytes_read = file.read(&mut buf).unwrap_or(0);
+        let bytes_read = read_all_file(file, &mut buf);
         if bytes_read > 0
             && let Ok(s) = alloc::string::String::from_utf8(buf[..bytes_read].to_vec()) {
                 password = s;
@@ -103,12 +108,11 @@ pub fn save_last_book(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
     );
 }
 
-#[must_use]
-pub fn load_last_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
+fn read_last_book_raw(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
     let mut name = None;
     let _ = fs.open_file_and_then(littlefs2::path!("/.last_book"), |file| {
         let mut buf = [0u8; 64];
-        let len = file.read(&mut buf).unwrap_or(0);
+        let len = read_all_file(file, &mut buf);
         if len > 0
             && let Ok(s) = core::str::from_utf8(&buf[..len])
         {
@@ -119,9 +123,13 @@ pub fn load_last_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string:
         }
         Ok(())
     });
+    name
+}
 
+#[must_use]
+pub fn load_last_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
     // Verify the book file still exists on disk before showing "Continue"
-    let book = name?;
+    let book = read_last_book_raw(fs)?;
     let mut path_buf = [0u8; 64];
     path_buf[0] = b'/';
     let bytes = book.as_bytes();
@@ -140,7 +148,7 @@ pub fn load_last_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string:
 }
 
 pub fn clear_last_book_if_matches(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
-    if load_last_book(fs).as_deref() == Some(filename) {
+    if read_last_book_raw(fs).as_deref() == Some(filename) {
         let _ = fs.remove(littlefs2::path!("/.last_book"));
     }
 }

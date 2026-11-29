@@ -237,17 +237,24 @@ pub fn measure_menu_bold_px(text: &str) -> i32 {
 /// Truncate `text` with `"..."` so its rendered width in `helvB12_te` fits within `max_px`.
 #[must_use]
 pub fn truncate_menu_label(text: &str, max_px: i32) -> alloc::string::String {
-    if measure_menu_bold_px(text) <= max_px {
+    let renderer =
+        FontRenderer::new::<u8g2_builtin::u8g2_font_helvB12_te>().with_ignore_unknown_chars(true);
+    let measure = |s: &str| {
+        renderer
+            .get_rendered_dimensions(s, Point::zero(), VerticalPosition::Baseline)
+            .map_or(0, |d| d.advance.x)
+    };
+    if measure(text) <= max_px {
         return alloc::string::String::from(text);
     }
-    let ellipsis_px = measure_menu_bold_px("...");
+    let ellipsis_px = measure("...");
     let budget = (max_px - ellipsis_px).max(0);
     let mut out = alloc::string::String::new();
     let mut cur_px = 0;
     let mut ch_buf = [0u8; 4];
     for ch in text.chars() {
         let s = ch.encode_utf8(&mut ch_buf);
-        let cw = measure_menu_bold_px(s);
+        let cw = measure(s);
         if cur_px + cw > budget {
             break;
         }

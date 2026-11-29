@@ -556,6 +556,7 @@
                         progressStatus.textContent = 'Converting EPUB...';
                         targetFile = await convertEpubToTxt(file);
                     }
+                    let statusLabel = 'Uploading...';
                     if (wantPbt) {
                         const rawBytes = new Uint8Array(await targetFile.arrayBuffer());
                         if (rawBytes.length > 0 && rawBytes.length <= 2097152) {
@@ -563,13 +564,13 @@
                             const baseName = targetFile.name.replace(/\.(txt|epub)$/i, '');
                             const pbtFile = await packToPbt(rawBytes, baseName);
                             const ratio = Math.round((pbtFile.size / Math.max(1, rawBytes.length)) * 100);
-                            progressStatus.textContent = `Uploading .pbt (${ratio}% of original)...`;
+                            statusLabel = `Uploading .pbt (${ratio}% of original)...`;
                             targetFile = pbtFile;
                         } else if (rawBytes.length > 2097152) {
-                            progressStatus.textContent = 'Book > 2 MB, uploading as plain .txt...';
+                            statusLabel = 'Book > 2 MB, uploading as plain .txt...';
                         }
                     }
-                    uploadFile(ensureSafeUploadName(targetFile));
+                    uploadFile(ensureSafeUploadName(targetFile), false, statusLabel);
                 } catch (err) {
                     progressStatus.textContent = 'Error: ' + (err.message || err);
                     progressBar.style.background = '#ef4444';
@@ -708,7 +709,7 @@
             return new File([chapters.join('\n\n')], baseName + '.txt', { type: 'text/plain' });
         }
 
-        function uploadFile(file, overwrite = false) {
+        function uploadFile(file, overwrite = false, initialStatus = 'Uploading...') {
             if (uploadResetTimer) {
                 clearTimeout(uploadResetTimer);
                 uploadResetTimer = null;
@@ -718,9 +719,7 @@
             progressBar.style.width = '0%';
             progressBar.style.background = '';
             progressPercent.textContent = '0%';
-            if (!progressStatus.textContent || progressStatus.textContent.startsWith('Error')) {
-                progressStatus.textContent = 'Uploading...';
-            }
+            progressStatus.textContent = initialStatus;
 
             const xhr = new XMLHttpRequest();
 
@@ -782,7 +781,8 @@
                 .then(async res => {
                     if (res.ok) window.location.reload();
                     else alert(await res.text() || 'Failed to update progress.');
-                });
+                })
+                .catch(() => alert('Network error while updating progress.'));
         }
 
         function downloadBook(filename) {
@@ -799,7 +799,8 @@
                     .then(res => {
                         if(res.ok) window.location.reload();
                         else alert("Failed to delete.");
-                    });
+                    })
+                    .catch(() => alert('Network error while deleting file.'));
             }
         }
 
@@ -820,7 +821,8 @@
                     } else {
                         alert(msg || 'Failed to save Wi-Fi.');
                     }
-                });
+                })
+                .catch(() => alert('Network error while saving Wi-Fi.'));
         }
 
         // --- Lock Screen / Screensaver Utility (250x122 1-bit XBM -> sleep.bin) ---
@@ -1082,7 +1084,8 @@
                     } else {
                         alert(await res.text() || 'Failed to jump.');
                     }
-                });
+                })
+                .catch(() => alert('Network error while jumping.'));
         }
 
         function uploadScreensaver() {
@@ -1122,7 +1125,8 @@
                         } else {
                             alert('Failed to reset lock screen.');
                         }
-                    });
+                    })
+                    .catch(() => alert('Network error while resetting lock screen.'));
             }
         }
     </script>

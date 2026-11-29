@@ -15,15 +15,17 @@ pub const PBT_RAW_FLAG: u32 = 1 << 31;
 /// Returns `true` if `name` ends with `.pbt` (ASCII case-insensitive).
 #[must_use]
 pub fn is_pbt_filename(name: &str) -> bool {
-    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".pbt")
+    let b = name.as_bytes();
+    b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".pbt")
 }
 
 /// Returns `true` if `name` is a supported book (`.txt` or `.pbt`, ASCII case-insensitive).
 #[must_use]
 pub fn is_book_filename(name: &str) -> bool {
-    name.len() > 4
-        && (name[name.len() - 4..].eq_ignore_ascii_case(".txt")
-            || name[name.len() - 4..].eq_ignore_ascii_case(".pbt"))
+    let b = name.as_bytes();
+    b.len() > 4
+        && (b[b.len() - 4..].eq_ignore_ascii_case(b".txt")
+            || b[b.len() - 4..].eq_ignore_ascii_case(b".pbt"))
 }
 
 /// Standard IEEE 802.3 CRC-32 (reflected polynomial `0xEDB88320`).
@@ -300,5 +302,9 @@ mod tests {
         assert!(!is_pbt_filename("novel.txt"));
         assert!(!is_book_filename(".txt"));
         assert!(!is_book_filename("sleep.bin"));
+        // Multi-byte UTF-8 where len - 4 is mid-character must not panic
+        assert!(!is_pbt_filename("日本"));
+        assert!(!is_book_filename("日本"));
+        assert!(is_pbt_filename("日本.pbt"));
     }
 }

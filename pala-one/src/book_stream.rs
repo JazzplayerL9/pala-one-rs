@@ -34,7 +34,7 @@ pub fn logical_book_size(filename: &str, fs: &mut Filesystem<'_, PalaStorage>) -
     let _ = fs.open_file_and_then(path, |file| {
         if is_pbt_filename(filename) {
             let mut prefix = [0u8; 16];
-            if file.read(&mut prefix).unwrap_or(0) == 16
+            if read_exact_file(file, &mut prefix) == 16
                 && let Ok((decoded_size, _, _)) = PbtHeader::parse_prefix(&prefix)
             {
                 result = Some(decoded_size as usize);
@@ -56,7 +56,7 @@ pub fn validate_pbt_file(
     let _ = fs.open_file_and_then(path, |file| {
         let physical_size = file.len().unwrap_or(0) as u32;
         let mut prefix = [0u8; 16];
-        if file.read(&mut prefix).unwrap_or(0) != 16 {
+        if read_exact_file(file, &mut prefix) != 16 {
             validation_result = Err(PbtError::Truncated);
             return Ok(());
         }
@@ -145,7 +145,7 @@ impl BookStream {
             let physical_size = file.len().unwrap_or(0);
             if is_pbt_filename(filename) {
                 let mut prefix = [0u8; 16];
-                if file.read(&mut prefix).unwrap_or(0) == 16
+                if read_exact_file(file, &mut prefix) == 16
                     && let Ok((_, _, table_end)) = PbtHeader::parse_prefix(&prefix)
                 {
                     let mut hdr_buf = vec![0u8; table_end as usize];
