@@ -27,15 +27,14 @@ impl DhcpServer {
 
     pub fn process(&mut self, sockets: &mut smoltcp::iface::SocketSet) {
         let socket = sockets.get_mut::<udp::Socket>(self.socket_handle);
-        if !socket.can_recv() {
-            return;
-        }
-
         let mut buf = [0u8; 512];
-        if let Ok((size, _endpoint)) = socket.recv_slice(&mut buf) {
+        while socket.can_recv() {
+            let Ok((size, _endpoint)) = socket.recv_slice(&mut buf) else {
+                break;
+            };
             let req = &buf[..size];
             if req.len() < 240 || req[0] != 1 /* BootRequest */ {
-                return;
+                continue;
             }
 
             // Very raw DHCP packet parsing

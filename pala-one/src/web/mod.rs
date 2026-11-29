@@ -89,7 +89,12 @@ impl ImprovParser {
         };
         
         if !is_valid {
-            self.position = 0;
+            if byte == b'I' {
+                self.buffer[0] = b'I';
+                self.position = 1;
+            } else {
+                self.position = 0;
+            }
             return ParseResult::None;
         }
         
@@ -125,12 +130,14 @@ impl ImprovParser {
                 let payload = self.buffer[9..(9 + data_len)].to_vec();
                 self.position = 0;
                 
-                if packet_type == TYPE_RPC
-                    && payload.len() >= 2 {
-                        let cmd = payload[0];
-                        let cmd_data = payload[2..].to_vec();
+                if packet_type == TYPE_RPC && payload.len() >= 2 {
+                    let cmd = payload[0];
+                    let rpc_len = payload[1] as usize;
+                    if payload.len() >= 2 + rpc_len {
+                        let cmd_data = payload[2..2 + rpc_len].to_vec();
                         return ParseResult::RpcCommand { cmd, data: cmd_data };
                     }
+                }
             }
         }
         

@@ -1,4 +1,5 @@
 use littlefs2::fs::Filesystem;
+use littlefs2::io::Write as _;
 use crate::storage::PalaStorage;
 pub use pala_core::settings_codec::DeviceSettings;
 
@@ -6,7 +7,13 @@ pub fn load_settings(fs: &Filesystem<'_, PalaStorage>) -> DeviceSettings {
     let mut settings = DeviceSettings::default();
     let _ = fs.open_file_and_then(littlefs2::path!(".settings"), |file| {
         let mut buf = [0u8; DeviceSettings::SERIALIZED_LEN];
-        let n = file.read(&mut buf).unwrap_or(0);
+        let mut n = 0;
+        while n < buf.len() {
+            match file.read(&mut buf[n..]) {
+                Ok(0) | Err(_) => break,
+                Ok(got) => n += got,
+            }
+        }
         if n >= 4 {
             settings = DeviceSettings::from_bytes(&buf[..n]);
         }
@@ -21,7 +28,7 @@ pub fn save_settings(settings: &DeviceSettings, fs: &Filesystem<'_, PalaStorage>
         littlefs2::path!(".settings"),
         |file| {
             let buf = settings.to_bytes();
-            file.write(&buf)?;
+            file.write_all(&buf)?;
             Ok(())
         },
     );
@@ -71,7 +78,7 @@ pub fn save_wifi_credentials(
         |o| o.read(true).write(true).create(true).truncate(true),
         littlefs2::path!(".wifi_ssid"),
         |file| {
-            file.write(ssid.as_bytes())?;
+            file.write_all(ssid.as_bytes())?;
             Ok(())
         }
     );
@@ -79,7 +86,7 @@ pub fn save_wifi_credentials(
         |o| o.read(true).write(true).create(true).truncate(true),
         littlefs2::path!(".wifi_pass"),
         |file| {
-            file.write(password.as_bytes())?;
+            file.write_all(password.as_bytes())?;
             Ok(())
         }
     );
@@ -90,7 +97,7 @@ pub fn save_last_book(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
         |o| o.write(true).create(true).truncate(true),
         littlefs2::path!("/.last_book"),
         |file| {
-            file.write(filename.as_bytes())?;
+            file.write_all(filename.as_bytes())?;
             Ok(())
         },
     );

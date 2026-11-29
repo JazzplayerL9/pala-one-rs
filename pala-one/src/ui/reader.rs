@@ -11,6 +11,7 @@ use embedded_graphics::{
     text::Text,
 };
 use heltec_wireless_paper::HeltecDisplay;
+use littlefs2::io::Write as _;
 use pala_core::bookmarks::{Bookmark, decode_bookmarks, encode_bookmarks, toggle_bookmark};
 use pala_core::page_history::{decode_page_history, encode_page_history};
 use u8g2_fonts::{U8g2TextStyle, fonts};
@@ -141,7 +142,7 @@ impl ReaderScreen {
                 |opts| opts.write(true).create(true).truncate(true),
                 path,
                 |file| {
-                    file.write(offset_str.as_bytes())?;
+                    file.write_all(offset_str.as_bytes())?;
                     Ok(())
                 },
             );
@@ -155,7 +156,7 @@ impl ReaderScreen {
                 |opts| opts.write(true).create(true).truncate(true),
                 path,
                 |file| {
-                    file.write(&encoded)?;
+                    file.write_all(&encoded)?;
                     Ok(())
                 },
             );
@@ -172,7 +173,7 @@ impl ReaderScreen {
                 |opts| opts.write(true).create(true).truncate(true),
                 path,
                 |file| {
-                    file.write(&encoded)?;
+                    file.write_all(&encoded)?;
                     Ok(())
                 },
             );
@@ -347,10 +348,17 @@ impl Screen for ReaderScreen {
 
         // Draw reading progress indicator according to status_bar_mode
         if self.file_size > 0 {
+            let progress_pos = if self.page_offset == 0 {
+                0
+            } else if self.page_offset + self.current_page_bytes >= self.file_size {
+                self.file_size
+            } else {
+                self.page_offset
+            };
             match settings.status_bar_mode {
                 0 => {
                     let progress_width =
-                        ((self.page_offset as u64 * 250) / (self.file_size as u64)) as u32;
+                        ((progress_pos as u64 * 250) / (self.file_size as u64)) as u32;
                     let progress_width = core::cmp::min(progress_width, 250);
                     let _ = Rectangle::new(Point::new(0, 118), Size::new(progress_width, 4))
                         .into_styled(PrimitiveStyle::with_fill(fg_color))
@@ -363,7 +371,7 @@ impl Screen for ReaderScreen {
                         _ => 16,
                     };
                     let track_w = (250 - margin_x * 2) as u32;
-                    let filled = ((self.page_offset as u64 * u64::from(track_w))
+                    let filled = ((progress_pos as u64 * u64::from(track_w))
                         / (self.file_size as u64)) as u32;
                     let filled = core::cmp::min(filled, track_w);
                     if filled > 0 {
@@ -435,7 +443,10 @@ impl Screen for ReaderScreen {
                         self.bookmark_cursor = 0;
                         self.bookmark_list_open = true;
                     }
-                    _ => return Some(ScreenType::BookList),
+                    _ => {
+                        stats.save(fs);
+                        return Some(ScreenType::BookList);
+                    }
                 },
                 ButtonEvent::TriplePress => {
                     self.menu_open = false;
@@ -452,7 +463,9 @@ impl Screen for ReaderScreen {
                     && self.page_offset + self.current_page_bytes < self.file_size =>
             {
                 stats.pages_read += 1;
-                stats.save(fs);
+                if stats.pages_read.is_multiple_of(10) {
+                    stats.save(fs);
+                }
                 self.push_history(self.page_offset);
                 self.page_offset += self.current_page_bytes;
                 changed = true;

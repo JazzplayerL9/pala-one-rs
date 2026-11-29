@@ -98,13 +98,14 @@ fn save_wake_book(
     fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
     screen: &ActiveScreen,
 ) {
+    use littlefs2::io::Write as _;
     if let ActiveScreen::Reader(reader) = screen {
         let name = reader.filename().as_bytes();
         let _ = fs.open_file_with_options_and_then(
             |opts| opts.write(true).create(true).truncate(true),
             littlefs2::path!("/.wake_book"),
             |file| {
-                file.write(name)?;
+                file.write_all(name)?;
                 Ok(())
             },
         );
@@ -596,9 +597,11 @@ async fn main(_spawner: Spawner) -> ! {
                                 upload_screen.ip = None;
 
                                 // Draw the connecting screen first so the user gets immediate feedback
-                                upload_screen
-                                    .draw(&mut board.display, &mut fs, &global_settings)
-                                    .unwrap();
+                                let _ = upload_screen.draw(
+                                    &mut board.display,
+                                    &mut fs,
+                                    &global_settings,
+                                );
                                 last_battery = read_battery_status(
                                     &mut adc,
                                     &mut battery_pin,
@@ -611,7 +614,7 @@ async fn main(_spawner: Spawner) -> ! {
                                     battery: last_battery,
                                     dark_mode: global_settings.dark_mode,
                                 };
-                                status_bar.draw(&mut board.display).unwrap();
+                                let _ = status_bar.draw(&mut board.display);
                                 let _ = board.display.refresh();
 
                                 match embassy_futures::select::select(
@@ -692,9 +695,7 @@ async fn main(_spawner: Spawner) -> ! {
 
         if needs_redraw && !global_settings.is_locked {
             // Draw into buffer
-            current_screen
-                .draw(&mut board.display, &mut fs, &global_settings)
-                .unwrap();
+            let _ = current_screen.draw(&mut board.display, &mut fs, &global_settings);
 
             let draw_bar = should_draw_status_bar(&current_screen, &global_settings);
             let now_us = rtc.current_time_us();
@@ -716,17 +717,17 @@ async fn main(_spawner: Spawner) -> ! {
                     battery: last_battery,
                     dark_mode: global_settings.dark_mode,
                 };
-                status_bar.draw(&mut board.display).unwrap();
+                let _ = status_bar.draw(&mut board.display);
             }
 
             let cadence_due = global_settings.full_refresh_every > 0
                 && fast_refresh_count >= global_settings.full_refresh_every;
             if force_full_refresh || cadence_due {
-                board.display.refresh().unwrap();
+                let _ = board.display.refresh();
                 force_full_refresh = false;
                 fast_refresh_count = 0;
             } else {
-                board.display.refresh_fast().unwrap();
+                let _ = board.display.refresh_fast();
                 fast_refresh_count = fast_refresh_count.saturating_add(1);
             }
             needs_redraw = false;

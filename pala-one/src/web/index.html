@@ -478,11 +478,8 @@
         }
 
         async function zlibCompress(chunk) {
-            const ds = new CompressionStream('deflate');
-            const w = ds.writable.getWriter();
-            w.write(chunk);
-            w.close();
-            const ab = await new Response(ds.readable).arrayBuffer();
+            const stream = new Blob([chunk]).stream().pipeThrough(new CompressionStream('deflate'));
+            const ab = await new Response(stream).arrayBuffer();
             return new Uint8Array(ab);
         }
 
