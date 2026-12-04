@@ -129,6 +129,23 @@ impl<'d> HeltecDisplay<'d> {
         self.do_refresh(true)
     }
 
+    /// Put the e-ink display controller into hardware deep-sleep mode.
+    pub fn sleep(&mut self, delay: &mut Delay) -> Result<(), DisplayError> {
+        self.wait_until_idle();
+        match self.revision {
+            BoardRevision::V1_2 => {
+                self.send_command(0x10)?;
+                self.send_data(&[0x01])?;
+            }
+            BoardRevision::V1_1 => {
+                self.send_command(0x07)?;
+                self.send_data(&[0xA5])?;
+            }
+        }
+        delay.delay_ms(10);
+        Ok(())
+    }
+
     fn send_frame_data(&mut self) -> Result<(), DisplayError> {
         // Stream 16 columns (256 bytes) at a time instead of allocating a 4000-byte buffer on the stack
         let mut chunk = [0u8; 256];

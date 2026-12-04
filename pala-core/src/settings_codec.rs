@@ -2,7 +2,7 @@
 #[allow(clippy::struct_excessive_bools)]
 pub struct DeviceSettings {
     pub font_size: u8,         // 0=8pt, 1=10pt, 2=12pt, 3=14pt
-    pub sleep_timeout: u8,     // Minutes: 1, 5, 15, 30, 0=Never
+    pub sleep_timeout: u8,     // Minutes: 1, 2, 5, 15, 30, 0=Never
     pub dark_mode: bool,       // true=Black bg, false=White bg
     pub margins: u8,           // 0=Narrow, 1=Normal, 2=Wide
     pub is_locked: bool,       // true=Screen is locked
@@ -20,7 +20,7 @@ impl Default for DeviceSettings {
     fn default() -> Self {
         Self {
             font_size: 1,
-            sleep_timeout: 15,
+            sleep_timeout: 2,
             dark_mode: false,
             margins: 1,
             is_locked: false,

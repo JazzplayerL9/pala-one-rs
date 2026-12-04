@@ -65,11 +65,11 @@ impl SettingsScreen {
                 self.settings.margins = (self.settings.margins + 1) % 3;
             }
             8 => {
-                let timeouts = [1, 5, 15, 30, 0];
+                let timeouts = [1, 2, 5, 15, 30, 0];
                 let current_idx = timeouts
                     .iter()
                     .position(|&x| x == self.settings.sleep_timeout)
-                    .unwrap_or(2);
+                    .unwrap_or(1);
                 self.settings.sleep_timeout = timeouts[(current_idx + 1) % timeouts.len()];
             }
             9 => {

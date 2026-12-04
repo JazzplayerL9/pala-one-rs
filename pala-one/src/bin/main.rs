@@ -145,9 +145,7 @@ async fn wait_for_cancel_button(button: &esp_hal::gpio::Input<'_>) {
 
 #[allow(clippy::large_stack_frames, clippy::too_many_arguments)]
 fn enter_deep_sleep(
-    display: &mut HeltecDisplay,
-    vext: &mut esp_hal::gpio::Output<'_>,
-    lora_rst: &mut esp_hal::gpio::Output<'_>,
+    board: &mut HeltecWirelessPaper<'_>,
     fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
     stats: &pala_one::statistics::Statistics,
     rtc: &mut esp_hal::rtc_cntl::Rtc<'_>,
@@ -159,42 +157,47 @@ fn enter_deep_sleep(
         BatteryStatus,
     )>,
 ) -> ! {
+    use esp_hal::gpio::{RtcPin as _, RtcPinWithResistors as _};
+
     if draw_screen {
         if let Some((screen, settings, battery)) = keep_page {
-            let _ = screen.draw(display, fs, settings);
+            let _ = screen.draw(&mut board.display, fs, settings);
             if should_draw_status_bar(screen, settings) {
                 let mut status_bar = pala_one::ui::statusbar::StatusBar {
                     title: screen.title(),
                     battery,
                     dark_mode: settings.dark_mode,
                 };
-                let _ = status_bar.draw(display);
+                let _ = status_bar.draw(&mut board.display);
             }
             if locked {
-                draw_lock_badge(display);
+                draw_lock_badge(&mut board.display);
             }
         } else {
-            display.clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
-            draw_screensaver(display, fs);
+            board
+                .display
+                .clear_buffer(embedded_graphics::pixelcolor::BinaryColor::Off);
+            draw_screensaver(&mut board.display, fs);
             if locked {
-                draw_lock_badge(display);
+                draw_lock_badge(&mut board.display);
             }
         }
-        let _ = display.refresh();
+        let _ = board.display.refresh();
     }
     stats.save(fs);
 
+    board.prepare_for_sleep();
+
+    // Route GPIO0 to RTC domain and hold internal RTC pull-up so it won't float in deep sleep
     let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
+    wakeup_pin.rtc_set_config(true, true, esp_hal::gpio::RtcFunction::Rtc);
+    wakeup_pin.rtcio_pulldown(false);
+    wakeup_pin.rtcio_pullup(true);
     let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
     let wakeup = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(
         &mut pins,
         esp_hal::rtc_cntl::sleep::WakeupLevel::Low,
     );
-
-    vext.set_high();
-    lora_rst.set_low();
-    display.dc.set_low();
-    display.rst.set_low();
 
     rtc.sleep_deep(&[&wakeup]);
 }
@@ -202,7 +205,7 @@ fn enter_deep_sleep(
 fn read_battery_status<'a, ADC, PIN, CS>(
     adc: &mut Adc<'a, ADC, esp_hal::Blocking>,
     pin: &mut esp_hal::analog::adc::AdcPin<PIN, ADC, CS>,
-    ctrl: &mut esp_hal::gpio::Output<'_>,
+    ctrl: &mut esp_hal::gpio::Flex<'_>,
     monitor: &mut BatteryMonitor,
 ) -> BatteryStatus
 where
@@ -212,6 +215,7 @@ where
 {
     let delay = esp_hal::delay::Delay::new();
     ctrl.set_low();
+    ctrl.set_output_enable(true);
     delay.delay_millis(12);
 
     // Discard 2 warmup samples for settling
@@ -226,7 +230,7 @@ where
         *sample = nb::block!(adc.read_oneshot(pin)).unwrap_or(0);
         delay.delay_millis(2);
     }
-    ctrl.set_high();
+    ctrl.set_output_enable(false);
 
     // Board uses a 2:1 resistor divider on GPIO20
     let batt_mv = trimmed_mean_mv(samples) * 2;
@@ -308,7 +312,7 @@ impl Screen for ActiveScreen {
 )]
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) -> ! {
-    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
+    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::_80MHz);
     let peripherals = esp_hal::init(config);
     // Comment out logger initialization to prevent any log text from printing to UART0.
     // This avoids interleaving/corrupting the binary packets of the Improv Wi-Fi protocol.
@@ -319,10 +323,13 @@ async fn main(_spawner: Spawner) -> ! {
         HeltecWirelessPaper::new(peripherals, heltec_wireless_paper::BoardRevision::V1_2);
 
     // Setup UART0 for manual reading/writing (Improv Wi-Fi Serial provisioning)
-    let mut uart = esp_hal::uart::Uart::new(board.uart0, esp_hal::uart::Config::default())
-        .unwrap()
-        .with_rx(board.rx_pin)
-        .with_tx(board.tx_pin);
+    let mut uart = esp_hal::uart::Uart::new(
+        board.uart0.take().unwrap(),
+        esp_hal::uart::Config::default(),
+    )
+    .unwrap()
+    .with_rx(board.rx_pin.take().unwrap())
+    .with_tx(board.tx_pin.take().unwrap());
     let timg0 =
         esp_hal::timer::timg::TimerGroup::new(unsafe { esp_hal::peripherals::TIMG0::steal() });
     let software_interrupt = esp_hal::interrupt::software::SoftwareInterruptControl::new(unsafe {
@@ -385,8 +392,8 @@ async fn main(_spawner: Spawner) -> ! {
     let mut rtc = esp_hal::rtc_cntl::Rtc::new(lpwr);
 
     // If woken while locked, require a hold to unlock; otherwise return to deep sleep.
-    // HeltecWirelessPaper::new already spent ~500 ms stabilizing Vext, so if the button
-    // is continuously held from boot, only ~350 ms more is needed (~850 ms total).
+    // HeltecWirelessPaper::new spent ~50 ms stabilizing Vext, so if the button
+    // is continuously held from boot, wait ~700 ms more (~750 ms total).
     if global_settings.is_locked {
         let wake_check_start = Instant::now();
         let mut held_from_boot = board.button.is_low();
@@ -395,7 +402,7 @@ async fn main(_spawner: Spawner) -> ! {
             let pressed = board.button.is_low();
             if !pressed {
                 held_from_boot = false;
-            } else if held_from_boot && wake_check_start.elapsed().as_millis() >= 350 {
+            } else if held_from_boot && wake_check_start.elapsed().as_millis() >= 700 {
                 global_settings.is_locked = false;
                 pala_one::settings::save_settings(&global_settings, &fs);
                 unlocked = true;
@@ -412,9 +419,7 @@ async fn main(_spawner: Spawner) -> ! {
         }
         if !unlocked {
             enter_deep_sleep(
-                &mut board.display,
-                &mut board.vext,
-                &mut board.lora_rst,
+                &mut board,
                 &mut fs,
                 &global_stats,
                 &mut rtc,
@@ -483,7 +488,9 @@ async fn main(_spawner: Spawner) -> ! {
                 flush_pending_settings(&current_screen, &mut global_settings, &fs);
                 global_settings.is_locked = true;
                 pala_one::settings::save_settings(&global_settings, &fs);
-                drop(web_manager.take());
+                if web_manager.take().is_some() {
+                    esp_hal::delay::Delay::new().delay_millis(50);
+                }
                 info!("Screen locked -> entering deep sleep");
                 let keep_page = matches!(
                     &current_screen,
@@ -495,9 +502,7 @@ async fn main(_spawner: Spawner) -> ! {
                     None
                 };
                 enter_deep_sleep(
-                    &mut board.display,
-                    &mut board.vext,
-                    &mut board.lora_rst,
+                    &mut board,
                     &mut fs,
                     &global_stats,
                     &mut rtc,
@@ -724,7 +729,12 @@ async fn main(_spawner: Spawner) -> ! {
             let timer = esp_hal::rtc_cntl::sleep::TimerWakeupSource::new(
                 core::time::Duration::from_millis(150),
             );
-            rtc.sleep_light(&[&ext1, &timer]);
+            let mut light_cfg = esp_hal::rtc_cntl::sleep::RtcSleepConfig::default();
+            light_cfg.set_modem_pd_en(true);
+            light_cfg.set_int_8m_pd_en(true);
+            light_cfg.set_bias_sleep_slp(true);
+            light_cfg.set_pd_cur_slp(true);
+            rtc.sleep(&light_cfg, &[&ext1, &timer]);
         } else {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
         }
@@ -744,7 +754,9 @@ async fn main(_spawner: Spawner) -> ! {
             let timeout_us = u64::from(sleep_minutes) * 60 * 1_000_000;
             if rtc.current_time_us().saturating_sub(last_activity_us) > timeout_us {
                 flush_pending_settings(&current_screen, &mut global_settings, &fs);
-                drop(web_manager.take());
+                if web_manager.take().is_some() {
+                    esp_hal::delay::Delay::new().delay_millis(50);
+                }
                 let keep_page = matches!(
                     &current_screen,
                     ActiveScreen::Reader(r) if global_settings.keep_page_on_sleep && !r.is_overlay_open()
@@ -755,9 +767,7 @@ async fn main(_spawner: Spawner) -> ! {
                     None
                 };
                 enter_deep_sleep(
-                    &mut board.display,
-                    &mut board.vext,
-                    &mut board.lora_rst,
+                    &mut board,
                     &mut fs,
                     &global_stats,
                     &mut rtc,
