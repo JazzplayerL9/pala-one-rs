@@ -55,6 +55,26 @@ fn send_rpc_response(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, cmd:
     uart_write_all(uart, &pkt);
 }
 
+fn send_device_info(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>) {
+    send_rpc_response(
+        uart,
+        CMD_GET_DEVICE_INFO,
+        &["pala-one", env!("CARGO_PKG_VERSION"), "ESP32-S3", "Pala One E-Reader"],
+    );
+}
+
+fn send_wifi_networks_rpc(
+    uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>,
+    networks: &[(alloc::string::String, i8, bool)],
+) {
+    for (ssid, rssi, auth) in networks {
+        let rssi_str = alloc::format!("{rssi}");
+        let auth_str = if *auth { "YES" } else { "NO" };
+        send_rpc_response(uart, CMD_GET_WIFI_NETWORKS, &[ssid, &rssi_str, auth_str]);
+    }
+    send_rpc_response(uart, CMD_GET_WIFI_NETWORKS, &[]);
+}
+
 const STATION_DHCP_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_SOCKET_COUNT: usize = 3;
 const AP_IPV4_OCTETS: [u8; 4] = [192, 168, 71, 1];
@@ -447,6 +467,7 @@ impl<'a> WebManager<'a> {
     pub async fn poll(
         &mut self,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        settings: &crate::settings::DeviceSettings,
         uart: Option<&mut esp_hal::uart::Uart<'_, esp_hal::Blocking>>,
     ) {
         let now_ms = current_uptime_ms();
@@ -464,7 +485,7 @@ impl<'a> WebManager<'a> {
                 self.dhcp_server.process(&mut self.sockets);
                 self.dns_server.process(&mut self.sockets);
                 self.mdns_server.process(&mut self.sockets, AP_IPV4_OCTETS);
-                self.http_server.process(&mut self.sockets, fs, now_ms);
+                self.http_server.process(&mut self.sockets, fs, settings, now_ms);
                 if self.http_server.is_busy() || self.http_server.had_activity {
                     self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
                 }
@@ -541,7 +562,7 @@ impl<'a> WebManager<'a> {
 
                 if *connected {
                     self.mdns_server.process(&mut self.sockets, *ip_octets);
-                    self.http_server.process(&mut self.sockets, fs, now_ms);
+                    self.http_server.process(&mut self.sockets, fs, settings, now_ms);
                     if self.http_server.is_busy() || self.http_server.had_activity {
                         self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
                     }
@@ -564,7 +585,7 @@ impl<'a> WebManager<'a> {
                         interface: &mut self.ap_device,
                     };
                     self.iface.poll(reply_timestamp, &mut dev, &mut self.sockets);
-                    self.http_server.process(&mut self.sockets, fs, done_ms);
+                    self.http_server.process(&mut self.sockets, fs, settings, done_ms);
                     self.iface.poll(reply_timestamp, &mut dev, &mut self.sockets);
                 }
                 WebState::Station { connected: true, .. } => {
@@ -572,7 +593,7 @@ impl<'a> WebManager<'a> {
                         interface: &mut self.station_device,
                     };
                     self.iface.poll(reply_timestamp, &mut dev, &mut self.sockets);
-                    self.http_server.process(&mut self.sockets, fs, done_ms);
+                    self.http_server.process(&mut self.sockets, fs, settings, done_ms);
                     self.iface.poll(reply_timestamp, &mut dev, &mut self.sockets);
                 }
                 WebState::Station { .. } => {}
@@ -637,12 +658,7 @@ impl<'a> WebManager<'a> {
                                 }
                             }
                             CMD_GET_DEVICE_INFO => {
-                                send_rpc_response(uart, CMD_GET_DEVICE_INFO, &[
-                                    "pala-one",
-                                    env!("CARGO_PKG_VERSION"),
-                                    "ESP32-S3",
-                                    "Pala One E-Reader",
-                                ]);
+                                send_device_info(uart);
                             }
                             CMD_WIFI_SETTINGS => {
                                 if let Some((ssid, password)) = parse_wifi_settings(&data) {
@@ -666,16 +682,7 @@ impl<'a> WebManager<'a> {
                             }
                             CMD_GET_WIFI_NETWORKS => {
                                 let networks = self.scan_wifi_networks().await;
-                                for (ssid, rssi, auth) in networks {
-                                    let rssi_str = alloc::format!("{rssi}");
-                                    let auth_str = if auth { "YES" } else { "NO" };
-                                    send_rpc_response(
-                                        uart,
-                                        CMD_GET_WIFI_NETWORKS,
-                                        &[&ssid, &rssi_str, auth_str],
-                                    );
-                                }
-                                send_rpc_response(uart, CMD_GET_WIFI_NETWORKS, &[]);
+                                send_wifi_networks_rpc(uart, &networks);
                             }
                             _ => {
                                 send_error(uart, ImprovError::UnknownRpc);
@@ -740,6 +747,130 @@ impl<'a> WebManager<'a> {
             }
         }
     }
+}
+
+/// Process Improv Wi-Fi Serial packets over `UART0` while outside Upload mode.
+///
+/// Temporarily bursts the CPU to 240 MHz and brings up the Wi-Fi radio only when
+/// servicing `CMD_GET_WIFI_NETWORKS` or `CMD_WIFI_SETTINGS`, tearing down the radio
+/// before returning. Returns `true` when any packet was handled.
+pub async fn poll_idle_improv(
+    parser: &mut ImprovParser,
+    uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>,
+    fs: &littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+) -> bool {
+    let mut handled = false;
+    while uart.read_ready() {
+        let mut byte_buf = [0u8; 1];
+        let Ok(1) = uart.read(&mut byte_buf) else {
+            break;
+        };
+        match parser.feed(byte_buf[0]) {
+            ParseResult::RpcCommand { cmd, data } => {
+                handled = true;
+                match cmd {
+                    CMD_GET_CURRENT_STATE => {
+                        send_state(uart, ImprovState::Authorized);
+                    }
+                    CMD_GET_DEVICE_INFO => {
+                        send_device_info(uart);
+                    }
+                    CMD_GET_WIFI_NETWORKS => {
+                        let _burst = crate::power::CpuBurst::new();
+                        // SAFETY: Caller only invokes poll_idle_improv while WebManager is inactive.
+                        let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
+                        if let Ok(mut wm) = WebManager::new(wifi, None, None) {
+                            let networks = wm.scan_wifi_networks().await;
+                            wm.shutdown().await;
+                            send_wifi_networks_rpc(uart, &networks);
+                        } else {
+                            send_rpc_response(uart, CMD_GET_WIFI_NETWORKS, &[]);
+                        }
+                    }
+                    CMD_WIFI_SETTINGS => {
+                        let Some((ssid, password)) = parse_wifi_settings(&data) else {
+                            send_error(uart, ImprovError::InvalidRpc);
+                            continue;
+                        };
+                        send_error(uart, ImprovError::NoError);
+                        send_state(uart, ImprovState::Provisioning);
+
+                        let provisioned_ip = {
+                            let _burst = crate::power::CpuBurst::new();
+                            // SAFETY: Caller only invokes poll_idle_improv while WebManager is inactive.
+                            let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
+                            if let Ok(mut wm) = WebManager::new(wifi, Some((&ssid, &password)), None)
+                            {
+                                let mut ip_out = None;
+                                if wm.connect_station().await.is_ok() {
+                                    let start = HalInstant::now();
+                                    while start.elapsed() < STATION_DHCP_TIMEOUT
+                                        && wm.controller.is_connected()
+                                    {
+                                        let timestamp = smoltcp_now();
+                                        {
+                                            let mut dev = SmoltcpDevice {
+                                                interface: &mut wm.station_device,
+                                            };
+                                            wm.iface.poll(timestamp, &mut dev, &mut wm.sockets);
+                                        }
+                                        if let WebState::Station { dhcp_client_handle, .. } =
+                                            &wm.state
+                                        {
+                                            let dhcp_socket = wm
+                                                .sockets
+                                                .get_mut::<smoltcp::socket::dhcpv4::Socket>(
+                                                    *dhcp_client_handle,
+                                                );
+                                            if let Some(
+                                                smoltcp::socket::dhcpv4::Event::Configured(config),
+                                            ) = dhcp_socket.poll()
+                                            {
+                                                let octets = config.address.address().octets();
+                                                ip_out = Some(alloc::format!(
+                                                    "{}.{}.{}.{}",
+                                                    octets[0], octets[1], octets[2], octets[3]
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                        embassy_time::Timer::after(
+                                            embassy_time::Duration::from_millis(20),
+                                        )
+                                        .await;
+                                    }
+                                }
+                                wm.shutdown().await;
+                                ip_out
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some(ip) = provisioned_ip {
+                            crate::settings::save_wifi_credentials(fs, &ssid, &password);
+                            send_error(uart, ImprovError::NoError);
+                            send_state(uart, ImprovState::Provisioned);
+                            let local_url = alloc::format!("http://{ip}");
+                            send_rpc_response(uart, CMD_WIFI_SETTINGS, &[&local_url]);
+                        } else {
+                            send_error(uart, ImprovError::UnableToConnect);
+                            send_state(uart, ImprovState::Authorized);
+                        }
+                    }
+                    _ => {
+                        send_error(uart, ImprovError::UnknownRpc);
+                    }
+                }
+            }
+            ParseResult::InvalidPacket => {
+                handled = true;
+                send_error(uart, ImprovError::InvalidRpc);
+            }
+            ParseResult::None => {}
+        }
+    }
+    handled
 }
 
 pub struct SmoltcpDevice<'a, 'd> {

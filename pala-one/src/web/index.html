@@ -777,15 +777,32 @@
             fileInput.value = '';
         }
 
-        function setProgress(filename, currentPct) {
-            const val = prompt(`Jump "${filename}" to percentage (0-100):`, String(currentPct));
+        function setProgress(filename, currentPct, currentPage) {
+            const defaultVal = currentPage > 0 ? String(currentPage) : `${currentPct}%`;
+            const val = prompt(`Jump "${filename}" to page (e.g. 42) or percentage (e.g. 50%):`, defaultVal);
             if (val === null) return;
-            const pct = Math.max(0, Math.min(100, parseInt(val, 10)));
-            if (Number.isNaN(pct)) {
-                alert('Enter a number between 0 and 100.');
+            const trimmed = val.trim();
+            if (!trimmed) return;
+            let query;
+            if (/^\d+%$/.test(trimmed)) {
+                const pct = parseInt(trimmed.slice(0, -1), 10);
+                if (pct < 0 || pct > 100) {
+                    alert('Enter a percentage between 0% and 100%, or a page number >= 1.');
+                    return;
+                }
+                query = 'pct=' + pct;
+            } else if (/^\d+$/.test(trimmed)) {
+                const page = parseInt(trimmed, 10);
+                if (page < 1) {
+                    alert('Enter a page number >= 1, or a percentage like 50%.');
+                    return;
+                }
+                query = 'page=' + page;
+            } else {
+                alert('Enter a page number (e.g. 42) or a percentage (e.g. 50%).');
                 return;
             }
-            fetch('/progress?file=' + encodeURIComponent(filename) + '&pct=' + pct, { method: 'POST' })
+            fetch('/progress?file=' + encodeURIComponent(filename) + '&' + query, { method: 'POST' })
                 .then(async res => {
                     if (res.ok) window.location.reload();
                     else alert(await res.text() || 'Failed to update progress.');

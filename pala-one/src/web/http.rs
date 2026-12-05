@@ -198,50 +198,67 @@ fn read_book_offset(fs: &Filesystem<'_, crate::storage::PalaStorage>, filename: 
 
 fn set_book_progress(
     fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+    settings: &crate::settings::DeviceSettings,
     filename: &str,
     target_pct: Option<usize>,
     target_byte_offset: Option<usize>,
+    target_page: Option<usize>,
 ) -> bool {
-    let Some(mut stream) = BookStream::open(filename, fs) else {
-        return false;
-    };
-    let logical_size = stream.logical_size();
-
-    let (raw_offset, snap_word) = if let Some(off) = target_byte_offset {
-        (off.min(logical_size.saturating_sub(1)), false)
-    } else if let Some(pct) = target_pct {
-        let clamped_pct = pct.min(100);
-        if clamped_pct == 100 {
-            (logical_size.saturating_sub(256), logical_size > 256)
-        } else {
-            (
-                ((logical_size as u64 * clamped_pct as u64) / 100) as usize,
-                clamped_pct > 0,
-            )
+    let final_offset = if let Some(page_1based) = target_page {
+        if page_1based == 0 {
+            return false;
         }
+        let Some((offset, _resolved)) = crate::ui::reader::resolve_page_offset_for_page(
+            filename,
+            page_1based - 1,
+            fs,
+            settings,
+        ) else {
+            return false;
+        };
+        offset
     } else {
-        return false;
-    };
+        let Some(mut stream) = BookStream::open(filename, fs) else {
+            return false;
+        };
+        let logical_size = stream.logical_size();
 
-    let mut probe = [0u8; 64];
-    let read_len = stream.read_at(fs, raw_offset, &mut probe);
-    let mut adj = 0usize;
-    while adj < read_len && (probe[adj] & 0xC0) == 0x80 {
-        adj += 1;
-    }
-    if snap_word {
-        let mut ws = adj;
-        while ws < read_len && ws < adj + 32 && !probe[ws].is_ascii_whitespace() {
-            ws += 1;
+        let (raw_offset, snap_word) = if let Some(off) = target_byte_offset {
+            (off.min(logical_size.saturating_sub(1)), false)
+        } else if let Some(pct) = target_pct {
+            let clamped_pct = pct.min(100);
+            if clamped_pct == 100 {
+                (logical_size.saturating_sub(256), logical_size > 256)
+            } else {
+                (
+                    ((logical_size as u64 * clamped_pct as u64) / 100) as usize,
+                    clamped_pct > 0,
+                )
+            }
+        } else {
+            return false;
+        };
+
+        let mut probe = [0u8; 64];
+        let read_len = stream.read_at(fs, raw_offset, &mut probe);
+        let mut adj = 0usize;
+        while adj < read_len && (probe[adj] & 0xC0) == 0x80 {
+            adj += 1;
         }
-        while ws < read_len && ws < adj + 40 && probe[ws].is_ascii_whitespace() {
-            ws += 1;
+        if snap_word {
+            let mut ws = adj;
+            while ws < read_len && ws < adj + 32 && !probe[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            while ws < read_len && ws < adj + 40 && probe[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            if ws < read_len {
+                adj = ws;
+            }
         }
-        if ws < read_len {
-            adj = ws;
-        }
-    }
-    let final_offset = (raw_offset + adj).min(logical_size);
+        (raw_offset + adj).min(logical_size)
+    };
 
     let mut prog_buf = [0u8; 64];
     let Some(prog_path) = build_meta_path(filename, b"p", &mut prog_buf) else {
@@ -372,7 +389,10 @@ fn export_bookmarks_text(
     body
 }
 
-fn build_book_list(fs: &mut Filesystem<'_, crate::storage::PalaStorage>) -> String {
+fn build_book_list(
+    fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+    settings: &crate::settings::DeviceSettings,
+) -> String {
     let mut entries: Vec<(String, usize)> = Vec::new();
     let _ = fs.read_dir_and_then(littlefs2::path!("/"), |dir| {
         for entry in dir.flatten() {
@@ -409,6 +429,19 @@ fn build_book_list(fs: &mut Filesystem<'_, crate::storage::PalaStorage>) -> Stri
             let logical_size = logical_book_size(&name, fs).unwrap_or(size);
             let offset = read_book_offset(fs, &name);
             let pct = pala_core::progress_percent(offset, logical_size);
+            let page_info = crate::ui::reader::read_cached_page_info(
+                &name,
+                logical_size,
+                offset,
+                fs,
+                settings,
+            );
+            let progress_meta = match page_info {
+                Some((cur, total, true)) => format!("p.{cur}/{total} ({pct}%)"),
+                Some((cur, _, false)) => format!("p.{cur} ({pct}%)"),
+                None => format!("{pct}% read"),
+            };
+            let current_page_attr = page_info.map_or(0, |(cur, _, _)| cur);
             let tag = if is_pbt_filename(&name) {
                 " &middot; PBT"
             } else {
@@ -416,7 +449,7 @@ fn build_book_list(fs: &mut Filesystem<'_, crate::storage::PalaStorage>) -> Stri
             };
             let _ = write!(
                 book_list,
-                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str}{tag} &middot; {pct}% read</span></div><div style='display:flex;gap:0.35rem;flex-wrap:wrap;'><button class='btn-delete' style='color:#a78bfa;border-color:rgba(167,139,250,0.35);' data-file=\"{escaped}\" onclick=\"openSearch(this.dataset.file)\">Find</button><button class='btn-delete' style='color:var(--accent);border-color:rgba(56,189,248,0.35);' data-file=\"{escaped}\" data-pct=\"{pct}\" onclick=\"setProgress(this.dataset.file, Number(this.dataset.pct))\">Jump %</button><button class='btn-delete' style='color:#34d399;border-color:rgba(52,211,153,0.35);' data-file=\"{escaped}\" onclick=\"downloadBook(this.dataset.file)\">Save</button><button class='btn-delete' style='color:#fbbf24;border-color:rgba(251,191,36,0.35);' data-file=\"{escaped}\" onclick=\"downloadBookmarks(this.dataset.file)\">BM</button><button class='btn-delete' data-file=\"{escaped}\" onclick=\"deleteBook(this.dataset.file)\">Delete</button></div></li>"
+                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str}{tag} &middot; {progress_meta}</span></div><div style='display:flex;gap:0.35rem;flex-wrap:wrap;'><button class='btn-delete' style='color:#a78bfa;border-color:rgba(167,139,250,0.35);' data-file=\"{escaped}\" onclick=\"openSearch(this.dataset.file)\">Find</button><button class='btn-delete' style='color:var(--accent);border-color:rgba(56,189,248,0.35);' data-file=\"{escaped}\" data-pct=\"{pct}\" data-page=\"{current_page_attr}\" onclick=\"setProgress(this.dataset.file, Number(this.dataset.pct), Number(this.dataset.page))\">Jump</button><button class='btn-delete' style='color:#34d399;border-color:rgba(52,211,153,0.35);' data-file=\"{escaped}\" onclick=\"downloadBook(this.dataset.file)\">Save</button><button class='btn-delete' style='color:#fbbf24;border-color:rgba(251,191,36,0.35);' data-file=\"{escaped}\" onclick=\"downloadBookmarks(this.dataset.file)\">BM</button><button class='btn-delete' data-file=\"{escaped}\" onclick=\"deleteBook(this.dataset.file)\">Delete</button></div></li>"
             );
         }
     }
@@ -439,6 +472,7 @@ fn dispatch_request(
     req_data: &[u8],
     headers_end: usize,
     fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+    settings: &crate::settings::DeviceSettings,
     reserved_upload_bytes: usize,
     active_upload_files: &[String],
 ) -> HttpState {
@@ -447,7 +481,7 @@ fn dispatch_request(
     let req = core::str::from_utf8(header_bytes).unwrap_or("");
 
     if req.starts_with("GET / ") || req.starts_with("GET /?") {
-        let book_list = build_book_list(fs);
+        let book_list = build_book_list(fs, settings);
         let free_space = free_space_str(fs);
 
         let part1_len = INDEX_HTML.find("{BOOK_LIST}").unwrap_or(0);
@@ -651,8 +685,10 @@ fn dispatch_request(
         }
         let pct = extract_query_param(req, "pct").and_then(|s| s.parse::<usize>().ok());
         let offset = extract_query_param(req, "offset").and_then(|s| s.parse::<usize>().ok());
-        let ok = filename
-            .is_some_and(|filename| set_book_progress(fs, &filename, pct, offset));
+        let page = extract_query_param(req, "page").and_then(|s| s.parse::<usize>().ok());
+        let ok = filename.is_some_and(|filename| {
+            set_book_progress(fs, settings, &filename, pct, offset, page)
+        });
         HttpState::SendingResponse {
             response: if ok {
                 text_response("200 OK", "Progress updated!")
@@ -765,6 +801,7 @@ impl HttpServer {
         &mut self,
         sockets: &mut smoltcp::iface::SocketSet,
         fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+        settings: &crate::settings::DeviceSettings,
         now_ms: u64,
     ) {
         let mut activity = false;
@@ -794,6 +831,7 @@ impl HttpServer {
                 &mut self.connections[idx],
                 sockets,
                 fs,
+                settings,
                 reserved_bytes,
                 &active_files,
                 now_ms,
@@ -810,6 +848,7 @@ impl HttpServer {
         conn: &mut HttpConnection,
         sockets: &mut smoltcp::iface::SocketSet,
         fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+        settings: &crate::settings::DeviceSettings,
         reserved_upload_bytes: usize,
         active_upload_files: &[String],
         now_ms: u64,
@@ -894,6 +933,7 @@ impl HttpServer {
                             &req_bytes,
                             headers_end,
                             fs,
+                            settings,
                             reserved_upload_bytes,
                             active_upload_files,
                         );

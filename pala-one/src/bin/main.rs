@@ -566,14 +566,20 @@ async fn main(_spawner: Spawner) -> ! {
     // Drop to 80 MHz after boot init; layout/prefetch bursts and Wi-Fi will raise to 240 MHz.
     pala_one::power::set_cpu_freq(pala_one::power::CpuFreq::Low80);
 
+    let mut idle_improv_parser = pala_core::improv::ImprovParser::new();
     let mut last_activity_us = rtc.current_time_us();
     loop {
-        // Poll WiFi / Web Server only if we are on the Upload Screen
+        // Poll WiFi / Web Server on the Upload screen; otherwise service global Improv Serial.
         if let Some(wm) = &mut web_manager {
-            wm.poll(&mut fs, Some(&mut uart)).await;
+            wm.poll(&mut fs, &global_settings, Some(&mut uart)).await;
             if wm.take_activity() {
                 last_activity_us = rtc.current_time_us();
             }
+        } else if !global_settings.is_locked
+            && uart.read_ready()
+            && pala_one::web::poll_idle_improv(&mut idle_improv_parser, &mut uart, &fs).await
+        {
+            last_activity_us = rtc.current_time_us();
         }
 
         // Poll debounced timestamped edges from the GPIO0 ISR queue.

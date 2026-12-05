@@ -177,48 +177,18 @@ impl ReaderScreen {
         file_size: usize,
         layout: PageCacheLayout,
     ) -> Option<PageOffsetTable> {
-        let mut buf = [0u8; 64];
-        let path_str = self.get_meta_path(b"pc", &mut buf)?;
-        let path = littlefs2::path::Path::from_str_with_nul(path_str).ok()?;
-        let max_bytes = 28 + MAX_CACHED_PAGES * 4 + 4;
-        let mut decoded = None;
-        let _ = fs.open_file_and_then(path, |file| {
-            let cap = file.len().unwrap_or(0);
-            if cap >= 36 && cap <= max_bytes {
-                let mut raw = alloc::vec![0u8; cap];
-                let len = read_all_into(file, &mut raw);
-                decoded = decode_page_cache(&raw[..len], file_size as u32, layout);
-            }
-            Ok(())
-        });
-        decoded
+        load_page_cache_for_file(&self.filename, fs, file_size, layout)
     }
 
     fn save_page_cache(&mut self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
-        if !self.cache_dirty || self.page_table.len() <= 1 || self.file_size == 0 {
+        if !self.cache_dirty {
             return;
         }
         let Some(layout) = self.cached_layout else {
             return;
         };
-        let mut buf = [0u8; 64];
-        if let Some(path_str) = self.get_meta_path(b"pc", &mut buf)
-            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
-        {
-            let encoded = encode_page_cache(self.file_size as u32, layout, &self.page_table);
-            if fs
-                .open_file_with_options_and_then(
-                    |opts| opts.write(true).create(true).truncate(true),
-                    path,
-                    |file| {
-                        file.write_all(&encoded)?;
-                        Ok(())
-                    },
-                )
-                .is_ok()
-            {
-                self.cache_dirty = false;
-            }
+        if save_page_cache_for_file(&self.filename, fs, self.file_size, layout, &self.page_table) {
+            self.cache_dirty = false;
         }
     }
 
@@ -419,6 +389,129 @@ fn measure_page_at(
         bytes_consumed = skip + valid_str.len();
     }
     offset + bytes_consumed
+}
+
+fn load_page_cache_for_file(
+    filename: &str,
+    fs: &littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    file_size: usize,
+    layout: PageCacheLayout,
+) -> Option<PageOffsetTable> {
+    if file_size == 0 {
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    let path_str = pala_core::http_util::format_meta_path_nul(filename, b"pc", &mut buf)?;
+    let path = littlefs2::path::Path::from_str_with_nul(path_str).ok()?;
+    let max_bytes = 28 + MAX_CACHED_PAGES * 4 + 4;
+    let mut decoded = None;
+    let _ = fs.open_file_and_then(path, |file| {
+        let cap = file.len().unwrap_or(0);
+        if cap >= 36 && cap <= max_bytes {
+            let mut raw = alloc::vec![0u8; cap];
+            let len = read_all_into(file, &mut raw);
+            decoded = decode_page_cache(&raw[..len], file_size as u32, layout);
+        }
+        Ok(())
+    });
+    decoded
+}
+
+fn save_page_cache_for_file(
+    filename: &str,
+    fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    file_size: usize,
+    layout: PageCacheLayout,
+    table: &PageOffsetTable,
+) -> bool {
+    if table.len() <= 1 || file_size == 0 {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    if let Some(path_str) = pala_core::http_util::format_meta_path_nul(filename, b"pc", &mut buf)
+        && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
+    {
+        let encoded = encode_page_cache(file_size as u32, layout, table);
+        return fs
+            .open_file_with_options_and_then(
+                |opts| opts.write(true).create(true).truncate(true),
+                path,
+                |file| {
+                    file.write_all(&encoded)?;
+                    Ok(())
+                },
+            )
+            .is_ok();
+    }
+    false
+}
+
+/// Return `(current_page_1based, known_pages, eof_reached)` from `/.<book>.pc` if present.
+#[must_use]
+pub fn read_cached_page_info(
+    filename: &str,
+    logical_size: usize,
+    current_offset: usize,
+    fs: &littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    settings: &DeviceSettings,
+) -> Option<(usize, usize, bool)> {
+    let layout = PageCacheLayout::from_settings(settings);
+    let table = load_page_cache_for_file(filename, fs, logical_size, layout)?;
+    let clamped = current_offset.min(logical_size.saturating_sub(1));
+    if !table.eof_reached() && clamped > table.last_offset().saturating_add(1024) {
+        return None;
+    }
+    let cur_page = table.page_for_offset(clamped)?;
+    Some((cur_page + 1, table.end_page(), table.eof_reached()))
+}
+
+/// Resolve a 0-based `target_page` to `(byte_offset, clamped_0based_page)`, extending `.pc` if needed.
+pub fn resolve_page_offset_for_page(
+    filename: &str,
+    target_page: usize,
+    fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    settings: &DeviceSettings,
+) -> Option<(usize, usize)> {
+    let mut stream = BookStream::open(filename, fs)?;
+    let file_size = stream.logical_size();
+    if file_size == 0 {
+        return None;
+    }
+
+    let layout = PageCacheLayout::from_settings(settings);
+    let mut table = load_page_cache_for_file(filename, fs, file_size, layout).unwrap_or_default();
+    if target_page < table.first_page() {
+        table.reset();
+    }
+
+    let font = ReaderFont::new(settings.font_family, settings.font_size);
+    let mut text_buf = Vec::new();
+    let mut cache_updated = false;
+    while !table.eof_reached() && table.end_page() <= target_page {
+        let last_off = table.last_offset();
+        let next_off = measure_page_at(
+            &mut stream,
+            fs,
+            &mut text_buf,
+            last_off,
+            file_size,
+            &font,
+            settings,
+        );
+        if !table.append(next_off, file_size) {
+            cache_updated = true;
+            break;
+        }
+        cache_updated = true;
+    }
+
+    if cache_updated {
+        save_page_cache_for_file(filename, fs, file_size, layout, &table);
+    }
+
+    let resolved_page = target_page.min(table.end_page().saturating_sub(1));
+    let offset = table.offset_at(resolved_page)?;
+    Some((offset, resolved_page))
 }
 
 fn format_usize_stack(mut val: usize, buf: &mut [u8; 20]) -> &[u8] {
