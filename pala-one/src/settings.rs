@@ -166,14 +166,10 @@ pub fn clear_wake_book(fs: &Filesystem<'_, PalaStorage>) {
 }
 
 #[must_use]
-pub fn load_wake_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
+pub fn take_wake_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
     let book = read_book_marker_raw(fs, littlefs2::path!("/.wake_book"))?;
-    if book_exists(fs, &book) {
-        Some(book)
-    } else {
-        clear_wake_book(fs);
-        None
-    }
+    clear_wake_book(fs);
+    book_exists(fs, &book).then_some(book)
 }
 
 pub fn clear_last_book_if_matches(fs: &Filesystem<'_, PalaStorage>, filename: &str) {

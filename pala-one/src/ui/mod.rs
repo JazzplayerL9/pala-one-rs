@@ -27,6 +27,7 @@ pub trait Screen {
 pub enum ButtonAction {
     None,
     Redraw,
+    FullRedraw,
     Switch(ScreenType),
 }
 

@@ -195,6 +195,8 @@ fn enter_deep_sleep(
     }
     stats.save(fs);
 
+    board.button.unlisten();
+    board.button.clear_interrupt();
     board.prepare_for_sleep();
 
     // Route GPIO0 to RTC domain and hold internal RTC pull-up so it won't float in deep sleep
@@ -211,33 +213,94 @@ fn enter_deep_sleep(
     rtc.sleep_deep(&[&wakeup]);
 }
 
+fn restore_adc2_for_battery() {
+    use esp_hal::peripherals::{APB_SARADC, SENS};
+    let sensors = SENS::regs();
+    sensors.sar_atten2().modify(|r, w| {
+        let val = (r.bits() & !(0b11 << (9 * 2))) | (0b11 << (9 * 2));
+        unsafe { w.sar2_atten().bits(val) }
+    });
+    sensors
+        .sar_meas2_mux()
+        .modify(|_, w| w.sar2_rtc_force().set_bit());
+    APB_SARADC::regs()
+        .arb_ctrl()
+        .modify(|_, w| w.rtc_force().set_bit());
+    sensors
+        .sar_meas2_ctrl2()
+        .modify(|_, w| w.meas2_start_force().set_bit().sar2_en_pad_force().set_bit());
+    sensors
+        .sar_peri_clk_gate_conf()
+        .modify(|_, w| w.saradc_clk_en().set_bit());
+    sensors.sar_power_xpd_sar().modify(|_, w| unsafe {
+        w.sarclk_en().set_bit();
+        w.force_xpd_sar().bits(0b11)
+    });
+}
+
+fn read_adc_oneshot_timeout<'a, ADC, PIN, CS>(
+    adc: &mut Adc<'a, ADC, esp_hal::Blocking>,
+    pin: &mut esp_hal::analog::adc::AdcPin<PIN, ADC, CS>,
+    delay: &mut esp_hal::delay::Delay,
+) -> Option<u16>
+where
+    ADC: esp_hal::analog::adc::RegisterAccess + 'a,
+    PIN: esp_hal::analog::adc::AdcChannel,
+    CS: esp_hal::analog::adc::AdcCalScheme<ADC>,
+{
+    use embedded_hal::delay::DelayNs as _;
+    for _ in 0..200 {
+        match adc.read_oneshot(pin) {
+            Ok(val) => return Some(val),
+            Err(nb::Error::WouldBlock) => delay.delay_us(100),
+            Err(nb::Error::Other(())) => return None,
+        }
+    }
+    None
+}
+
 fn read_battery_status<'a, ADC, PIN, CS>(
     adc: &mut Adc<'a, ADC, esp_hal::Blocking>,
     pin: &mut esp_hal::analog::adc::AdcPin<PIN, ADC, CS>,
     ctrl: &mut esp_hal::gpio::Flex<'_>,
     monitor: &mut BatteryMonitor,
+    fallback: BatteryStatus,
 ) -> BatteryStatus
 where
     ADC: esp_hal::analog::adc::RegisterAccess + 'a,
     PIN: esp_hal::analog::adc::AdcChannel,
     CS: esp_hal::analog::adc::AdcCalScheme<ADC>,
 {
-    let delay = esp_hal::delay::Delay::new();
+    let mut delay = esp_hal::delay::Delay::new();
+    restore_adc2_for_battery();
     ctrl.set_low();
     ctrl.set_output_enable(true);
     // R21/R26 (10K/10K) settle in microseconds; 5 ms gives ample margin
     delay.delay_millis(5);
 
     // Discard 2 warmup samples for settling
-    let _ = nb::block!(adc.read_oneshot(pin));
-    delay.delay_millis(1);
-    let _ = nb::block!(adc.read_oneshot(pin));
-    delay.delay_millis(1);
+    for _ in 0..2 {
+        if read_adc_oneshot_timeout(adc, pin, &mut delay).is_none() {
+            ctrl.set_output_enable(false);
+            esp_hal::peripherals::SENS::regs()
+                .sar_meas2_ctrl2()
+                .modify(|_, w| w.meas2_start_sar().clear_bit());
+            return fallback;
+        }
+        delay.delay_millis(1);
+    }
 
     // Take 11 calibrated mV samples, drop 2 low + 2 high, average middle 7
     let mut samples = [0u16; 11];
     for sample in &mut samples {
-        *sample = nb::block!(adc.read_oneshot(pin)).unwrap_or(0);
+        let Some(val) = read_adc_oneshot_timeout(adc, pin, &mut delay) else {
+            ctrl.set_output_enable(false);
+            esp_hal::peripherals::SENS::regs()
+                .sar_meas2_ctrl2()
+                .modify(|_, w| w.meas2_start_sar().clear_bit());
+            return fallback;
+        };
+        *sample = val;
         delay.delay_millis(1);
     }
     ctrl.set_output_enable(false);
@@ -329,6 +392,8 @@ async fn main(_spawner: Spawner) -> ! {
 
     let mut board =
         HeltecWirelessPaper::new(peripherals, heltec_wireless_paper::BoardRevision::V1_2);
+    let io_mux = unsafe { esp_hal::peripherals::IO_MUX::steal() };
+    pala_one::input::install_button_interrupt(io_mux, &mut board.button);
 
     // Setup UART0 for manual reading/writing (Improv Wi-Fi Serial provisioning)
     let mut uart = esp_hal::uart::Uart::new(
@@ -365,7 +430,7 @@ async fn main(_spawner: Spawner) -> ! {
                 recovery_redraw = false;
             }
             let is_pressed = board.button.is_low();
-            let event = button_state.update(is_pressed);
+            let event = button_state.poll(is_pressed);
             if event != ButtonEvent::None {
                 if let Some(action) = recovery.on_button(event) {
                     match action {
@@ -416,7 +481,7 @@ async fn main(_spawner: Spawner) -> ! {
                 unlocked = true;
                 break;
             }
-            let ev = button_state.update(pressed);
+            let ev = button_state.poll(pressed);
             if ev == ButtonEvent::LongPress {
                 global_settings.is_locked = false;
                 pala_one::settings::save_settings(&global_settings, &fs);
@@ -438,13 +503,10 @@ async fn main(_spawner: Spawner) -> ! {
         }
     }
 
-    // Ignore any button hold carried over from waking/unlocking until released once,
-    // so the screen refreshes immediately while the button is still held without
-    // firing a stray click or re-locking.
-    let mut ignore_until_release = board.button.is_low();
-    button_state = ButtonState::new();
+    // Suppress only an already-held wake/unlock press without dropping subsequent clicks.
+    button_state.discard_wake_press(board.button.is_low());
 
-    let mut current_screen = if let Some(book) = pala_one::settings::load_wake_book(&fs) {
+    let mut current_screen = if let Some(book) = pala_one::settings::take_wake_book(&fs) {
         ActiveScreen::Reader(ReaderScreen::new(book))
     } else {
         ActiveScreen::Library(LibraryScreen::new())
@@ -461,8 +523,13 @@ async fn main(_spawner: Spawner) -> ! {
     );
     let mut adc = Adc::new(board.adc2.take().unwrap(), adc_config);
     let mut battery_monitor = BatteryMonitor::new();
-    let mut last_battery =
-        read_battery_status(&mut adc, &mut battery_pin, &mut board.battery_ctrl, &mut battery_monitor);
+    let mut last_battery = read_battery_status(
+        &mut adc,
+        &mut battery_pin,
+        &mut board.battery_ctrl,
+        &mut battery_monitor,
+        BatteryStatus::default(),
+    );
     let mut last_battery_read_us = rtc.current_time_us();
     let mut fast_refresh_count: u8 = 0;
 
@@ -476,16 +543,8 @@ async fn main(_spawner: Spawner) -> ! {
             }
         }
 
-        // Read button (pull-up means LOW is pressed)
-        let is_pressed = board.button.is_low();
-        if ignore_until_release && !is_pressed {
-            ignore_until_release = false;
-        }
-        let event = if ignore_until_release {
-            ButtonEvent::None
-        } else {
-            button_state.update(is_pressed)
-        };
+        // Poll debounced timestamped edges from the GPIO0 ISR queue.
+        let event = button_state.poll(board.button.is_low());
 
         if event != ButtonEvent::None {
             last_activity_us = rtc.current_time_us();
@@ -495,6 +554,9 @@ async fn main(_spawner: Spawner) -> ! {
             if event == ButtonEvent::LongPress {
                 flush_pending_settings(&current_screen, &mut global_settings, &fs);
                 flush_pending_reader_progress(&mut current_screen, &mut fs);
+                if let ActiveScreen::Reader(ref reader) = current_screen {
+                    pala_one::settings::save_wake_book(&fs, reader.filename());
+                }
                 global_settings.is_locked = true;
                 pala_one::settings::save_settings(&global_settings, &fs);
                 if let Some(wm) = web_manager.take() {
@@ -546,6 +608,10 @@ async fn main(_spawner: Spawner) -> ! {
                 ButtonAction::Redraw => {
                     needs_redraw = true;
                 }
+                ButtonAction::FullRedraw => {
+                    force_full_refresh = true;
+                    needs_redraw = true;
+                }
                 ButtonAction::Switch(screen_type) => {
                     // If leaving SettingsScreen, ensure settings are synced and full refresh runs
                     if let ActiveScreen::Settings(ref screen) = current_screen {
@@ -562,10 +628,10 @@ async fn main(_spawner: Spawner) -> ! {
                         }
                     }
 
-                    // Flush pending reader progress and clear active wake-book marker on intentional exit
+                    // Flush pending reader progress and force a clean full refresh on reader exit
                     if matches!(current_screen, ActiveScreen::Reader(_)) {
                         flush_pending_reader_progress(&mut current_screen, &mut fs);
-                        pala_one::settings::clear_wake_book(&fs);
+                        force_full_refresh = true;
                     }
 
                     let mut next_needs_redraw = true;
@@ -573,7 +639,6 @@ async fn main(_spawner: Spawner) -> ! {
                         ScreenType::Library => ActiveScreen::Library(LibraryScreen::new()),
                         ScreenType::BookList => ActiveScreen::BookList(BookListScreen::new()),
                         ScreenType::Reader(path) => {
-                            pala_one::settings::save_wake_book(&fs, &path);
                             force_full_refresh = true;
                             ActiveScreen::Reader(ReaderScreen::new(path))
                         }
@@ -599,6 +664,7 @@ async fn main(_spawner: Spawner) -> ! {
                                     &mut battery_pin,
                                     &mut board.battery_ctrl,
                                     &mut battery_monitor,
+                                    last_battery,
                                 );
                                 last_battery_read_us = now_us;
                             }
@@ -650,8 +716,7 @@ async fn main(_spawner: Spawner) -> ! {
                                         }
                                         embassy_futures::select::Either::Second(()) => {
                                             wm.shutdown().await;
-                                            ignore_until_release = board.button.is_low();
-                                            button_state = ButtonState::new();
+                                            button_state.discard_wake_press(board.button.is_low());
                                             ActiveScreen::Library(LibraryScreen::new())
                                         }
                                     }
@@ -727,6 +792,7 @@ async fn main(_spawner: Spawner) -> ! {
                     &mut battery_pin,
                     &mut board.battery_ctrl,
                     &mut battery_monitor,
+                    last_battery,
                 );
                 last_battery_read_us = now_us;
             }
@@ -755,11 +821,24 @@ async fn main(_spawner: Spawner) -> ! {
         }
 
         let now_us = rtc.current_time_us();
-        if let ActiveScreen::Reader(ref mut reader) = current_screen
-            && reader.has_dirty_progress()
-            && now_us.saturating_sub(last_activity_us) >= 5_000_000
-        {
-            reader.flush_progress(&mut fs);
+        if let ActiveScreen::Reader(ref mut reader) = current_screen {
+            if reader.needs_periodic_flush()
+                || (reader.has_dirty_progress()
+                    && now_us.saturating_sub(last_activity_us) >= 5_000_000)
+            {
+                reader.flush_progress(&mut fs);
+            }
+            if reader.has_dirty_stats() {
+                global_stats.save(&fs);
+                reader.mark_stats_saved();
+            }
+            if !needs_redraw
+                && button_state.is_idle()
+                && !board.button.is_low()
+                && reader.has_pending_prefetch()
+            {
+                reader.prefetch_next_page(&mut fs);
+            }
         }
 
         // Sleep logic: allow Upload mode to sleep after 5 minutes of inactivity
@@ -778,6 +857,9 @@ async fn main(_spawner: Spawner) -> ! {
             if now_us.saturating_sub(last_activity_us) > timeout_us {
                 flush_pending_settings(&current_screen, &mut global_settings, &fs);
                 flush_pending_reader_progress(&mut current_screen, &mut fs);
+                if let ActiveScreen::Reader(ref reader) = current_screen {
+                    pala_one::settings::save_wake_book(&fs, reader.filename());
+                }
                 if let Some(wm) = web_manager.take() {
                     wm.shutdown().await;
                 }
@@ -802,7 +884,7 @@ async fn main(_spawner: Spawner) -> ! {
             }
         }
 
-        // Yield or enter light sleep when idle (Wi-Fi off, no pending clicks)
+        // Yield or enter WAITI idle when Wi-Fi is off and no button gesture is pending
         if web_manager
             .as_ref()
             .is_some_and(pala_one::web::WebManager::is_busy)
@@ -811,36 +893,11 @@ async fn main(_spawner: Spawner) -> ! {
         } else if web_manager.is_some() {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(2)).await;
         } else if !needs_redraw && button_state.is_idle() && !board.button.is_low() {
-            use esp_hal::gpio::RtcPinWithResistors as _;
-            button_state.reset_idle_timers();
-            let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
-            wakeup_pin.rtcio_pulldown(false);
-            wakeup_pin.rtcio_pullup(true);
-            let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
-            let ext1 = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(
-                &mut pins,
-                esp_hal::rtc_cntl::sleep::WakeupLevel::Low,
-            );
-
-            let elapsed_us = now_us.saturating_sub(last_activity_us);
-            let mut sleep_ms = 5_000u64;
-            if let ActiveScreen::Reader(ref reader) = current_screen
-                && reader.has_dirty_progress()
-            {
-                let rem_us = 5_000_000u64.saturating_sub(elapsed_us);
-                sleep_ms = sleep_ms.min(rem_us / 1000);
-            }
-            if sleep_minutes > 0 {
-                let timeout_us = u64::from(sleep_minutes) * 60 * 1_000_000;
-                let rem_us = timeout_us.saturating_sub(elapsed_us);
-                sleep_ms = sleep_ms.min(rem_us / 1000);
-            }
-            let sleep_ms = sleep_ms.clamp(100, 5_000);
-
-            let timer = esp_hal::rtc_cntl::sleep::TimerWakeupSource::new(
-                core::time::Duration::from_millis(sleep_ms),
-            );
-            rtc.sleep_light(&[&ext1, &timer]);
+            // Wait via esp-rtos WAITI idle instead of rtc.sleep_light(), which on esp-hal 1.1.1
+            // does not mask TIMG0/RTOS interrupts or wait for wakeup and can trigger redraw/reboot
+            // loops on battery (especially after Wi-Fi/PHY has run). Deep sleep still handles
+            // long-term idle power via sleep_timeout and LongPress lock.
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(15)).await;
         } else {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
         }

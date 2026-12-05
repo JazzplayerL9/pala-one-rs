@@ -184,13 +184,16 @@ fn read_exact_file(
     total
 }
 
-/// Random-access reader over either a `.txt` or `.pbt` book with single-block caching.
+struct CachedChunk {
+    index: usize,
+    data: Vec<u8>,
+}
+
+/// Random-access reader over either a `.txt` or `.pbt` book with two-slot LRU caching.
 pub struct BookStream {
     filename: String,
     pbt_header: Option<PbtHeader>,
-    cached_block_idx: Option<usize>,
-    cached_block_data: Vec<u8>,
-    txt_cache_offset: Option<usize>,
+    slots: [Option<CachedChunk>; 2],
     logical_size: usize,
 }
 
@@ -233,9 +236,7 @@ impl BookStream {
         Some(Self {
             filename: String::from(filename),
             pbt_header,
-            cached_block_idx: None,
-            cached_block_data: Vec::new(),
-            txt_cache_offset: None,
+            slots: [None, None],
             logical_size,
         })
     }
@@ -243,6 +244,102 @@ impl BookStream {
     #[must_use]
     pub const fn logical_size(&self) -> usize {
         self.logical_size
+    }
+
+    fn chunk_size(&self) -> usize {
+        self.pbt_header
+            .as_ref()
+            .map_or(TXT_CACHE_BYTES, |h| h.block_size as usize)
+    }
+
+    fn load_chunk(
+        &mut self,
+        fs: &mut Filesystem<'_, PalaStorage>,
+        chunk_idx: usize,
+    ) -> bool {
+        if self.slots[0].as_ref().is_some_and(|c| c.index == chunk_idx) {
+            return true;
+        }
+        if self.slots[1].as_ref().is_some_and(|c| c.index == chunk_idx) {
+            self.slots.swap(0, 1);
+            return true;
+        }
+
+        let mut path_buf = [0u8; 64];
+        let Some(path) = build_root_path(&self.filename, &mut path_buf) else {
+            return false;
+        };
+
+        let loaded = if let Some(ref header) = self.pbt_header {
+            let Some((phys_start, phys_len)) = header.block_physical_range(chunk_idx) else {
+                return false;
+            };
+            let expected_len = header.expected_block_len(chunk_idx);
+            let mut decoded_opt = None;
+            let _ = fs.open_file_and_then(path, |file| {
+                if file.seek(SeekFrom::Start(phys_start)).is_ok() {
+                    let mut rec = vec![0u8; phys_len];
+                    if read_exact_file(file, &mut rec) == phys_len
+                        && let Ok(dec) = decode_block(&rec, expected_len)
+                    {
+                        decoded_opt = Some(dec);
+                    }
+                }
+                Ok(())
+            });
+            decoded_opt
+        } else {
+            let start = chunk_idx.saturating_mul(TXT_CACHE_BYTES);
+            if start >= self.logical_size {
+                return false;
+            }
+            let to_read = core::cmp::min(self.logical_size - start, TXT_CACHE_BYTES);
+            let mut buf = vec![0u8; to_read];
+            let mut got = 0;
+            let _ = fs.open_file_and_then(path, |file| {
+                if file.seek(SeekFrom::Start(start as u32)).is_ok() {
+                    got = read_exact_file(file, &mut buf);
+                }
+                Ok(())
+            });
+            buf.truncate(got);
+            (got > 0).then_some(buf)
+        };
+
+        let Some(data) = loaded else {
+            return false;
+        };
+
+        let prev = self.slots[0].take();
+        self.slots[1] = prev;
+        self.slots[0] = Some(CachedChunk {
+            index: chunk_idx,
+            data,
+        });
+        true
+    }
+
+    /// Warm up cached chunks covering `[offset, offset + len)` so the next page turn is instant.
+    pub fn prefetch_at(
+        &mut self,
+        fs: &mut Filesystem<'_, PalaStorage>,
+        offset: usize,
+        len: usize,
+    ) {
+        if offset >= self.logical_size || len == 0 {
+            return;
+        }
+        let chunk_sz = self.chunk_size();
+        if chunk_sz == 0 {
+            return;
+        }
+        let first_chunk = offset / chunk_sz;
+        let end = offset.saturating_add(len).min(self.logical_size);
+        let last_chunk = end.saturating_sub(1) / chunk_sz;
+        let _ = self.load_chunk(fs, first_chunk);
+        if last_chunk == first_chunk + 1 {
+            let _ = self.load_chunk(fs, last_chunk);
+        }
     }
 
     /// Read up to `out.len()` decoded UTF-8 bytes starting at logical byte `offset`.
@@ -255,88 +352,30 @@ impl BookStream {
         if offset >= self.logical_size || out.is_empty() {
             return 0;
         }
-        let Some(ref header) = self.pbt_header else {
-            let max_read = core::cmp::min(out.len(), self.logical_size - offset);
-            if let Some(base) = self.txt_cache_offset
-                && offset >= base
-                && offset.saturating_add(max_read) <= base.saturating_add(self.cached_block_data.len())
-            {
-                let rel = offset - base;
-                out[..max_read].copy_from_slice(&self.cached_block_data[rel..rel + max_read]);
-                return max_read;
-            }
-
-            let mut path_buf = [0u8; 64];
-            let Some(path) = build_root_path(&self.filename, &mut path_buf) else {
-                return 0;
-            };
-            let to_read = core::cmp::min(
-                self.logical_size - offset,
-                core::cmp::max(max_read, TXT_CACHE_BYTES),
-            );
-            self.cached_block_data.resize(to_read, 0);
-            let mut got = 0;
-            let _ = fs.open_file_and_then(path, |file| {
-                if file.seek(SeekFrom::Start(offset as u32)).is_ok() {
-                    got = read_exact_file(file, &mut self.cached_block_data);
-                }
-                Ok(())
-            });
-            self.cached_block_data.truncate(got);
-            if got > 0 {
-                self.txt_cache_offset = Some(offset);
-                let copy_len = core::cmp::min(max_read, got);
-                out[..copy_len].copy_from_slice(&self.cached_block_data[..copy_len]);
-                return copy_len;
-            }
-            self.txt_cache_offset = None;
+        let chunk_sz = self.chunk_size();
+        if chunk_sz == 0 {
             return 0;
-        };
-
-        let block_size = header.block_size as usize;
+        }
         let max_read = core::cmp::min(out.len(), self.logical_size - offset);
         let mut written = 0;
 
         while written < max_read {
             let pos = offset + written;
-            let block_idx = pos / block_size;
-            let in_block = pos % block_size;
+            let chunk_idx = pos / chunk_sz;
+            let in_chunk = pos % chunk_sz;
 
-            if self.cached_block_idx != Some(block_idx) {
-                let Some((phys_start, phys_len)) = header.block_physical_range(block_idx) else {
-                    break;
-                };
-                let expected_len = header.expected_block_len(block_idx);
-                let mut path_buf = [0u8; 64];
-                let Some(path) = build_root_path(&self.filename, &mut path_buf) else {
-                    break;
-                };
-                let mut decoded_opt = None;
-                let _ = fs.open_file_and_then(path, |file| {
-                    if file.seek(SeekFrom::Start(phys_start)).is_ok() {
-                        let mut rec = vec![0u8; phys_len];
-                        if read_exact_file(file, &mut rec) == phys_len
-                            && let Ok(dec) = decode_block(&rec, expected_len)
-                        {
-                            decoded_opt = Some(dec);
-                        }
-                    }
-                    Ok(())
-                });
-                let Some(dec) = decoded_opt else {
-                    break;
-                };
-                self.cached_block_data = dec;
-                self.cached_block_idx = Some(block_idx);
-            }
-
-            if in_block >= self.cached_block_data.len() {
+            if !self.load_chunk(fs, chunk_idx) {
                 break;
             }
-            let avail = self.cached_block_data.len() - in_block;
+            let Some(ref chunk) = self.slots[0] else {
+                break;
+            };
+            if in_chunk >= chunk.data.len() {
+                break;
+            }
+            let avail = chunk.data.len() - in_chunk;
             let take = core::cmp::min(avail, max_read - written);
-            out[written..written + take]
-                .copy_from_slice(&self.cached_block_data[in_block..in_block + take]);
+            out[written..written + take].copy_from_slice(&chunk.data[in_chunk..in_chunk + take]);
             written += take;
         }
 

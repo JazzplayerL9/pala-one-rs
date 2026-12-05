@@ -1,32 +1,140 @@
-//! Single-button gesture decoder for the Pala One E-Reader.
+//! Interrupt-driven single-button frontend for the Pala One E-Reader.
 //!
-//! Matches `pala-one-firmware` click timings: 14 ms debounce, 175 ms inter-click
-//! silence gap, 550 ms max multi-click sequence duration, and 850 ms long press.
+//! Captures timestamped GPIO0 edges in an IRAM ISR ring buffer so clicks that
+//! arrive during slow e-ink redraws are preserved accurately and classified by
+//! [`pala_core::input::ButtonClassifier`].
 
-use esp_hal::time::{Duration, Instant};
+use core::cell::RefCell;
 
-const DEBOUNCE_WINDOW: Duration = Duration::from_millis(14);
-const MULTI_CLICK_GAP: Duration = Duration::from_millis(175);
-const MAX_SEQUENCE_DURATION: Duration = Duration::from_millis(550);
-const LONG_PRESS_DURATION: Duration = Duration::from_millis(850);
+use critical_section::Mutex;
+use esp_hal::time::Instant;
+pub use pala_core::input::ButtonEvent;
+use pala_core::input::{
+    ButtonClassifier, ButtonEdge, EDGE_QUEUE_CAPACITY, ISR_OVERFLOW_RECOVER_THRESHOLD,
+};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ButtonEvent {
-    None,
-    ShortPress,
-    DoublePress,
-    TriplePress,
-    LongPress,
+struct EdgeQueue {
+    edges: [ButtonEdge; EDGE_QUEUE_CAPACITY],
+    head: usize,
+    tail: usize,
+    isr_drop_count: u32,
 }
 
+impl EdgeQueue {
+    const fn new() -> Self {
+        Self {
+            edges: [ButtonEdge {
+                pressed: false,
+                time_ms: 0,
+            }; EDGE_QUEUE_CAPACITY],
+            head: 0,
+            tail: 0,
+            isr_drop_count: 0,
+        }
+    }
+}
+
+static EDGE_QUEUE: Mutex<RefCell<EdgeQueue>> = Mutex::new(RefCell::new(EdgeQueue::new()));
+
+#[esp_hal::ram]
+fn push_isr_edge(pressed: bool, time_ms: u64) {
+    critical_section::with(|cs| {
+        let mut q = EDGE_QUEUE.borrow_ref_mut(cs);
+        let next = (q.head + 1) % EDGE_QUEUE_CAPACITY;
+        if next == q.tail {
+            q.isr_drop_count = q.isr_drop_count.saturating_add(1);
+            return;
+        }
+        let head = q.head;
+        q.edges[head] = ButtonEdge { pressed, time_ms };
+        q.head = next;
+    });
+}
+
+#[esp_hal::handler]
+fn gpio0_isr() {
+    let gpio = esp_hal::peripherals::GPIO::regs();
+    if (gpio.status().read().bits() & 1) == 0 {
+        return;
+    }
+    gpio.status_w1tc().write(|w| unsafe { w.bits(1) });
+    let pressed = (gpio.in_().read().bits() & 1) == 0;
+    let time_ms = Instant::now().duration_since_epoch().as_millis();
+    push_isr_edge(pressed, time_ms);
+}
+
+/// Attach the GPIO0 `AnyEdge` interrupt handler and reset any stale queued edges.
+pub fn install_button_interrupt(
+    io_mux: esp_hal::peripherals::IO_MUX<'_>,
+    button: &mut esp_hal::gpio::Input<'_>,
+) {
+    let mut io = esp_hal::gpio::Io::new(io_mux);
+    io.set_interrupt_handler(gpio0_isr);
+    clear_edge_queue();
+    button.clear_interrupt();
+    button.listen(esp_hal::gpio::Event::AnyEdge);
+}
+
+/// Discard all buffered ISR edges and reset the overflow drop counter.
+pub fn clear_edge_queue() {
+    critical_section::with(|cs| {
+        let mut q = EDGE_QUEUE.borrow_ref_mut(cs);
+        q.head = 0;
+        q.tail = 0;
+        q.isr_drop_count = 0;
+    });
+}
+
+/// Returns `true` when at least one unconsumed edge is sitting in the ISR queue.
+#[must_use]
+pub fn has_queued_edges() -> bool {
+    critical_section::with(|cs| {
+        let q = EDGE_QUEUE.borrow_ref(cs);
+        q.head != q.tail
+    })
+}
+
+fn peek_edge() -> Option<ButtonEdge> {
+    critical_section::with(|cs| {
+        let q = EDGE_QUEUE.borrow_ref(cs);
+        if q.head == q.tail {
+            None
+        } else {
+            Some(q.edges[q.tail])
+        }
+    })
+}
+
+fn pop_edge() -> Option<ButtonEdge> {
+    critical_section::with(|cs| {
+        let mut q = EDGE_QUEUE.borrow_ref_mut(cs);
+        if q.head == q.tail {
+            None
+        } else {
+            let edge = q.edges[q.tail];
+            q.tail = (q.tail + 1) % EDGE_QUEUE_CAPACITY;
+            Some(edge)
+        }
+    })
+}
+
+fn check_overflow_and_reset() -> bool {
+    critical_section::with(|cs| {
+        let mut q = EDGE_QUEUE.borrow_ref_mut(cs);
+        if q.isr_drop_count > ISR_OVERFLOW_RECOVER_THRESHOLD {
+            q.head = 0;
+            q.tail = 0;
+            q.isr_drop_count = 0;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Stateful button input consumer wrapping [`ButtonClassifier`] and the ISR queue.
 pub struct ButtonState {
-    last_press_time: Option<Instant>,
-    last_release_time: Option<Instant>,
-    first_release_time: Option<Instant>,
-    last_edge_time: Option<Instant>,
-    is_pressed: bool,
-    click_count: u8,
-    long_press_fired: bool,
+    classifier: ButtonClassifier,
 }
 
 impl Default for ButtonState {
@@ -37,109 +145,48 @@ impl Default for ButtonState {
 
 impl ButtonState {
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            last_press_time: None,
-            last_release_time: None,
-            first_release_time: None,
-            last_edge_time: None,
-            is_pressed: false,
-            click_count: 0,
-            long_press_fired: false,
+            classifier: ButtonClassifier::new(),
         }
     }
 
-    /// Returns `true` when no press is active and no multi-click sequence is pending.
+    /// Clear buffered edges and reset classifier state.
+    pub fn reset(&mut self) {
+        clear_edge_queue();
+        self.classifier.reset();
+    }
+
+    /// Suppress an already-held wake/transition press without dropping later clicks.
+    pub fn discard_wake_press(&mut self, held_now: bool) {
+        clear_edge_queue();
+        let now_ms = Instant::now().duration_since_epoch().as_millis();
+        self.classifier.discard_wake_press(held_now, now_ms);
+    }
+
+    /// Returns `true` when no press is active, no click sequence is pending, and the ISR queue is empty.
     #[must_use]
     pub fn is_idle(&self) -> bool {
-        !self.is_pressed && self.click_count == 0
+        self.classifier.is_idle() && !has_queued_edges()
     }
 
-    /// Clear idle edge/release timestamps before light sleep (`SYSTIMER` pauses during light sleep).
-    pub fn reset_idle_timers(&mut self) {
-        if self.is_idle() {
-            self.last_edge_time = None;
-            self.last_release_time = None;
-            self.first_release_time = None;
-        }
+    /// Returns `true` when the debounced button state is pressed.
+    #[must_use]
+    pub const fn is_pressed(&self) -> bool {
+        self.classifier.is_pressed()
     }
 
-    /// Update the button state and return any generated event.
-    /// `current_level` should be `true` if the button is physically pressed (e.g., LOW for pull-up).
-    pub fn update(&mut self, current_level: bool) -> ButtonEvent {
-        let now = Instant::now();
-        let mut event = ButtonEvent::None;
-
-        let debounced = self
-            .last_edge_time
-            .is_none_or(|t| now - t > DEBOUNCE_WINDOW);
-
-        if debounced && current_level && !self.is_pressed {
-            // Button just pressed
-            self.is_pressed = true;
-            self.long_press_fired = false;
-            self.last_press_time = Some(now);
-            self.last_edge_time = Some(now);
-
-            if let Some(release) = self.last_release_time {
-                if now - release <= MULTI_CLICK_GAP {
-                    self.click_count += 1;
-                } else {
-                    self.click_count = 1;
-                    self.first_release_time = None;
-                }
-            } else {
-                self.click_count = 1;
-                self.first_release_time = None;
-            }
-        } else if debounced && !current_level && self.is_pressed {
-            // Button just released
-            self.is_pressed = false;
-            self.last_release_time = Some(now);
-            self.last_edge_time = Some(now);
-            if self.click_count == 1 && self.first_release_time.is_none() {
-                self.first_release_time = Some(now);
-            }
-
-            // If we fired a long press, clear the click count so we don't trigger anything else
-            if self.long_press_fired {
-                self.click_count = 0;
-                self.first_release_time = None;
-            }
+    /// Poll buffered ISR edges (or reconcile physical level if empty) and emit one gesture.
+    pub fn poll(&mut self, physical_pressed: bool) -> ButtonEvent {
+        if check_overflow_and_reset() {
+            self.classifier.reset();
+            return ButtonEvent::None;
         }
-
-        // While pressed, check for long press
-        if self.is_pressed
-            && !self.long_press_fired
-            && let Some(press) = self.last_press_time
-            && now - press > LONG_PRESS_DURATION
-        {
-            self.long_press_fired = true;
-            self.click_count = 0;
-            self.first_release_time = None;
-            return ButtonEvent::LongPress;
+        let now_ms = Instant::now().duration_since_epoch().as_millis();
+        let ev = self.classifier.poll_edges(now_ms, peek_edge, pop_edge);
+        if ev == ButtonEvent::None && !has_queued_edges() {
+            return self.classifier.reconcile_level(physical_pressed, now_ms);
         }
-
-        // Check if click gap or max sequence duration elapsed
-        if !self.is_pressed && self.click_count > 0 {
-            let gap_elapsed = self
-                .last_release_time
-                .is_some_and(|r| now - r > MULTI_CLICK_GAP);
-            let seq_elapsed = self
-                .first_release_time
-                .is_some_and(|r| now - r > MAX_SEQUENCE_DURATION);
-            if gap_elapsed || seq_elapsed {
-                event = match self.click_count {
-                    1 => ButtonEvent::ShortPress,
-                    2 => ButtonEvent::DoublePress,
-                    _ => ButtonEvent::TriplePress,
-                };
-                self.click_count = 0;
-                self.first_release_time = None;
-                self.last_release_time = None;
-            }
-        }
-
-        event
+        ev
     }
 }

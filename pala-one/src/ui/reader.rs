@@ -23,6 +23,7 @@ enum ReaderOverlay {
     Bookmarks,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct ReaderScreen {
     filename: String,
     stream: Option<BookStream>,
@@ -38,6 +39,8 @@ pub struct ReaderScreen {
     overlay: ReaderOverlay,
     menu_cursor: usize,
     bookmark_cursor: usize,
+    prefetch_pending: bool,
+    stats_dirty: bool,
 }
 
 impl ReaderScreen {
@@ -58,12 +61,50 @@ impl ReaderScreen {
             overlay: ReaderOverlay::None,
             menu_cursor: 0,
             bookmark_cursor: 0,
+            prefetch_pending: false,
+            stats_dirty: false,
         }
     }
 
     #[must_use]
     pub const fn has_dirty_progress(&self) -> bool {
         self.progress_dirty
+    }
+
+    #[must_use]
+    pub const fn needs_periodic_flush(&self) -> bool {
+        self.progress_dirty && self.unsaved_turns >= 5
+    }
+
+    #[must_use]
+    pub const fn has_dirty_stats(&self) -> bool {
+        self.stats_dirty
+    }
+
+    pub fn mark_stats_saved(&mut self) {
+        self.stats_dirty = false;
+    }
+
+    #[must_use]
+    pub const fn has_pending_prefetch(&self) -> bool {
+        self.prefetch_pending && matches!(self.overlay, ReaderOverlay::None)
+    }
+
+    /// Warm the `BookStream` cache for the next page while the reader sits idle.
+    pub fn prefetch_next_page(
+        &mut self,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    ) {
+        self.prefetch_pending = false;
+        if !matches!(self.overlay, ReaderOverlay::None) || self.current_page_bytes == 0 {
+            return;
+        }
+        let next_offset = self.page_offset.saturating_add(self.current_page_bytes);
+        if next_offset < self.file_size
+            && let Some(ref mut stream) = self.stream
+        {
+            stream.prefetch_at(fs, next_offset, 1024);
+        }
     }
 
     #[must_use]
@@ -293,6 +334,8 @@ impl Screen for ReaderScreen {
             let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
             if self.bookmarks.is_empty() {
                 let _ = Text::new("No bookmarks yet.", Point::new(10, 40), style).draw(display);
+                let hint_style = U8g2TextStyle::new(fonts::u8g2_font_helvR08_te, fg_color);
+                let _ = Text::new("Press to go back", Point::new(10, 62), hint_style).draw(display);
             } else {
                 if self.bookmark_cursor >= self.bookmarks.len() {
                     self.bookmark_cursor = self.bookmarks.len() - 1;
@@ -435,6 +478,7 @@ impl Screen for ReaderScreen {
                 .draw(display);
         }
 
+        self.prefetch_pending = true;
         Ok(())
     }
 
@@ -446,6 +490,12 @@ impl Screen for ReaderScreen {
     ) -> ButtonAction {
         if self.overlay == ReaderOverlay::Bookmarks {
             match event {
+                ButtonEvent::ShortPress | ButtonEvent::DoublePress | ButtonEvent::TriplePress
+                    if self.bookmarks.is_empty() =>
+                {
+                    self.overlay = ReaderOverlay::Menu;
+                    return ButtonAction::Redraw;
+                }
                 ButtonEvent::ShortPress if self.bookmarks.len() > 1 => {
                     self.bookmark_cursor = (self.bookmark_cursor + 1) % self.bookmarks.len();
                     return ButtonAction::Redraw;
@@ -465,7 +515,7 @@ impl Screen for ReaderScreen {
                         self.overlay = ReaderOverlay::None;
                         self.progress_dirty = true;
                         self.flush_progress(fs);
-                        return ButtonAction::Redraw;
+                        return ButtonAction::FullRedraw;
                     }
                 }
                 ButtonEvent::TriplePress => {
@@ -486,7 +536,7 @@ impl Screen for ReaderScreen {
                 ButtonEvent::DoublePress => match self.menu_cursor {
                     0 => {
                         self.overlay = ReaderOverlay::None;
-                        return ButtonAction::Redraw;
+                        return ButtonAction::FullRedraw;
                     }
                     1 => {
                         if self.file_size > 0 && self.page_offset < self.file_size {
@@ -496,7 +546,7 @@ impl Screen for ReaderScreen {
                             self.save_bookmarks(fs);
                         }
                         self.overlay = ReaderOverlay::None;
-                        return ButtonAction::Redraw;
+                        return ButtonAction::FullRedraw;
                     }
                     2 => {
                         self.bookmark_cursor = 0;
@@ -505,13 +555,16 @@ impl Screen for ReaderScreen {
                     }
                     _ => {
                         self.flush_progress(fs);
-                        stats.save(fs);
+                        if self.stats_dirty {
+                            stats.save(fs);
+                            self.stats_dirty = false;
+                        }
                         return ButtonAction::Switch(ScreenType::BookList);
                     }
                 },
                 ButtonEvent::TriplePress => {
                     self.overlay = ReaderOverlay::None;
-                    return ButtonAction::Redraw;
+                    return ButtonAction::FullRedraw;
                 }
                 _ => {}
             }
@@ -519,7 +572,6 @@ impl Screen for ReaderScreen {
         }
 
         let mut changed = false;
-        let mut redraw = false;
         match event {
             crate::input::ButtonEvent::ShortPress
                 if self.current_page_bytes > 0
@@ -527,7 +579,7 @@ impl Screen for ReaderScreen {
             {
                 stats.pages_read += 1;
                 if stats.pages_read.is_multiple_of(10) {
-                    stats.save(fs);
+                    self.stats_dirty = true;
                 }
                 self.push_history(self.page_offset);
                 self.page_offset += self.current_page_bytes;
@@ -544,9 +596,13 @@ impl Screen for ReaderScreen {
             }
             ButtonEvent::TriplePress => {
                 self.flush_progress(fs);
+                if self.stats_dirty {
+                    stats.save(fs);
+                    self.stats_dirty = false;
+                }
                 self.menu_cursor = 0;
                 self.overlay = ReaderOverlay::Menu;
-                redraw = true;
+                return ButtonAction::FullRedraw;
             }
             _ => {}
         }
@@ -554,16 +610,9 @@ impl Screen for ReaderScreen {
         if changed {
             self.progress_dirty = true;
             self.unsaved_turns = self.unsaved_turns.saturating_add(1);
-            if self.unsaved_turns >= 5 {
-                self.flush_progress(fs);
-            }
             return ButtonAction::Redraw;
         }
-        if redraw {
-            ButtonAction::Redraw
-        } else {
-            ButtonAction::None
-        }
+        ButtonAction::None
     }
 }
 
