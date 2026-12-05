@@ -20,13 +20,13 @@ The original C++ [`pala-one-firmware`](https://github.com/PaulLagier/pala-one-fi
 ## Features
 
 - **Minimalist, Fast Reading**:
-  - Smart punctuation normalization, word/hyphen wrapping, debounced reading progress flash writes (flushed after 5 s idle, on screen exit, or before sleep), and persistent backward page history.
+  - Smart punctuation normalization, word/hyphen wrapping, debounced reading progress flash writes (flushed every 5 page turns, after 5 s idle, on screen exit, or before sleep), and persistent backward page history.
   - **Quick Resume & Sorted Library**: `"Continue: <book>"` shortcut at the top of the home menu and alphabetically sorted book list showing per-book `%` progress.
   - **Buffered Book Streams & Fast Display**: 2 KiB RAM read cache for plain `.txt` books alongside 4 KiB single-block RAM caching + CRC-32 verification for compressed `.pbt` (PBT1) containers (~2.5× more books in 6.50 MiB flash), 10 MHz SPI e-ink transfers, and no-op refresh suppression (`ButtonAction`).
 - **Typography & Display Settings**:
   - 2 font families (**Helvetica** & **OpenDyslexic**), 4 font sizes (`8pt`–`14pt`), adjustable line spacing (`+0px` to `+3px`), **Half Paragraph Gaps**, **Bionic Reading**, 3 margin presets (`Narrow`, `Normal`, `Wide`), Dark Mode, 180° screen rotation, Full / Minimal / Hidden status bar modes, configurable **Auto Full-Refresh** (`10`/`20`/`50` pages or `Off`), Sleep Timer (`1`/`2`/`5`/`15`/`30` min or `Never`), and **Sleep View** (`Screensaver` vs. `Keep Page`).
 - **Bookmarks, Statistics & About**:
-  - Triple-press in a book to add/remove bookmarks, jump to saved bookmarks, or return to your book list or library.
+  - Triple-press in a book to add/remove bookmarks, jump to saved bookmarks, or return to your book list.
   - Persisted **Statistics** screen (lifetime pages read & total button presses) and **About** screen (firmware version + gesture cheat sheet).
 - **Web Portal (AP & Station)**:
   - Drag-and-drop `.txt`, `.pbt`, or `.epub` books (**`.epub` files are converted offline in the browser**, with optional one-click **`.pbt` compression** before upload).

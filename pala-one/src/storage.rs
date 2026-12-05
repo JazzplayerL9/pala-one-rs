@@ -1,6 +1,6 @@
-//! `LittleFS2` NOR-flash storage driver for the ESP32-S3 `storage` partition.
+//! `LittleFS2` NOR-flash storage driver for the ESP32-S3 `spiffs` partition.
 //!
-//! Maps a 6.50 MB region starting at flash offset `0x180000` (`4096`-byte erase blocks,
+//! Maps a 6.50 MiB region starting at flash offset `0x180000` (`4096`-byte erase blocks,
 //! `128`-byte read/write, `512`-byte cache, `128`-byte lookahead) to [`littlefs2::driver::Storage`].
 
 use esp_storage::FlashStorage;

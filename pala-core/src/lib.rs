@@ -1,7 +1,8 @@
 //! Pure, hardware-independent (`no_std`) core logic for the Pala One E-Reader.
 //!
-//! Houses codecs, HTTP/URL helpers, bookmark management, and page-history serialization
-//! so they can be shared between the ESP32-S3 firmware (`pala-one`) and host unit tests.
+//! Houses `LiPo` OCV battery monitoring ([`battery`]), `PBT1` packed-book codecs
+//! ([`pbt`]), settings codecs, HTTP/URL helpers, bookmark management, and page-history
+//! serialization so they can be shared between `pala-one` and host unit tests.
 
 #![no_std]
 

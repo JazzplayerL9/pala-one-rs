@@ -5,9 +5,9 @@ This is a minimalist, `no_std` Rust firmware for the **Pala One E-Reader**, buil
 The goal of this firmware is to provide a fast, memory-safe, distraction-free reading experience utilizing the `esp-hal`, `esp-rtos` / `embassy`, `embedded-graphics`, and `littlefs2` ecosystems while maximizing flash space for books (**6.50 MiB** LittleFS).
 
 ## Features
-- **Library Management**: `"Continue"` shortcut on the home screen, alphabetically sorted `.txt` / `.pbt` (PBT1) book list with `%` progress, debounced progress saves, 2 KiB `.txt` + 4 KiB `.pbt` RAM read caching, and persistent backward page history.
+- **Library Management**: `"Continue"` shortcut on the home screen, alphabetically sorted `.txt` / `.pbt` (PBT1) book list with `%` progress, debounced progress saves (flushed every 5 page turns, after 5 s idle, on exit, or before sleep), 2 KiB `.txt` + 4 KiB `.pbt` RAM read caching, and persistent backward page history.
 - **Reading Typography & Anti-Ghosting**: Helvetica and OpenDyslexic fonts (`8pt`–`14pt`), adjustable line spacing (`+0px`–`+3px`), half paragraph gaps, Bionic Reading, 3 margin presets, Dark Mode, 180° screen rotation, Full / Minimal / Hidden reading status bar modes, and configurable periodic full refresh (`10`/`20`/`50` pages or `Off`).
-- **Bookmarks & Reader Menu**: Triple-press while reading to toggle bookmarks, jump to saved bookmarks, or return to the book list or library.
+- **Bookmarks & Reader Menu**: Triple-press while reading to toggle bookmarks, jump to saved bookmarks, or return to the book list.
 - **Web Portal (Wi-Fi AP & Station)**:
   - Drag and drop `.txt`, `.pbt`, or `.epub` books (`.epub` is converted offline in the browser, with optional in-browser `.pbt` compression).
   - Search inside any book and jump directly to a phrase/chapter offset (or jump by percentage), plus download books (`Save`) and export bookmarks (`BM`).

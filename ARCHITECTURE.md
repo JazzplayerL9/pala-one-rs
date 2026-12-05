@@ -1,6 +1,6 @@
 # Pala One Rust Firmware — Architecture & Feature Guide
 
-This document describes the architecture, hardware abstraction, storage layout, UI state machines, networking stack, and testing strategy of the **Pala One** ESP32-S3 e-reader firmware.
+This document describes the architecture, hardware abstraction, storage layout, UI state machines, networking stack, power management, and testing strategy of the **Pala One** ESP32-S3 e-reader firmware.
 
 ---
 
@@ -9,60 +9,74 @@ This document describes the architecture, hardware abstraction, storage layout, 
 | Crate | Purpose | Target |
 | :--- | :--- | :--- |
 | [`boards/heltec-wireless-paper`](boards/heltec-wireless-paper/Cargo.toml) | Board support & 250×122 e-ink display driver (`HeltecDisplay`) for Heltec Wireless Paper v1.1 / v1.2. | `xtensa-esp32s3-none-elf` |
-| [`pala-core`](pala-core/Cargo.toml) | Pure, hardware-independent (`no_std`) codecs, URL/HTTP parsers, bookmark & page-history logic. | Host (`x86_64`) & ESP32-S3 |
-| [`pala-one`](pala-one/Cargo.toml) | Main e-reader firmware binary (`esp-rtos` / Embassy async main loop, LittleFS2, UI, Wi-Fi/HTTP/DNS/DHCP/Improv). | `xtensa-esp32s3-none-elf` |
+| [`pala-core`](pala-core/Cargo.toml) | Pure, hardware-independent (`no_std`) codecs (`DeviceSettings`, `PBT1` + CRC-32), `LiPo` OCV battery monitor (`battery`), URL/HTTP helpers, bookmarks, page history, `insertion_sort_by`, and `progress_percent`. | Host (`x86_64`) & ESP32-S3 |
+| [`pala-one`](pala-one/Cargo.toml) | Main e-reader firmware binary (`esp-rtos` / Embassy async main loop, `LittleFS2`, `BookStream`, UI, Wi-Fi/HTTP/DNS/DHCP/Improv). | `xtensa-esp32s3-none-elf` |
+
+Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'`, and `codegen-units = 1`, producing a **764,768-byte** (~747 KiB) image (**50.7%** of the `1,507,328`-byte `factory` app partition in [`pala-one/partitions.csv`](pala-one/partitions.csv)).
 
 ---
 
-## 1. Hardware & Display (`HeltecDisplay`)
+## 1. Hardware, Display & Battery (`HeltecWirelessPaper`, `HeltecDisplay`)
 
-- **MCU**: ESP32-S3 running at max CPU clock (`CpuClock::max()`) with a 200 KB `esp-alloc` heap.
-- **Display**: 250×122 monochrome e-paper panel driven over SPI via `HeltecDisplay` ([display.rs](boards/heltec-wireless-paper/src/display.rs)).
-  - **Full vs. Fast Refresh**: `refresh()` performs a full waveform update (used on boot, sleep, lock, and settings changes); `refresh_fast()` performs partial/fast updates for page turns and menu navigation.
+- **MCU & Memory Safety**: ESP32-S3 running at `CpuClock::max()` with a 200 KiB `esp-alloc` heap, `esp-hal`'s built-in hardware stack-guard monitoring / minimum main-stack link check, and `#![deny(clippy::large_stack_frames)]` in [main.rs](pala-one/src/bin/main.rs).
+- **Display**: 250×122 monochrome e-paper panel driven over `SPI2` at **10 MHz** Mode 0 (`HeltecDisplay` in [display.rs](boards/heltec-wireless-paper/src/display.rs)), streaming the 4000-byte framebuffer in **512-byte** bursts. Defaults to `BoardRevision::V1_2` in [main.rs](pala-one/src/bin/main.rs) (selectable as `BoardRevision::V1_1`).
+  - **Full vs. Fast Refresh**: `refresh()` performs a full waveform update (used on boot, deep sleep, lock, opening a book, Settings changes/exit, and every `10`/`20`/`50` fast updates when Auto Full-Refresh is enabled); `refresh_fast()` performs partial/fast updates for page turns and menu navigation (and syncs the v1.2 `0x26` previous-frame buffer).
   - **180° Rotation**: `HeltecDisplay::set_rotated(bool)` flips `(x, y)` to `(249 - x, 121 - y)` in `DrawTarget::draw_iter`, rotating all screens, the status bar, and screensavers uniformly.
-- **Battery Monitoring**: ADC2 reads the battery voltage divider (`Attenuation::_11dB`), mapped linearly from raw ADC `2300..3000` to `0..100%` via `read_battery_percent` in [main.rs](pala-one/src/bin/main.rs).
+- **LoRa Radio Cold Sleep**: On boot, [board.rs](boards/heltec-wireless-paper/src/board.rs) resets the onboard SX1262 over `SPI3` (`8 MHz`) and sends `SetSleep` (`0x84 0x00`) so it does not linger in ~1.6 mA standby; during deep sleep, `LPWR::pad_hold` latches `CS` (`GPIO8`) and `NRESET` (`GPIO12`) high.
+- **Calibrated Battery Monitoring** ([battery.rs](pala-core/src/battery.rs), [main.rs](pala-one/src/bin/main.rs)):
+  - `GPIO19` (`battery_ctrl`) stays high-Z when idle to prevent leakage, is driven `LOW` for 5 ms during measurement, and feeds the 2:1 resistor divider on `GPIO20` (`ADC2`, `Attenuation::_11dB`, `AdcCalCurve`).
+  - Discards 2 warmup samples, captures 11 calibrated mV readings, computes `trimmed_mean_mv` * 2 (dropping the 2 lowest and 2 highest samples), and updates `BatteryMonitor` (20-point `LiPo` OCV LUT, EMA smoothing, charging detection at `>= 4230 mV` or `+40 mV` plug jump with hysteresis, and low-battery warning state).
+  - Readings are cached for **60 seconds** between status-bar draws to avoid blocking page turns.
 
 ---
 
-## 2. Single-Button Gesture Decoder (`input.rs`)
+## 2. Single-Button Gesture Decoder & Screen Dispatch (`input.rs`, `ui/mod.rs`)
 
-[`ButtonState`](pala-one/src/input.rs) debounces and classifies the active-low user button into four events:
+[`ButtonState`](pala-one/src/input.rs) debounces and classifies the active-low user button (`GPIO0`) into four events:
 
-- **`LongPress`**: Fires immediately once held for **> 800 ms**. Cancels any pending multi-click count.
-- **`ShortPress` / `DoublePress` / `TriplePress`**: Counted on each press within a **400 ms** inter-click window after release. Once 400 ms elapses without another press, the corresponding event is emitted.
+- **`LongPress`**: Fires immediately once held for **> 850 ms** and clears any pending click count.
+- **`ShortPress` / `DoublePress` / `TriplePress`**: `14 ms` debounce window, **175 ms** inter-click silence gap, and **550 ms** max multi-click sequence duration.
+- **Light-Sleep Timer Safety**: Before entering light sleep (`SYSTIMER` pauses while asleep), `is_idle()` verifies no press or sequence is pending and `reset_idle_timers()` clears stale edge/release timestamps.
+- **Zero-Wasted-Refresh Dispatch** ([ui/mod.rs](pala-one/src/ui/mod.rs)): Each [`Screen`](pala-one/src/ui/mod.rs) returns [`ButtonAction`](pala-one/src/ui/mod.rs) (`None`, `Redraw`, or `Switch(ScreenType)`), preventing unnecessary e-ink refreshes on boundary/no-op presses.
 
 ---
 
-## 3. Storage Layout & Safe Recovery (`storage.rs`, `storage_recovery.rs`)
+## 3. Storage Layout, `BookStream` & Safe Recovery (`storage.rs`, `book_stream.rs`, `storage_recovery.rs`)
 
-- **Partition**: 6.50 MB LittleFS2 volume starting at flash offset `0x180000` (`4096`-byte erase blocks, `128`-byte read/write, `512`-byte cache, `128`-byte lookahead). App partition `factory` is `0x170000` (1.44 MB).
+- **Partition**: `6.50 MiB` (`0x680000`) `LittleFS2` volume inside the `spiffs` partition starting at flash offset `0x180000` (`4096`-byte erase blocks, `128`-byte read/write, `512`-byte cache, `128`-byte lookahead). App partition `factory` is `0x170000` (`1.44 MiB` / `1,507,328` bytes).
+- **Buffered Book Access (`BookStream`)**: [book_stream.rs](pala-one/src/book_stream.rs) unifies random-access reads across plain `.txt` and packed `.pbt` (`PBT1`) books—maintaining a **2 KiB RAM read cache** for `.txt` files and a **4 KiB single-block decoded RAM cache** with IEEE CRC-32 verification for `.pbt` containers ([pbt.rs](pala-core/src/pbt.rs)).
 - **Safe Mount Recovery**: If `Filesystem::mount` fails at boot, [main.rs](pala-one/src/bin/main.rs) enters [`StorageRecoveryScreen`](pala-one/src/ui/storage_recovery.rs) instead of auto-formatting:
   - **Try Again** retries mounting without touching flash.
   - **Erase Storage** requires a two-step confirmation (**Cancel** / **Erase Everything** + `LongPress`), re-checks `mount` one final time, and only then formats LittleFS.
-- **Files on Flash**:
-  - `/<book>.txt`: Uploaded plain-text books.
+- **Files on Flash** ([settings.rs](pala-one/src/settings.rs)):
+  - `/<book>.txt` & `/<book>.pbt`: Uploaded plain-text and `PBT1`-compressed books.
   - `/.<book>.p`: Current reading byte offset (ASCII decimal).
   - `/.<book>.h`: Persistent backward page-turn history (up to 64 little-endian `u32` offsets via [`pala_core::page_history`](pala-core/src/page_history.rs)).
   - `/.<book>.bm`: Bookmarks (`offset\tlabel\n` lines via [`pala_core::bookmarks`](pala-core/src/bookmarks.rs)).
-  - `/.settings`: 6-byte binary [`DeviceSettings`](pala-core/src/settings_codec.rs) (`font_size`, `sleep_timeout`, `dark_mode`, `margins`, `is_locked`, `rotate_180`; backward-compatible with 4/5-byte payloads).
+  - `/.settings`: **13-byte** binary [`DeviceSettings`](pala-core/src/settings_codec.rs) (`font_size`, `sleep_timeout`, `dark_mode`, `margins`, `is_locked`, `rotate_180`, `status_bar_mode`, `line_spacing`, `half_para_gaps`, `bionic_reading`, `font_family`, `keep_page_on_sleep`, `full_refresh_every`; backward-compatible with shorter 4..12-byte payloads).
   - `/.statistics`: 32-byte binary [`Statistics`](pala-one/src/statistics.rs) (`pages_read`, `button_presses`, streaks, sessions).
+  - `/.last_book`: Last opened book shown as `"Continue: <book>"` in the Library menu.
+  - `/.wake_book`: Currently active book across deep sleep / USB resets, cleared on intentional exit from the reader.
   - `/.wifi_ssid` & `/.wifi_pass`: Saved Station Wi-Fi credentials.
   - `/sleep.bin`: Optional custom 250×122 1-bit screensaver (3904 bytes).
 
 ---
 
-## 4. Reading Engine, Bookmarks & Reader Menu (`ui/reader.rs`)
+## 4. Reading Engine, Typography, Bookmarks & Reader Menu (`ui/reader.rs`, `ui/fonts.rs`, `ui/statusbar.rs`)
 
-[`ReaderScreen`](pala-one/src/ui/reader.rs) streams 512-byte UTF-8 chunks from the current `page_offset`:
+[`ReaderScreen`](pala-one/src/ui/reader.rs) reads UTF-8 text from `BookStream` into a reusable **1024-byte** chunk buffer (`text_buf`):
 
-- **Smart Punctuation & Wrapping**: Normalizes curly quotes, dashes, and ellipses to ASCII equivalents, and wraps lines on whitespace and hyphens within the configured margin (`Narrow` = 2px, `Normal` = 8px, `Wide` = 16px) and font size (`8pt`, `10pt`, `12pt`, `14pt`).
-- **Progress & Bookmarks**:
-  - Bottom 4px progress bar proportional to `page_offset / file_size`.
-  - Top-right bookmark ribbon when the current `page_offset` is bookmarked.
-- **Controls**:
-  - `ShortPress`: Next page (pushes current offset to persistent `page_history`, increments `pages_read`).
-  - `DoublePress`: Previous page (pops from persistent `page_history`).
-  - `TriplePress`: Opens the **Reader Menu** (`Resume`, `Bookmark Page` / `Remove Bookmark`, `Bookmarks (N)`, `Back to Books`, `Library`).
+- **Typography & Layout**:
+  - Smart punctuation normalization, incremental O(N) word/hyphen wrapping, Helvetica and bundled `OpenDyslexic` bitmap faces (`8pt`–`14pt`), configurable line spacing (`+0px`–`+3px`), **Half Paragraph Gaps**, single-pass **Bionic Reading** ([fonts.rs](pala-one/src/ui/fonts.rs)), and 3 margins (`Narrow` = 2 px, `Normal` = 8 px, `Wide` = 16 px).
+- **Status Bar & Progress**:
+  - Three status bar modes (`Full` top bar + 4 px bottom bar, `Minimal` 1 px bottom progress line, or `Hidden`).
+  - Zero-allocation [`StatusBar::draw`](pala-one/src/ui/statusbar.rs) formats battery `%` on the stack and uses a fast path for non-truncated titles.
+  - Top-right 6×10 bookmark ribbon indicator when `page_offset` matches a saved bookmark.
+- **Debounced Persistence & Controls**:
+  - Progress (`/.<book>.p`) and page history (`/.<book>.h`) flush every **5 page turns**, after **5 s idle**, on opening the Reader Menu, on bookmark jumps, on exiting the book, or before sleep.
+  - `ShortPress`: Next page (pushes current offset to `page_history`, increments `pages_read` and persists `Statistics` every 10 pages).
+  - `DoublePress`: Previous page (pops from `page_history`, or estimates a word-aligned step back via `step_back_without_history` after a Web jump).
+  - `TriplePress`: Opens the 4-item **Reader Menu** overlay (`Resume`, `Bookmark Page` / `Remove Bookmark`, `Bookmarks (N)`, `Back to Books`) and the scrollable **Bookmarks** picker overlay.
 
 ---
 
@@ -71,46 +85,63 @@ This document describes the architecture, hardware abstraction, storage layout, 
 Entering **Upload** starts [`WebManager`](pala-one/src/web/mod.rs):
 
 1. **Station vs. AP Fallback**:
-   - If `.wifi_ssid` exists, `setup_station` attempts Wi-Fi association with a **15-second** `embassy_futures::select` timeout, then polls DHCPv4 with a **20-second** non-blocking timeout.
-   - If association or DHCP times out (or on `DoublePress` in [`UploadScreen`](pala-one/src/ui/upload.rs)), it cleanly falls back to **AP mode** (`Pala-One` at `192.168.71.1`).
+   - If `.wifi_ssid` exists, `setup_station` attempts Wi-Fi association (`15 s` cooperative timeout) and DHCPv4 (`20 s` non-blocking timeout) while watching GPIO0 so the user can cancel with a press; on failure, timeout, or `DoublePress` in [`UploadScreen`](pala-one/src/ui/upload.rs), it falls back to **AP mode** (`Pala-One` at `192.168.71.1`).
 2. **AP Services**:
    - **DHCP Server** ([dhcp.rs](pala-one/src/web/dhcp.rs)): UDP port 67, assigns `192.168.71.2`.
-   - **Captive-Portal DNS** ([dns.rs](pala-one/src/web/dns.rs)): UDP port 53, answers all queries with `192.168.71.1` (60s TTL).
-3. **Multi-Socket HTTP Server** ([http.rs](pala-one/src/web/http.rs)):
-   - Uses a **3-socket TCP pool** (16 KB RX / 4 KB TX per socket) so concurrent browser requests (`/favicon.ico`, speculative connections) do not stall.
-   - `GET /`: Streams [index.html](pala-one/src/web/index.html) with the live LittleFS book list and actual `available_blocks()` free space. Dropping `.epub` files converts them client-side (offline ZIP + `DecompressionStream('deflate-raw')` + OPF spine/HTML extraction) to `.txt` before uploading.
-   - `POST /upload?file=...`: Sanitizes filenames, rejects collisions with **`409 Conflict`** (unless `&overwrite=1`), checks free space (**`507 Insufficient Storage`**), and streams uploads via an 8 KB RAM buffer.
-   - `POST /del?file=...`: Deletes a file from LittleFS.
-   - `POST /wifi?ssid=...&pass=...`: Saves Station Wi-Fi credentials from the browser UI.
+   - **Captive-Portal DNS** ([dns.rs](pala-one/src/web/dns.rs)): UDP port 53, resolves all queries to `192.168.71.1` (60s TTL).
+3. **Multi-Socket HTTP Server** ([http.rs](pala-one/src/web/http.rs)) & Portal ([index.html](pala-one/src/web/index.html)):
+   - Manages a **3-socket TCP pool** (16 KiB RX / 4 KiB TX per socket, `10 s` idle/header and `30 s` transfer timeouts) so concurrent browser requests do not stall.
+   - `GET /`: Streams `index.html` with the sorted LittleFS book list, per-book `%`, and live free space. Client-side JS supports offline `.epub` -> `.txt` conversion, optional `.pbt` zlib compression, `Save` download, `BM` export, **Find & Jump**, and a 250×122 Floyd-Steinberg Lock Screen / Screensaver utility.
+   - `GET /favicon.ico`: Returns `204 No Content`.
+   - `GET /book-text?file=...`: Streams decoded UTF-8 book text (`.txt` or `.pbt`) for in-browser search.
+   - `GET /bookmarks?file=...`: Exports saved bookmarks (`offset`, `percent`, `label`) as JSON.
+   - `POST /upload?file=...`: Sanitizes flat filenames, rejects existing files unless `&overwrite=1` (`409 Conflict`), checks free space (`507 Insufficient Storage`), streams through a **16 KiB** RAM buffer, and validates `.pbt` headers + block CRC-32s on completion (`400 Bad Request` on invalid `.pbt`).
+   - `POST /progress?file=...&pct=...` (or `&offset=...`): Rejects while that file is actively uploading (`409 Conflict`), otherwise snaps to a UTF-8/word boundary and clears stale backward history.
+   - `POST /del?file=...`: Rejects while that file is actively uploading (`409 Conflict`), deletes the file plus sidecars (`.p`, `.h`, `.bm`), and clears matching `.last_book`/`.wake_book` markers.
+   - `POST /wifi?ssid=...&pass=...`: Saves Station Wi-Fi credentials to LittleFS.
 4. **Improv Wi-Fi Serial** ([web/mod.rs](pala-one/src/web/mod.rs)):
-   - Drains `UART0` bytes into `ImprovParser` for USB-serial provisioning (`CMD_GET_CURRENT_STATE`, `CMD_GET_DEVICE_INFO`, `CMD_WIFI_SETTINGS`, `CMD_GET_WIFI_NETWORKS`).
+   - Drains `UART0` bytes into `ImprovParser` for USB-serial provisioning (`CMD_WIFI_SETTINGS`, `CMD_GET_CURRENT_STATE`, `CMD_GET_DEVICE_INFO`, `CMD_GET_WIFI_NETWORKS`).
 
 ---
 
-## 6. Power Management & Deep Sleep (`main.rs`)
+## 6. Power Management, Light Sleep & Deep Sleep (`main.rs`, `board.rs`)
 
-- **Async Yield**: The main loop yields via `embassy_time::Timer::after` (2 ms when Wi-Fi is active, 10 ms when idle) instead of busy-waiting.
-- **Upload Inactivity Timeout**: HTTP traffic resets `last_activity_time` via `WebManager::take_activity()`. Upload mode sleeps after **5 minutes** of inactivity (or `sleep_timeout` if shorter) so an idle radio cannot drain the battery.
-- **Deep Sleep**: Draws `/sleep.bin` (or built-in `SLEEP_ICON`), saves `Statistics`, powers down `vext`/LoRa/display pins, and enters `rtc.sleep_deep` with `Ext1WakeupSource` on GPIO0 (`WakeupLevel::Low`).
+- **Adaptive Loop & Light Sleep**:
+  - When Wi-Fi is active: `embassy_futures::yield_now()` while busy, `2 ms` timer while idle.
+  - During active button holds/multi-click sequences: `5 ms` timer.
+  - When idle with Wi-Fi off: enters `rtc.sleep_light` with GPIO0 `Ext1` (`WakeupLevel::Low`) and an adaptive **`100 ms`–`5 s`** timer bounded by any pending 5 s reader progress flush and sleep timeout.
+- **Upload Inactivity Timeout**: HTTP traffic resets `last_activity_us` via `WebManager::take_activity()`. Upload mode sleeps after **5 minutes** of inactivity (or `sleep_timeout` if shorter).
+- **Deep Sleep & Accidental-Wake Guard**:
+  - Flushes pending settings and reader progress, saves `Statistics`, renders either the current reading page (when `keep_page_on_sleep` is enabled and no overlay is open) or `/sleep.bin` / `SLEEP_ICON` plus a 15×13 padlock badge when locked, runs `board.prepare_for_sleep()` (display sleep, `Vext` off, SX1262 pad hold, RTC pad isolation), and enters `rtc.sleep_deep` with `Ext1` wakeup on GPIO0 (`WakeupLevel::Low`).
+  - When waking while `is_locked` is set, [main.rs](pala-one/src/bin/main.rs) requires holding the button (~600 ms continuous boot hold or a `LongPress`) before unlocking, returning immediately to deep sleep on brief accidental presses, and uses `ignore_until_release` so the unlock hold does not emit a stray click.
 
 ---
 
-## 7. Building & Testing
+## 7. Building, Flashing & Testing
 
 - **Host Unit Tests (`pala-core`)**:
   ```sh
   RUSTUP_TOOLCHAIN=stable RUSTFLAGS="" cargo test -p pala-core --target x86_64-unknown-linux-gnu
   ```
-- **Firmware Build & Flash (`pala-one`)** (requires `esp` toolchain; if `direnv` hasn't loaded `.envrc`, run `direnv allow` or `source .envrc`):
+- **Workspace Lints**:
   ```sh
-  cargo check -p pala-one
+  cargo clippy --workspace -- -D warnings
+  ```
+- **Firmware Build & Flash (`pala-one`)** (requires `esp` toolchain via `espup` and `espflash`):
+  ```sh
+  # Build, flash, and monitor
   cargo run --release -p pala-one
+
+  # Or build and flash without opening the monitor
+  cargo build --release -p pala-one
+  espflash flash --partition-table pala-one/partitions.csv target/xtensa-esp32s3-none-elf/release/pala-one
   ```
 
 ---
 
-## 8. Credits & Attribution
+## 8. Credits & License
 
-- Inspired by and compatible with the **Pala One** hardware & UX by **Paul Lagier** ([pala-one-firmware](https://github.com/PaulLagier/pala-one-firmware)).
-- The built-in `SLEEP_ICON` bitmap ([sleep_icon.rs](pala-one/src/ui/sleep_icon.rs)) originates from `pala_one_sleep_black_icon_v4.h` in `pala-one-firmware` (design & branding copyright © Paul Lagier).
-- Default button timing constants in [input.rs](pala-one/src/input.rs) (`14 ms` debounce, `175 ms` gap, `550 ms` sequence, `850 ms` long press) and the 15×13 padlock badge layout in [main.rs](pala-one/src/bin/main.rs) follow `pala-one-firmware`.
+- Built for the **Pala One** e-reader project created by **Paul Lagier** ([`pala-one-firmware`](https://github.com/PaulLagier/pala-one-firmware)).
+- The built-in `SLEEP_ICON` bitmap ([sleep_icon.rs](pala-one/src/ui/sleep_icon.rs)), default button click timings, padlock badge geometry, `LiPo` OCV battery curve, and `PBT1` packed-book specification derive from `pala-one-firmware` (design & branding copyright © Paul Lagier).
+- Bundled `OpenDyslexic` bitmap faces ([`pala-one/assets/fonts/`](pala-one/assets/fonts/OpenDyslexic-LICENSE)) are licensed under the **SIL Open Font License 1.1** (Copyright Abbie Gonzalez).
+- Firmware source in this repository is licensed under **GPLv3** — see [`LICENSE`](LICENSE).

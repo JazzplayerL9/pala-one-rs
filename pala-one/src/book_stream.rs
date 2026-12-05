@@ -1,6 +1,7 @@
 //! Unified random-access book stream supporting plain `.txt` and PBT1-compressed `.pbt` files.
 //!
-//! For `.pbt` books, at most one decoded 4096-byte block is cached in RAM at a time.
+//! Maintains a 2 KiB RAM read cache for `.txt` books and at most one decoded 4096-byte
+//! block in RAM at a time for `.pbt` books.
 
 use alloc::string::String;
 use alloc::vec;

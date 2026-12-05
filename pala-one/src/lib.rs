@@ -1,8 +1,9 @@
 //! Pala One E-Reader Firmware Library.
 //!
-//! Provides hardware-backed storage ([`storage`]), single-button gesture decoding
-//! ([`input`]), persistent settings and reading statistics ([`settings`], [`statistics`]),
-//! e-ink UI screens ([`ui`]), and the Wi-Fi / Improv Serial web portal ([`web`]).
+//! Provides hardware-backed storage ([`storage`]), buffered `.txt`/`.pbt` book streaming
+//! ([`book_stream`]), single-button gesture decoding ([`input`]), persistent settings and
+//! reading statistics ([`settings`], [`statistics`]), e-ink UI screens ([`ui`]), and the
+//! Wi-Fi / Improv Serial web portal ([`web`]).
 
 #![no_std]
 

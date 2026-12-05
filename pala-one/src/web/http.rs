@@ -6,12 +6,14 @@
 //! - `GET /favicon.ico`: Returns `204 No Content` immediately so browsers do not stall.
 //! - `GET /book-text?file=...`: Streams decoded UTF-8 book text (`.txt` or `.pbt`) for
 //!   in-browser full-text search & jump.
+//! - `GET /bookmarks?file=...`: Exports saved bookmarks (`offset`, `percent`, `label`) as JSON.
 //! - `POST /upload?file=...`: Validates filename & free space (`507`), rejects existing
 //!   files unless `&overwrite=1` (`409`), validates `.pbt` containers on completion, and
-//!   streams incoming bytes through a 16 KB RAM buffer to `LittleFS`.
-//! - `POST /progress?file=...&pct=...` or `&offset=...`: Jumps reading progress with
-//!   UTF-8 boundary snapping.
-//! - `POST /del?file=...`: Deletes a book (plus sidecars) or screensaver from `LittleFS`.
+//!   streams incoming bytes through a 16 KiB RAM buffer to `LittleFS`.
+//! - `POST /progress?file=...&pct=...` or `&offset=...`: Rejects concurrent uploads with
+//!   `409 Conflict`, otherwise jumps reading progress with UTF-8/word boundary snapping.
+//! - `POST /del?file=...`: Rejects concurrent uploads with `409 Conflict`, otherwise deletes
+//!   a book (plus sidecars) or screensaver from `LittleFS`.
 //! - `POST /wifi?ssid=...&pass=...`: Persists Station Wi-Fi credentials to `LittleFS`.
 
 extern crate alloc;
