@@ -11,9 +11,9 @@ The goal of this firmware is to provide a fast, memory-safe, distraction-free re
 - **Web Portal (Wi-Fi AP & Station)**:
   - Reachable at **`http://pala-one.local/`** (mDNS / DNS-SD) or IP (`192.168.71.1` in AP mode).
   - Drag and drop `.txt`, `.pbt`, or `.epub` books (`.epub` is converted offline in the browser, with optional in-browser `.pbt` compression).
-  - Search inside any book and jump directly to a phrase/chapter offset (or jump by percentage), plus download books (`Save`) and export bookmarks (`BM`).
+  - View cached page counts (`p.cur/total`), search inside any book, jump directly to a **1-based page number** (e.g. `42`) or percentage (e.g. `50%`), **Reset** progress, **Rename** books (preserving sidecars), download books (`Save`), and export bookmarks (`BM`).
   - Convert any PNG/JPG/WebP or `sleep.bin` into a 250×122 1-bit lock screen with Floyd-Steinberg dithering.
-  - Configure home Wi-Fi via Web UI (**Scan** nearby networks or manual SSID) or Improv Wi-Fi Serial over USB (with network scanning and verified-before-save provisioning), with concurrent-upload `HTTP 409` protection on deletes/jumps and a 5-minute Upload inactivity timeout.
+  - Configure home Wi-Fi via Web UI (**Scan** nearby networks or manual SSID) or Improv Wi-Fi Serial over USB from any unlocked screen (with network scanning and verified-before-save provisioning), with concurrent-upload `HTTP 409` protection on deletes/renames/jumps and a 5-minute Upload inactivity timeout.
 - **Battery, Clock Scaling & Sleep**: Factory-calibrated ADC (`AdcCalCurve`) with post-Wi-Fi `ADC2` recovery/timeout, 60 s battery cache with charging/low-battery indicators, dynamic CPU scaling (`80 MHz` reading/idle, `240 MHz` burst for layout/prefetch/Wi-Fi), immediate Deep Sleep on lock (`LongPress`) with hold-to-unlock accidental-wake guard and compact padlock badge, zero-flash **Keep Page** warm wake, and single-shot resume (`/.wake_book`).
 - **Statistics & About**: Tracks lifetime pages read and total button presses (persisted to flash), plus an About screen showing firmware version and button gestures.
 
@@ -47,7 +47,7 @@ espflash flash --partition-table pala-one/partitions.csv target/xtensa-esp32s3-n
 2. Connect your computer or smartphone to the **Pala-One** Wi-Fi network (or use saved Station Wi-Fi).
 3. Open a browser and navigate to `http://pala-one.local/` (or `http://192.168.71.1/` / the displayed Station IP).
 4. Drag and drop `.txt`, `.pbt`, or `.epub` files to add books (keep **"Compress books as `.pbt`"** checked to fit ~2.5× more books).
-5. Use **Find** or **Jump %** beside any book to seek directly to a passage, or use the **Lock Screen / Screensaver** card to customize `sleep.bin`.
+5. Use **Find**, **Jump** (enter a page number or `%`), **Reset**, or **Rename** beside any book, or use the **Lock Screen / Screensaver** card to customize `sleep.bin`.
 
 ## Credits & Attribution
 - Built for the **Pala One** e-reader project by **Paul Lagier** ([pala-one-firmware](https://github.com/PaulLagier/pala-one-firmware)).

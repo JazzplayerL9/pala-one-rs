@@ -810,6 +810,29 @@
                 .catch(() => alert('Network error while updating progress.'));
         }
 
+        function resetProgress(filename) {
+            if (!confirm(`Reset reading progress for "${filename}" to 0%?`)) return;
+            fetch('/progress?file=' + encodeURIComponent(filename) + '&reset=1', { method: 'POST' })
+                .then(async res => {
+                    if (res.ok) window.location.reload();
+                    else alert(await res.text() || 'Failed to reset progress.');
+                })
+                .catch(() => alert('Network error while resetting progress.'));
+        }
+
+        function renameBook(filename) {
+            const val = prompt(`Rename "${filename}" to:`, filename);
+            if (val === null) return;
+            const trimmed = val.trim();
+            if (!trimmed || trimmed === filename) return;
+            fetch('/rename?from=' + encodeURIComponent(filename) + '&to=' + encodeURIComponent(trimmed), { method: 'POST' })
+                .then(async res => {
+                    if (res.ok) window.location.reload();
+                    else alert(await res.text() || 'Failed to rename book.');
+                })
+                .catch(() => alert('Network error while renaming book.'));
+        }
+
         function downloadBook(filename) {
             window.location.href = '/book-text?file=' + encodeURIComponent(filename) + '&download=1';
         }

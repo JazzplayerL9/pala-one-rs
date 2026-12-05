@@ -283,6 +283,88 @@ fn set_book_progress(
     saved
 }
 
+fn reset_book_progress(
+    fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+    filename: &str,
+) -> bool {
+    let mut path_buf = [0u8; 64];
+    let Some(path) = build_lfs_path(filename, &mut path_buf) else {
+        return false;
+    };
+    if fs.metadata(path).is_err() {
+        return false;
+    }
+    for ext in [b"p".as_slice(), b"h".as_slice()] {
+        let mut meta_buf = [0u8; 64];
+        if let Some(meta_path) = build_meta_path(filename, ext, &mut meta_buf) {
+            let _ = fs.remove(meta_path);
+        }
+    }
+    true
+}
+
+fn rename_book(
+    fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), (&'static str, &'static str)> {
+    let Some(old_clean) = sanitize_flat_filename(old_name) else {
+        return Err(("400 Bad Request", "Invalid source filename."));
+    };
+    let Some(new_clean) = sanitize_flat_filename(new_name) else {
+        return Err(("400 Bad Request", "Invalid target filename."));
+    };
+    if old_clean == "sleep.bin" || new_clean == "sleep.bin" {
+        return Err(("400 Bad Request", "Cannot rename sleep.bin."));
+    }
+    if is_pbt_filename(old_clean) != is_pbt_filename(new_clean) {
+        return Err((
+            "400 Bad Request",
+            "Keep the same file extension (.txt or .pbt).",
+        ));
+    }
+    let mut old_buf = [0u8; 64];
+    let Some(old_path) = build_lfs_path(old_clean, &mut old_buf) else {
+        return Err(("400 Bad Request", "Invalid source filename."));
+    };
+    let mut new_buf = [0u8; 64];
+    let Some(new_path) = build_lfs_path(new_clean, &mut new_buf) else {
+        return Err(("400 Bad Request", "Target filename is too long."));
+    };
+    if fs.metadata(old_path).is_err() {
+        return Err(("404 Not Found", "Source book not found."));
+    }
+    if old_clean == new_clean {
+        return Ok(());
+    }
+    if fs.metadata(new_path).is_ok() {
+        return Err(("409 Conflict", "A file with that name already exists."));
+    }
+    if fs.rename(old_path, new_path).is_err() {
+        return Err(("500 Internal Server Error", "Failed to rename book."));
+    }
+    for ext in [
+        b"p".as_slice(),
+        b"h".as_slice(),
+        b"bm".as_slice(),
+        b"pc".as_slice(),
+    ] {
+        let mut old_mp_buf = [0u8; 64];
+        if let Some(old_mp) = build_meta_path(old_clean, ext, &mut old_mp_buf)
+            && fs.metadata(old_mp).is_ok()
+        {
+            let mut new_mp_buf = [0u8; 64];
+            if let Some(new_mp) = build_meta_path(new_clean, ext, &mut new_mp_buf) {
+                let _ = fs.rename(old_mp, new_mp);
+            } else {
+                let _ = fs.remove(old_mp);
+            }
+        }
+    }
+    crate::settings::rename_last_book_if_matches(fs, old_clean, new_clean);
+    Ok(())
+}
+
 fn remove_upload_if_incomplete(
     state: &HttpState,
     fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
@@ -442,6 +524,13 @@ fn build_book_list(
                 None => format!("{pct}% read"),
             };
             let current_page_attr = page_info.map_or(0, |(cur, _, _)| cur);
+            let reset_btn = if offset > 0 {
+                format!(
+                    "<button class='btn-delete' style='color:#94a3b8;border-color:rgba(148,163,184,0.35);' data-file=\"{escaped}\" onclick=\"resetProgress(this.dataset.file)\">Reset</button>"
+                )
+            } else {
+                String::new()
+            };
             let tag = if is_pbt_filename(&name) {
                 " &middot; PBT"
             } else {
@@ -449,7 +538,7 @@ fn build_book_list(
             };
             let _ = write!(
                 book_list,
-                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str}{tag} &middot; {progress_meta}</span></div><div style='display:flex;gap:0.35rem;flex-wrap:wrap;'><button class='btn-delete' style='color:#a78bfa;border-color:rgba(167,139,250,0.35);' data-file=\"{escaped}\" onclick=\"openSearch(this.dataset.file)\">Find</button><button class='btn-delete' style='color:var(--accent);border-color:rgba(56,189,248,0.35);' data-file=\"{escaped}\" data-pct=\"{pct}\" data-page=\"{current_page_attr}\" onclick=\"setProgress(this.dataset.file, Number(this.dataset.pct), Number(this.dataset.page))\">Jump</button><button class='btn-delete' style='color:#34d399;border-color:rgba(52,211,153,0.35);' data-file=\"{escaped}\" onclick=\"downloadBook(this.dataset.file)\">Save</button><button class='btn-delete' style='color:#fbbf24;border-color:rgba(251,191,36,0.35);' data-file=\"{escaped}\" onclick=\"downloadBookmarks(this.dataset.file)\">BM</button><button class='btn-delete' data-file=\"{escaped}\" onclick=\"deleteBook(this.dataset.file)\">Delete</button></div></li>"
+                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str}{tag} &middot; {progress_meta}</span></div><div style='display:flex;gap:0.35rem;flex-wrap:wrap;'><button class='btn-delete' style='color:#a78bfa;border-color:rgba(167,139,250,0.35);' data-file=\"{escaped}\" onclick=\"openSearch(this.dataset.file)\">Find</button><button class='btn-delete' style='color:var(--accent);border-color:rgba(56,189,248,0.35);' data-file=\"{escaped}\" data-pct=\"{pct}\" data-page=\"{current_page_attr}\" onclick=\"setProgress(this.dataset.file, Number(this.dataset.pct), Number(this.dataset.page))\">Jump</button>{reset_btn}<button class='btn-delete' style='color:#60a5fa;border-color:rgba(96,165,250,0.35);' data-file=\"{escaped}\" onclick=\"renameBook(this.dataset.file)\">Rename</button><button class='btn-delete' style='color:#34d399;border-color:rgba(52,211,153,0.35);' data-file=\"{escaped}\" onclick=\"downloadBook(this.dataset.file)\">Save</button><button class='btn-delete' style='color:#fbbf24;border-color:rgba(251,191,36,0.35);' data-file=\"{escaped}\" onclick=\"downloadBookmarks(this.dataset.file)\">BM</button><button class='btn-delete' data-file=\"{escaped}\" onclick=\"deleteBook(this.dataset.file)\">Delete</button></div></li>"
             );
         }
     }
@@ -683,18 +772,49 @@ fn dispatch_request(
                 offset: 0,
             };
         }
-        let pct = extract_query_param(req, "pct").and_then(|s| s.parse::<usize>().ok());
-        let offset = extract_query_param(req, "offset").and_then(|s| s.parse::<usize>().ok());
-        let page = extract_query_param(req, "page").and_then(|s| s.parse::<usize>().ok());
-        let ok = filename.is_some_and(|filename| {
-            set_book_progress(fs, settings, &filename, pct, offset, page)
-        });
+        let reset = extract_query_param(req, "reset").is_some_and(|v| v == "1" || v == "true");
+        let ok = if reset {
+            filename.is_some_and(|filename| reset_book_progress(fs, &filename))
+        } else {
+            let pct = extract_query_param(req, "pct").and_then(|s| s.parse::<usize>().ok());
+            let offset = extract_query_param(req, "offset").and_then(|s| s.parse::<usize>().ok());
+            let page = extract_query_param(req, "page").and_then(|s| s.parse::<usize>().ok());
+            filename.is_some_and(|filename| {
+                set_book_progress(fs, settings, &filename, pct, offset, page)
+            })
+        };
         HttpState::SendingResponse {
             response: if ok {
                 text_response("200 OK", "Progress updated!")
             } else {
                 text_response("400 Bad Request", "Invalid book or target position.")
             },
+            offset: 0,
+        }
+    } else if req.starts_with("POST /rename") {
+        let from = extract_query_param(req, "from");
+        let to = extract_query_param(req, "to");
+        let conflict = from
+            .as_deref()
+            .is_some_and(|n| active_upload_files.iter().any(|f| f == n))
+            || to
+                .as_deref()
+                .is_some_and(|n| active_upload_files.iter().any(|f| f == n));
+        if conflict {
+            return HttpState::SendingResponse {
+                response: text_response("409 Conflict", "File is currently being uploaded."),
+                offset: 0,
+            };
+        }
+        let response = match (from, to) {
+            (Some(old_name), Some(new_name)) => match rename_book(fs, &old_name, &new_name) {
+                Ok(()) => text_response("200 OK", "Renamed!"),
+                Err((status, msg)) => text_response(status, msg),
+            },
+            _ => text_response("400 Bad Request", "Missing source or target filename."),
+        };
+        HttpState::SendingResponse {
+            response,
             offset: 0,
         }
     } else if req.starts_with("GET /wifi/scan") {

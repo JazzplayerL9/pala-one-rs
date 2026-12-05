@@ -181,3 +181,16 @@ pub fn clear_last_book_if_matches(fs: &Filesystem<'_, PalaStorage>, filename: &s
     }
 }
 
+pub fn rename_last_book_if_matches(
+    fs: &Filesystem<'_, PalaStorage>,
+    old_name: &str,
+    new_name: &str,
+) {
+    if read_book_marker_raw(fs, littlefs2::path!("/.last_book")).as_deref() == Some(old_name) {
+        save_last_book(fs, new_name);
+    }
+    if read_book_marker_raw(fs, littlefs2::path!("/.wake_book")).as_deref() == Some(old_name) {
+        save_wake_book(fs, new_name);
+    }
+}
+

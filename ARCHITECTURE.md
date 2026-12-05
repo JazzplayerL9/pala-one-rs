@@ -92,16 +92,17 @@ Entering **Upload** raises the CPU to `240 MHz` and starts [`WebManager`](pala-o
    - **mDNS / DNS-SD Responder** ([`pala_core::mdns`](pala-core/src/mdns.rs), [mdns.rs](pala-one/src/web/mdns.rs)): UDP port 5353 (`224.0.0.251` via `smoltcp` multicast) advertises and answers `pala-one.local` and `_http._tcp.local` on both AP and Station interfaces.
 3. **Multi-Socket HTTP Server** ([http.rs](pala-one/src/web/http.rs)) & Portal ([index.html](pala-one/src/web/index.html)):
    - Manages a **3-socket TCP pool** (8 KiB RX / 4 KiB TX per socket, `10 s` idle/header and `30 s` transfer timeouts) so concurrent browser requests do not stall.
-   - `GET /`: Streams `index.html` with the sorted LittleFS book list, per-book `%`, and live free space. Client-side JS supports offline `.epub` -> `.txt` conversion, optional `.pbt` zlib compression, `Save` download, `BM` export, **Find & Jump**, a 250×122 Floyd-Steinberg Lock Screen / Screensaver utility, and **Scan** Wi-Fi picker.
+   - `GET /`: Streams `index.html` with the sorted LittleFS book list, cached per-book page/percent progress (`p.cur/total`), and live free space. Client-side JS supports offline `.epub` -> `.txt` conversion, optional `.pbt` zlib compression, `Rename`, `Reset` progress, `Save` download, `BM` export, **Find & Jump**, a 250×122 Floyd-Steinberg Lock Screen / Screensaver utility, and **Scan** Wi-Fi picker.
    - `GET /favicon.ico`: Returns `204 No Content`.
    - `GET /book-text?file=...`: Streams decoded UTF-8 book text (`.txt` or `.pbt`) for in-browser search (or `&download=1`).
    - `GET /bookmarks?file=...`: Exports saved bookmarks (`offset`, `percent`, `label`) as JSON.
    - `POST /upload?file=...`: Sanitizes flat filenames, rejects existing files unless `&overwrite=1` (`409 Conflict`), checks free space (`507 Insufficient Storage`), streams through an **8 KiB** RAM buffer, and validates `.pbt` headers + block CRC-32s incrementally (4 blocks per poll via a reusable [`PbtDecoder`](pala-core/src/pbt.rs); `400 Bad Request` on invalid `.pbt`).
-   - `POST /progress?file=...&pct=...` (or `&offset=...`): Rejects while that file is actively uploading (`409 Conflict`), otherwise snaps to a UTF-8/word boundary.
+   - `POST /progress?file=...&page=...` (or `&pct=...`, `&offset=...`, `&reset=1`): Rejects while that file is actively uploading (`409 Conflict`). `page=N` resolves 1-based pages via [`PC01`](pala-core/src/page_cache.rs) (extending `.pc` if needed), `reset=1` clears `.p`/`.h`, and `pct`/`offset` snap to a UTF-8/word boundary.
+   - `POST /rename?from=...&to=...`: Rejects if either file is actively uploading (`409 Conflict`), enforces matching `.txt`/`.pbt` extensions, renames the book plus `.p`/`.h`/`.bm`/`.pc` sidecars, and updates `.last_book`/`.wake_book`.
    - `POST /del?file=...`: Rejects while that file is actively uploading (`409 Conflict`), deletes the file plus sidecars (`.p`, `.h`, `.bm`, `.pc`), and clears matching `.last_book`/`.wake_book` markers.
    - `GET /wifi/scan` & `POST /wifi?ssid=...&pass=...`: Scans nearby 2.4 GHz networks (`format_wifi_scan_json`, `409` if uploading) and saves Station Wi-Fi credentials to LittleFS.
 4. **Improv Wi-Fi Serial** ([`pala_core::improv`](pala-core/src/improv.rs), [web/mod.rs](pala-one/src/web/mod.rs)):
-   - Drains `UART0` bytes into `ImprovParser` with newline-framed (`0x0A`) packets for USB-serial provisioning (`CMD_GET_CURRENT_STATE`, `CMD_GET_DEVICE_INFO`, Station + AP network scanning via `CMD_GET_WIFI_NETWORKS`, and verified-before-save `CMD_WIFI_SETTINGS` that writes credentials to flash only after DHCP succeeds).
+   - Services `UART0` both inside Upload mode (`WebManager::poll_improv`) and globally on any unlocked screen (`poll_idle_improv` with on-demand `240 MHz` `CpuBurst` and clean radio teardown) using newline-framed (`0x0A`) packets for USB-serial provisioning (`CMD_GET_CURRENT_STATE`, `CMD_GET_DEVICE_INFO`, Station/AP scanning via `CMD_GET_WIFI_NETWORKS`, and verified-before-save `CMD_WIFI_SETTINGS` that writes credentials to flash only after DHCP succeeds).
 
 ---
 
