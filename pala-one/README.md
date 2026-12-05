@@ -5,15 +5,16 @@ This is a minimalist, `no_std` Rust firmware for the **Pala One E-Reader**, buil
 The goal of this firmware is to provide a fast, memory-safe, distraction-free reading experience utilizing the `esp-hal`, `esp-rtos` / `embassy`, `embedded-graphics`, and `littlefs2` ecosystems while maximizing flash space for books (**6.50 MiB** LittleFS).
 
 ## Features
-- **Library Management**: `"Continue"` shortcut on the home screen, alphabetically sorted `.txt` / `.pbt` (PBT1) book list with `%` progress, debounced progress saves (flushed every 5 page turns, after 5 s idle, on exit, or before sleep), 2 KiB `.txt` + 4 KiB `.pbt` RAM read caching, and persistent backward page history.
+- **Library & Reading**: `"Continue"` shortcut on the home screen, alphabetically sorted `.txt` / `.pbt` (PBT1) book list with `%` progress, deterministic layout-stamped per-book page offset cache (`PC01` + CRC-32) with exact 1-based page numbers and exact backward paging, 2-slot LRU `BookStream` chunk caching (2 KiB `.txt` / 4 KiB `.pbt` + idle next-page prefetch), and deferred flash progress saves (`.p` every 5 turns; `.pc` on idle/menu/exit/sleep).
 - **Reading Typography & Anti-Ghosting**: Helvetica and OpenDyslexic fonts (`8pt`–`14pt`), adjustable line spacing (`+0px`–`+3px`), half paragraph gaps, Bionic Reading, 3 margin presets, Dark Mode, 180° screen rotation, Full / Minimal / Hidden reading status bar modes, and configurable periodic full refresh (`10`/`20`/`50` pages or `Off`).
-- **Bookmarks & Reader Menu**: Triple-press while reading to toggle bookmarks, jump to saved bookmarks, or return to the book list.
+- **Bookmarks & Reader Menu**: Triple-press while reading to toggle bookmarks, jump to saved bookmarks, or return to the book list (with automatic full refresh when opening/closing overlays).
 - **Web Portal (Wi-Fi AP & Station)**:
+  - Reachable at **`http://pala-one.local/`** (mDNS / DNS-SD) or IP (`192.168.71.1` in AP mode).
   - Drag and drop `.txt`, `.pbt`, or `.epub` books (`.epub` is converted offline in the browser, with optional in-browser `.pbt` compression).
   - Search inside any book and jump directly to a phrase/chapter offset (or jump by percentage), plus download books (`Save`) and export bookmarks (`BM`).
   - Convert any PNG/JPG/WebP or `sleep.bin` into a 250×122 1-bit lock screen with Floyd-Steinberg dithering.
-  - Configure home Wi-Fi via Web UI or Improv Wi-Fi Serial over USB (with network scanning and verified-before-save provisioning), with concurrent-upload `HTTP 409` protection on deletes/jumps and a 5-minute Upload inactivity timeout.
-- **Battery & Sleep**: Factory-calibrated ADC (`AdcCalCurve`) LiPo OCV battery gauge (cached 60 s between status-bar reads) with charging/low-battery indicators, adaptive idle Light Sleep (`100 ms`–`5 s` + GPIO0 wake) when Wi-Fi is off, immediate Deep Sleep on lock (`LongPress`) with hold-to-unlock accidental-wake guard and compact padlock badge, optional **Keep Page** sleep view, and auto-resume to the last open book.
+  - Configure home Wi-Fi via Web UI (**Scan** nearby networks or manual SSID) or Improv Wi-Fi Serial over USB (with network scanning and verified-before-save provisioning), with concurrent-upload `HTTP 409` protection on deletes/jumps and a 5-minute Upload inactivity timeout.
+- **Battery, Clock Scaling & Sleep**: Factory-calibrated ADC (`AdcCalCurve`) with post-Wi-Fi `ADC2` recovery/timeout, 60 s battery cache with charging/low-battery indicators, dynamic CPU scaling (`80 MHz` reading/idle, `240 MHz` burst for layout/prefetch/Wi-Fi), immediate Deep Sleep on lock (`LongPress`) with hold-to-unlock accidental-wake guard and compact padlock badge, zero-flash **Keep Page** warm wake, and single-shot resume (`/.wake_book`).
 - **Statistics & About**: Tracks lifetime pages read and total button presses (persisted to flash), plus an About screen showing firmware version and button gestures.
 
 ## Hardware Requirements
@@ -44,7 +45,7 @@ espflash flash --partition-table pala-one/partitions.csv target/xtensa-esp32s3-n
 ## Uploading Books & Screensavers
 1. In the main Library menu, select **Upload** (press button during Wi-Fi connect to cancel).
 2. Connect your computer or smartphone to the **Pala-One** Wi-Fi network (or use saved Station Wi-Fi).
-3. Open a browser and navigate to `http://192.168.71.1/` (or the displayed Station IP).
+3. Open a browser and navigate to `http://pala-one.local/` (or `http://192.168.71.1/` / the displayed Station IP).
 4. Drag and drop `.txt`, `.pbt`, or `.epub` files to add books (keep **"Compress books as `.pbt`"** checked to fit ~2.5× more books).
 5. Use **Find** or **Jump %** beside any book to seek directly to a passage, or use the **Lock Screen / Screensaver** card to customize `sleep.bin`.
 

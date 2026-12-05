@@ -131,6 +131,35 @@ impl<'d> HeltecDisplay<'d> {
         self.do_refresh(true)
     }
 
+    /// Seed the display controller's previous-frame RAM with `self.buffer` without updating
+    /// the physical panel, so the next `refresh_fast()` after a Keep-Page wake diffs cleanly.
+    pub fn sync_previous_frame(&mut self) -> Result<(), DisplayError> {
+        match self.revision {
+            BoardRevision::V1_1 => {
+                self.send_command(0x10)?;
+                self.send_frame_data()?;
+            }
+            BoardRevision::V1_2 => {
+                self.wait_until_idle();
+                self.send_command(0x11)?;
+                self.send_data(&[0x03])?;
+                self.send_command(0x44)?;
+                self.send_data(&[0x00, 0x0F])?;
+                self.send_command(0x45)?;
+                self.send_data(&[0x00, 0xF9])?;
+                self.send_command(0x4E)?;
+                self.send_data(&[0x00])?;
+                self.send_command(0x4F)?;
+                self.send_data(&[0x00])?;
+                self.send_command(0x26)?;
+                self.send_frame_data()?;
+                self.send_command(0x7F)?;
+                self.wait_until_idle();
+            }
+        }
+        Ok(())
+    }
+
     /// Put the e-ink display controller into hardware deep-sleep mode.
     pub fn sleep(&mut self, delay: &mut Delay) -> Result<(), DisplayError> {
         self.wait_until_idle();

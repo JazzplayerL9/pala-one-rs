@@ -63,15 +63,37 @@ fn gpio0_isr() {
     push_isr_edge(pressed, time_ms);
 }
 
-/// Attach the GPIO0 `AnyEdge` interrupt handler and reset any stale queued edges.
-pub fn install_button_interrupt(
+/// Attach the GPIO0 `AnyEdge` interrupt handler at the very start of boot before board/Vext init.
+///
+/// Clears RTC GPIO0 mux isolation, enables the internal pull-up, attaches `gpio0_isr`,
+/// and returns `true` if the button is currently physically pressed (`LOW`).
+#[must_use]
+pub fn install_early_button_interrupt(
     io_mux: esp_hal::peripherals::IO_MUX<'_>,
-    button: &mut esp_hal::gpio::Input<'_>,
-) {
-    let mut io = esp_hal::gpio::Io::new(io_mux);
+    gpio0: esp_hal::peripherals::GPIO0<'_>,
+) -> bool {
+    use esp_hal::gpio::{Event, Input, InputConfig, Io, Pull};
+    use esp_hal::peripherals::{RTC_IO, SENS};
+
+    SENS::regs()
+        .sar_peri_clk_gate_conf()
+        .modify(|_, w| w.iomux_clk_en().set_bit());
+    RTC_IO::regs()
+        .touch_pad(0)
+        .modify(|_, w| w.mux_sel().clear_bit().rde().clear_bit().rue().set_bit());
+
+    let mut button = Input::new(gpio0, InputConfig::default().with_pull(Pull::Up));
+    let mut io = Io::new(io_mux);
     io.set_interrupt_handler(gpio0_isr);
     clear_edge_queue();
     button.clear_interrupt();
+    button.listen(Event::AnyEdge);
+    button.is_low()
+}
+
+/// Re-enable `AnyEdge` interrupts on `board.button` after `HeltecWirelessPaper::new` without
+/// clearing edges already captured during early boot.
+pub fn re_enable_button_interrupt(button: &mut esp_hal::gpio::Input<'_>) {
     button.listen(esp_hal::gpio::Event::AnyEdge);
 }
 
@@ -157,11 +179,16 @@ impl ButtonState {
         self.classifier.reset();
     }
 
-    /// Suppress an already-held wake/transition press without dropping later clicks.
+    /// Suppress an already-held wake/transition press while clearing buffered edges.
     pub fn discard_wake_press(&mut self, held_now: bool) {
         clear_edge_queue();
         let now_ms = Instant::now().duration_since_epoch().as_millis();
         self.classifier.discard_wake_press(held_now, now_ms);
+    }
+
+    /// Suppress only the initial held wake press while keeping any subsequent queued edges.
+    pub fn discard_wake_release_keep_queue(&mut self, held_on_attach: bool) {
+        self.classifier.discard_wake_press(held_on_attach, 0);
     }
 
     /// Returns `true` when no press is active, no click sequence is pending, and the ISR queue is empty.

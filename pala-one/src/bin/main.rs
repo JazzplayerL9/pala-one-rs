@@ -392,10 +392,18 @@ async fn main(_spawner: Spawner) -> ! {
     // UART0 is used for Improv Wi-Fi Serial; keep esp_println logger disabled in normal builds.
     esp_alloc::heap_allocator!(size: 200 * 1024);
 
+    let woke_from_deep_sleep = matches!(
+        esp_hal::rtc_cntl::wakeup_cause(),
+        esp_hal::system::SleepSource::Ext1
+    );
+    let early_io_mux = unsafe { esp_hal::peripherals::IO_MUX::steal() };
+    let early_gpio0 = unsafe { esp_hal::peripherals::GPIO0::steal() };
+    let wake_held_early =
+        pala_one::input::install_early_button_interrupt(early_io_mux, early_gpio0);
+
     let mut board =
         HeltecWirelessPaper::new(peripherals, heltec_wireless_paper::BoardRevision::V1_2);
-    let io_mux = unsafe { esp_hal::peripherals::IO_MUX::steal() };
-    pala_one::input::install_button_interrupt(io_mux, &mut board.button);
+    pala_one::input::re_enable_button_interrupt(&mut board.button);
 
     // Setup UART0 for manual reading/writing (Improv Wi-Fi Serial provisioning)
     let mut uart = esp_hal::uart::Uart::new(
@@ -460,18 +468,17 @@ async fn main(_spawner: Spawner) -> ! {
     let mut web_manager: Option<pala_one::web::WebManager> = None;
 
     let mut global_settings = pala_one::settings::load_settings(&fs);
+    let was_locked_at_boot = global_settings.is_locked;
     let mut global_stats = pala_one::statistics::Statistics::load(&fs);
     board.display.set_rotated(global_settings.rotate_180);
 
     let lpwr = unsafe { esp_hal::peripherals::LPWR::steal() };
     let mut rtc = esp_hal::rtc_cntl::Rtc::new(lpwr);
 
-    // If woken while locked, require a hold to unlock; otherwise return to deep sleep.
-    // HeltecWirelessPaper::new spent ~150 ms stabilizing Vext, so if the button
-    // is continuously held from boot, wait ~600 ms more (~750 ms total).
-    if global_settings.is_locked {
+    if was_locked_at_boot {
+        // Seed unlock hold tracking; if woken via GPIO0, unlock loop checks continuous hold or LongPress.
         let wake_check_start = Instant::now();
-        let mut held_from_boot = board.button.is_low();
+        let mut held_from_boot = wake_held_early && board.button.is_low();
         let mut unlocked = false;
         while wake_check_start.elapsed().as_millis() < 1500 || board.button.is_low() {
             let pressed = board.button.is_low();
@@ -503,10 +510,11 @@ async fn main(_spawner: Spawner) -> ! {
                 None,
             );
         }
+        button_state.discard_wake_press(board.button.is_low());
+    } else if wake_held_early {
+        // Suppress only the wake press release without clearing any post-wake taps captured during init.
+        button_state.discard_wake_release_keep_queue(true);
     }
-
-    // Suppress only an already-held wake/unlock press without dropping subsequent clicks.
-    button_state.discard_wake_press(board.button.is_low());
 
     let mut current_screen = if let Some(book) = pala_one::settings::take_wake_book(&fs) {
         ActiveScreen::Reader(ReaderScreen::new(book))
@@ -534,6 +542,26 @@ async fn main(_spawner: Spawner) -> ! {
     );
     let mut last_battery_read_us = rtc.current_time_us();
     let mut fast_refresh_count: u8 = 0;
+
+    if woke_from_deep_sleep
+        && !was_locked_at_boot
+        && global_settings.keep_page_on_sleep
+        && matches!(current_screen, ActiveScreen::Reader(_))
+    {
+        // Keep-Page warm wake: seed reader state & controller previous-frame RAM without flashing the panel.
+        let _ = current_screen.draw(&mut board.display, &mut fs, &global_settings);
+        if should_draw_status_bar(&current_screen, &global_settings) {
+            let mut status_bar = pala_one::ui::statusbar::StatusBar {
+                title: current_screen.title(),
+                battery: last_battery,
+                dark_mode: global_settings.dark_mode,
+            };
+            let _ = status_bar.draw(&mut board.display);
+        }
+        let _ = board.display.sync_previous_frame();
+        needs_redraw = false;
+        force_full_refresh = false;
+    }
 
     // Drop to 80 MHz after boot init; layout/prefetch bursts and Wi-Fi will raise to 240 MHz.
     pala_one::power::set_cpu_freq(pala_one::power::CpuFreq::Low80);
