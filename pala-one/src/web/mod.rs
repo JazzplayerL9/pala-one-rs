@@ -13,137 +13,21 @@ pub mod dns;
 pub mod http;
 
 use esp_radio::wifi::{
-    AuthenticationMethod, Config as WifiConfig, WifiController, ap::AccessPointConfig,
-    sta::StationConfig,
+    AuthenticationMethod, Config as WifiConfig, DisconnectReason, WifiController, WifiError,
+    ap::AccessPointConfig,
+    scan::ScanConfig,
+    sta::{ScanMethod, StationConfig},
+};
+use pala_core::improv::{
+    CMD_GET_CURRENT_STATE, CMD_GET_DEVICE_INFO, CMD_GET_WIFI_NETWORKS, CMD_WIFI_SETTINGS,
+    ImprovError, ImprovParser, ImprovState, ParseResult, encode_error_packet,
+    encode_rpc_response, encode_state_packet, parse_wifi_settings,
 };
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{IpCidr, Ipv4Address, Ipv4Cidr, HardwareAddress};
 use esp_hal::time::{Duration, Instant as HalInstant};
-
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[repr(u8)]
-pub enum ImprovState {
-    AwaitingAuthorization = 0x01,
-    Authorized = 0x02,
-    Provisioning = 0x03,
-    Provisioned = 0x04,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[repr(u8)]
-pub enum ImprovError {
-    NoError = 0x00,
-    InvalidRpc = 0x01,
-    UnknownRpc = 0x02,
-    UnableToConnect = 0x03,
-    NotAuthorized = 0x04,
-    UnknownCommand = 0x05,
-}
-
-const TYPE_CURRENT_STATE: u8 = 0x01;
-const TYPE_ERROR_STATE: u8 = 0x02;
-const TYPE_RPC: u8 = 0x03;
-const TYPE_RPC_RESPONSE: u8 = 0x04;
-
-const CMD_WIFI_SETTINGS: u8 = 0x01;
-const CMD_GET_CURRENT_STATE: u8 = 0x02;
-const CMD_GET_DEVICE_INFO: u8 = 0x03;
-const CMD_GET_WIFI_NETWORKS: u8 = 0x04;
-
-struct ImprovParser {
-    buffer: [u8; 256],
-    position: usize,
-}
-
-enum ParseResult {
-    None,
-    InvalidChecksum,
-    RpcCommand { cmd: u8, data: alloc::vec::Vec<u8> },
-}
-
-impl ImprovParser {
-    fn new() -> Self {
-        Self {
-            buffer: [0u8; 256],
-            position: 0,
-        }
-    }
-    
-    fn feed(&mut self, byte: u8) -> ParseResult {
-        let pos = self.position;
-        
-        let is_valid = match pos {
-            0 => byte == b'I',
-            1 => byte == b'M',
-            2 => byte == b'P',
-            3 => byte == b'R',
-            4 => byte == b'O',
-            5 => byte == b'V',
-            6 => byte == 1, // version
-            _ => true,
-        };
-        
-        if !is_valid {
-            if byte == b'I' {
-                self.buffer[0] = b'I';
-                self.position = 1;
-            } else {
-                self.position = 0;
-            }
-            return ParseResult::None;
-        }
-        
-        if pos < 256 {
-            self.buffer[pos] = byte;
-            self.position += 1;
-        } else {
-            self.position = 0;
-            return ParseResult::None;
-        }
-        
-        if self.position > 8 {
-            let data_len = self.buffer[8] as usize;
-            let expected_total_len = 9 + data_len + 1;
-            if expected_total_len > self.buffer.len() {
-                self.position = 0;
-                return ParseResult::InvalidChecksum;
-            }
-            
-            if self.position == expected_total_len {
-                let mut calculated_checksum = 0u8;
-                for i in 0..(expected_total_len - 1) {
-                    calculated_checksum = calculated_checksum.wrapping_add(self.buffer[i]);
-                }
-                
-                let received_checksum = byte;
-                if calculated_checksum != received_checksum {
-                    self.position = 0;
-                    return ParseResult::InvalidChecksum;
-                }
-                
-                let packet_type = self.buffer[7];
-                let payload = self.buffer[9..(9 + data_len)].to_vec();
-                self.position = 0;
-                
-                if packet_type == TYPE_RPC && payload.len() >= 2 {
-                    let cmd = payload[0];
-                    let rpc_len = payload[1] as usize;
-                    if payload.len() >= 2 + rpc_len {
-                        let cmd_data = payload[2..2 + rpc_len].to_vec();
-                        return ParseResult::RpcCommand { cmd, data: cmd_data };
-                    }
-                }
-            }
-        }
-        
-        ParseResult::None
-    }
-}
 
 fn uart_write_all(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, mut data: &[u8]) {
     while !data.is_empty() {
@@ -154,104 +38,101 @@ fn uart_write_all(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, mut dat
     }
 }
 
-fn send_improv_byte(
-    uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>,
-    packet_type: u8,
-    value: u8,
-) {
-    let mut data = [0u8; 11];
-    data[0..6].copy_from_slice(b"IMPROV");
-    data[6] = 1;
-    data[7] = packet_type;
-    data[8] = 1;
-    data[9] = value;
-
-    let mut checksum = 0u8;
-    for &b in &data[0..10] {
-        checksum = checksum.wrapping_add(b);
-    }
-    data[10] = checksum;
-    uart_write_all(uart, &data);
-}
-
 fn send_state(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, state: ImprovState) {
-    send_improv_byte(uart, TYPE_CURRENT_STATE, state as u8);
+    let pkt = encode_state_packet(state);
+    uart_write_all(uart, &pkt);
 }
 
 fn send_error(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, error: ImprovError) {
-    send_improv_byte(uart, TYPE_ERROR_STATE, error as u8);
-}
-
-fn build_rpc_payload(cmd: u8, items: &[&str]) -> alloc::vec::Vec<u8> {
-    let mut payload = alloc::vec::Vec::new();
-    payload.push(cmd);
-    payload.push(0);
-
-    let mut total_len = 0u8;
-    for item in items {
-        let bytes = item.as_bytes();
-        let len = bytes.len().min(255) as u8;
-        if usize::from(total_len) + 1 + usize::from(len) > 240 {
-            break;
-        }
-        payload.push(len);
-        payload.extend_from_slice(&bytes[..usize::from(len)]);
-        total_len = total_len.saturating_add(len).saturating_add(1);
-    }
-
-    payload[1] = total_len;
-    payload
+    let pkt = encode_error_packet(error);
+    uart_write_all(uart, &pkt);
 }
 
 fn send_rpc_response(uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>, cmd: u8, items: &[&str]) {
-    let payload = build_rpc_payload(cmd, items);
-
-    let mut header = [0u8; 9];
-    header[0..6].copy_from_slice(b"IMPROV");
-    header[6] = 1;
-    header[7] = TYPE_RPC_RESPONSE;
-    header[8] = payload.len() as u8;
-
-    let mut full_packet = alloc::vec::Vec::new();
-    full_packet.extend_from_slice(&header);
-    full_packet.extend_from_slice(&payload);
-
-    let mut checksum = 0u8;
-    for &b in &full_packet {
-        checksum = checksum.wrapping_add(b);
-    }
-    full_packet.push(checksum);
-
-    uart_write_all(uart, &full_packet);
-}
-
-fn parse_wifi_settings(data: &[u8]) -> Option<(alloc::string::String, alloc::string::String)> {
-    if data.len() < 2 {
-        return None;
-    }
-    let ssid_len = data[0] as usize;
-    if data.len() < 1 + ssid_len + 1 {
-        return None;
-    }
-    let ssid_start = 1;
-    let ssid_end = ssid_start + ssid_len;
-    let ssid_bytes = &data[ssid_start..ssid_end];
-    let ssid = alloc::string::String::from_utf8(ssid_bytes.to_vec()).ok()?;
-    
-    let pass_len = data[ssid_end] as usize;
-    if data.len() < ssid_end + 1 + pass_len {
-        return None;
-    }
-    let pass_start = ssid_end + 1;
-    let pass_end = pass_start + pass_len;
-    let pass_bytes = &data[pass_start..pass_end];
-    let password = alloc::string::String::from_utf8(pass_bytes.to_vec()).ok()?;
-    
-    Some((ssid, password))
+    let pkt = encode_rpc_response(cmd, items);
+    uart_write_all(uart, &pkt);
 }
 
 const STATION_DHCP_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_SOCKET_COUNT: usize = 3;
+// Cap Wi-Fi TX power to 11 dBm (44 * 0.25 dBm) to avoid LiPo rail sag on battery while maintaining indoor range.
+const WIFI_MAX_TX_POWER_QDBM: i8 = 44;
+
+fn wifi_error_label(err: &WifiError) -> &'static str {
+    match err {
+        WifiError::Disconnected(info) => match info.reason {
+            DisconnectReason::NoAccessPointFound => "No AP found",
+            DisconnectReason::AuthenticationExpired | DisconnectReason::AuthenticationFailed => {
+                "Auth failed"
+            }
+            DisconnectReason::AssociationFailed => "Assoc failed",
+            DisconnectReason::FourWayHandshakeTimeout | DisconnectReason::HandshakeTimeout => {
+                "Handshake timeout"
+            }
+            DisconnectReason::BeaconTimeout => "Beacon timeout",
+            DisconnectReason::ConnectionFailed => "Connect failed",
+            DisconnectReason::NoAccessPointFoundWithCompatibleSecurity
+            | DisconnectReason::NoAccessPointFoundInAuthmodeThreshold => "Security mismatch",
+            DisconnectReason::NoAccessPointFoundInRssiThreshold => "Weak signal",
+            _ => "Disconnected",
+        },
+        WifiError::InvalidSsid => "Invalid SSID",
+        WifiError::InvalidPassword => "Invalid pass",
+        _ => "WiFi error",
+    }
+}
+
+fn build_station_config(ssid: &str, password: &str) -> StationConfig {
+    let base = StationConfig::default()
+        .with_ssid(ssid)
+        .with_scan_method(ScanMethod::AllChannels)
+        .with_failure_retry_cnt(3);
+    if password.is_empty() {
+        base.with_auth_method(AuthenticationMethod::None)
+    } else {
+        base.with_password(password.into())
+    }
+}
+
+async fn connect_controller_station(
+    controller: &mut WifiController<'_>,
+) -> Result<(), &'static str> {
+    let deadline = embassy_time::Instant::now() + embassy_time::Duration::from_secs(16);
+    let mut last_err = "Connect timeout";
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(embassy_time::Instant::now()) else {
+            return Err(last_err);
+        };
+        if remaining.as_millis() == 0 {
+            return Err(last_err);
+        }
+        match embassy_futures::select::select(
+            controller.connect_async(),
+            embassy_time::Timer::after(remaining),
+        )
+        .await
+        {
+            embassy_futures::select::Either::First(Ok(_)) => return Ok(()),
+            embassy_futures::select::Either::First(Err(err)) => {
+                last_err = wifi_error_label(&err);
+                if !matches!(err, WifiError::Disconnected(_)) {
+                    return Err(last_err);
+                }
+            }
+            embassy_futures::select::Either::Second(()) => {
+                return Err(last_err);
+            }
+        }
+        let Some(rem) = deadline.checked_duration_since(embassy_time::Instant::now()) else {
+            return Err(last_err);
+        };
+        if rem.as_millis() == 0 {
+            return Err(last_err);
+        }
+        let backoff = core::cmp::min(rem, embassy_time::Duration::from_millis(300));
+        embassy_time::Timer::after(backoff).await;
+    }
+}
 
 fn current_uptime_ms() -> u64 {
     HalInstant::now().duration_since_epoch().as_millis()
@@ -262,7 +143,7 @@ fn smoltcp_now() -> Instant {
 }
 
 fn create_http_socket<'a>() -> tcp::Socket<'a> {
-    let rx_buf = tcp::SocketBuffer::new(alloc::vec![0; 16384]);
+    let rx_buf = tcp::SocketBuffer::new(alloc::vec![0; 8192]);
     let tx_buf = tcp::SocketBuffer::new(alloc::vec![0; 4096]);
     tcp::Socket::new(rx_buf, tx_buf)
 }
@@ -299,7 +180,7 @@ pub enum WebState {
         dhcp_client_handle: smoltcp::iface::SocketHandle,
         connected: bool,
         started_at: HalInstant,
-        improv_pending: bool,
+        improv_pending_creds: Option<(alloc::string::String, alloc::string::String)>,
     },
 }
 
@@ -315,47 +196,86 @@ pub struct WebManager<'a> {
     http_server: http::HttpServer,
     improv_parser: ImprovParser,
     improv_state: ImprovState,
+    last_error: Option<&'static str>,
 }
 
 impl<'a> WebManager<'a> {
     pub fn new(
         wifi: esp_hal::peripherals::WIFI<'a>,
+        station_creds: Option<(&str, &str)>,
+        uart: Option<&mut esp_hal::uart::Uart<'_, esp_hal::Blocking>>,
     ) -> Result<Self, esp_radio::wifi::WifiError> {
-        let (mut controller, interfaces) =
-            esp_radio::wifi::new(wifi, esp_radio::wifi::ControllerConfig::default())?;
-        let station_device = interfaces.station;
-        let mut ap_device = interfaces.access_point;
-        
-        controller.set_config(&WifiConfig::AccessPoint(
-            AccessPointConfig::default().with_ssid("Pala-One")
-        ))?;
+        // Ensure the Wi-Fi power domain has settled out of force-PD before radio init.
+        esp_hal::peripherals::LPWR::regs()
+            .dig_pwc()
+            .modify(|_, w| w.wifi_force_pd().clear_bit());
+        esp_hal::delay::Delay::new().delay_millis(10);
 
-        let config = Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress(
-            ap_device.mac_address()
-        )));
-        
-        let mut smoltcp_device = SmoltcpDevice { interface: &mut ap_device };
-        let mut iface = Interface::new(config, &mut smoltcp_device, smoltcp_now());
-        iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::new(192, 168, 71, 1), 24)));
-        });
+        let initial_config = if let Some((ssid, password)) = station_creds {
+            WifiConfig::Station(build_station_config(ssid, password))
+        } else {
+            WifiConfig::AccessPoint(AccessPointConfig::default().with_ssid("Pala-One"))
+        };
+        let ctrl_cfg = esp_radio::wifi::ControllerConfig::default()
+            .with_initial_config(initial_config);
+        let (mut controller, interfaces) = esp_radio::wifi::new(wifi, ctrl_cfg)?;
+        let _ = controller.set_max_tx_power(WIFI_MAX_TX_POWER_QDBM);
+
+        let mut station_device = interfaces.station;
+        let mut ap_device = interfaces.access_point;
 
         let mut sockets = SocketSet::new(alloc::vec![]);
-
         let mut dhcp_server = dhcp::DhcpServer::new();
-        dhcp_server.socket_handle = sockets.add(create_dhcp_server_socket());
-
         let mut dns_server = dns::DnsServer::new();
-        dns_server.socket_handle = sockets.add(create_dns_server_socket());
-
         let mut http_server = http::HttpServer::new();
-        add_http_sockets(&mut http_server, &mut sockets);
+
+        let (iface, state) = if let Some((ssid, _)) = station_creds {
+            let config = Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress(
+                station_device.mac_address(),
+            )));
+            let mut smoltcp_device = SmoltcpDevice {
+                interface: &mut station_device,
+            };
+            let iface = Interface::new(config, &mut smoltcp_device, smoltcp_now());
+            let dhcp_client_handle = sockets.add(smoltcp::socket::dhcpv4::Socket::new());
+            add_http_sockets(&mut http_server, &mut sockets);
+            let state = WebState::Station {
+                ssid: alloc::string::String::from(ssid),
+                ip: alloc::string::String::new(),
+                dhcp_client_handle,
+                connected: false,
+                started_at: HalInstant::now(),
+                improv_pending_creds: None,
+            };
+            (iface, state)
+        } else {
+            let config = Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress(
+                ap_device.mac_address(),
+            )));
+            let mut smoltcp_device = SmoltcpDevice {
+                interface: &mut ap_device,
+            };
+            let mut iface = Interface::new(config, &mut smoltcp_device, smoltcp_now());
+            iface.update_ip_addrs(|addrs| {
+                let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(
+                    Ipv4Address::new(192, 168, 71, 1),
+                    24,
+                )));
+            });
+            dhcp_server.socket_handle = sockets.add(create_dhcp_server_socket());
+            dns_server.socket_handle = sockets.add(create_dns_server_socket());
+            add_http_sockets(&mut http_server, &mut sockets);
+            if let Some(u) = uart {
+                send_state(u, ImprovState::Authorized);
+            }
+            (iface, WebState::AccessPoint)
+        };
 
         Ok(Self {
             controller,
             station_device,
             ap_device,
-            state: WebState::AccessPoint,
+            state,
             iface,
             sockets,
             dhcp_server,
@@ -363,13 +283,29 @@ impl<'a> WebManager<'a> {
             http_server,
             improv_parser: ImprovParser::new(),
             improv_state: ImprovState::Authorized,
+            last_error: None,
         })
     }
 
+    pub fn clear_error(&mut self) {
+        self.last_error = None;
+    }
+
+    fn drain_rx_queues(&mut self) {
+        while let Some((rx, _tx)) = self.station_device.receive() {
+            rx.consume_token(|_| {});
+        }
+        while let Some((rx, _tx)) = self.ap_device.receive() {
+            rx.consume_token(|_| {});
+        }
+    }
+
     pub fn setup_ap(&mut self, uart: Option<&mut esp_hal::uart::Uart<'_, esp_hal::Blocking>>) {
+        self.drain_rx_queues();
         let _ = self.controller.set_config(&WifiConfig::AccessPoint(
             AccessPointConfig::default().with_ssid("Pala-One")
         ));
+        let _ = self.controller.set_max_tx_power(WIFI_MAX_TX_POWER_QDBM);
 
         let config = Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress(
             self.ap_device.mac_address()
@@ -395,33 +331,33 @@ impl<'a> WebManager<'a> {
         }
     }
 
+    pub async fn connect_station(&mut self) -> Result<(), ()> {
+        self.last_error = None;
+        // Let the esp-radio Wi-Fi task complete StationStart/PHY init before connecting.
+        embassy_time::Timer::after(embassy_time::Duration::from_millis(150)).await;
+        if let Err(reason) = connect_controller_station(&mut self.controller).await {
+            self.last_error = Some(reason);
+            return Err(());
+        }
+        if let WebState::Station { started_at, .. } = &mut self.state {
+            *started_at = HalInstant::now();
+        }
+        Ok(())
+    }
+
     pub async fn setup_station(&mut self, ssid: &str, password: &str) -> Result<(), ()> {
-        let sta_cfg = if password.is_empty() {
-            StationConfig::default()
-                .with_ssid(ssid)
-                .with_auth_method(AuthenticationMethod::None)
-        } else {
-            StationConfig::default()
-                .with_ssid(ssid)
-                .with_password(password.into())
-        };
-        self.controller
-            .set_config(&WifiConfig::Station(sta_cfg))
-            .map_err(|_| ())?;
-        
-        match embassy_futures::select::select(
-            self.controller.connect_async(),
-            embassy_time::Timer::after(embassy_time::Duration::from_secs(15)),
-        )
-        .await
-        {
-            embassy_futures::select::Either::First(res) => {
-                res.map(|_| ()).map_err(|_| ())?;
-            }
-            embassy_futures::select::Either::Second(()) => {
-                let _ = self.controller.disconnect_async().await;
-                return Err(());
-            }
+        self.last_error = None;
+        self.drain_rx_queues();
+        let sta_cfg = build_station_config(ssid, password);
+        if let Err(err) = self.controller.set_config(&WifiConfig::Station(sta_cfg)) {
+            self.last_error = Some(wifi_error_label(&err));
+            return Err(());
+        }
+        let _ = self.controller.set_max_tx_power(WIFI_MAX_TX_POWER_QDBM);
+
+        if let Err(reason) = connect_controller_station(&mut self.controller).await {
+            self.last_error = Some(reason);
+            return Err(());
         }
         
         let config = Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress(
@@ -445,7 +381,7 @@ impl<'a> WebManager<'a> {
             dhcp_client_handle,
             connected: false,
             started_at: HalInstant::now(),
-            improv_pending: false,
+            improv_pending_creds: None,
         };
         
         Ok(())
@@ -459,7 +395,7 @@ impl<'a> WebManager<'a> {
         let now_ms = current_uptime_ms();
         let timestamp = Instant::from_millis(now_ms as i64);
 
-        let mut fallback_to_ap = false;
+        let mut fallback_reason: Option<&'static str> = None;
         let mut uart = uart;
 
         match &mut self.state {
@@ -474,12 +410,8 @@ impl<'a> WebManager<'a> {
                 if self.http_server.is_busy() || self.http_server.had_activity {
                     self.iface.poll(timestamp, &mut smoltcp_device, &mut self.sockets);
                 }
-                
-                if let Some(u) = uart.as_deref_mut() {
-                    self.poll_improv(u, fs).await;
-                }
             }
-            WebState::Station { ssid: _, ip, dhcp_client_handle, connected, started_at, improv_pending } => {
+            WebState::Station { ssid: _, ip, dhcp_client_handle, connected, started_at, improv_pending_creds } => {
                 let mut smoltcp_device = SmoltcpDevice {
                     interface: &mut self.station_device,
                 };
@@ -503,12 +435,12 @@ impl<'a> WebManager<'a> {
                             let octets = addr.octets();
                             *ip = alloc::format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]);
                             *connected = true;
+                            self.improv_state = ImprovState::Provisioned;
 
-                            if *improv_pending {
-                                *improv_pending = false;
+                            if let Some((saved_ssid, saved_pass)) = improv_pending_creds.take() {
+                                crate::settings::save_wifi_credentials(fs, &saved_ssid, &saved_pass);
                                 if let Some(u) = uart.as_deref_mut() {
                                     send_error(u, ImprovError::NoError);
-                                    self.improv_state = ImprovState::Provisioned;
                                     send_state(u, self.improv_state);
                                     let local_url = alloc::format!("http://{ip}");
                                     send_rpc_response(u, CMD_WIFI_SETTINGS, &[&local_url]);
@@ -522,16 +454,25 @@ impl<'a> WebManager<'a> {
                             *connected = false;
                             ip.clear();
                             *started_at = HalInstant::now();
+                            self.improv_state = ImprovState::Authorized;
                         }
                     }
-                } else if !*connected && started_at.elapsed() >= STATION_DHCP_TIMEOUT {
-                    if *improv_pending {
-                        *improv_pending = false;
-                        if let Some(u) = uart.as_deref_mut() {
+                } else if !*connected {
+                    if !self.controller.is_connected() {
+                        if improv_pending_creds.take().is_some()
+                            && let Some(u) = uart.as_deref_mut()
+                        {
                             send_error(u, ImprovError::UnableToConnect);
                         }
+                        fallback_reason = Some("Link lost");
+                    } else if started_at.elapsed() >= STATION_DHCP_TIMEOUT {
+                        if improv_pending_creds.take().is_some()
+                            && let Some(u) = uart.as_deref_mut()
+                        {
+                            send_error(u, ImprovError::UnableToConnect);
+                        }
+                        fallback_reason = Some("DHCP timeout");
                     }
-                    fallback_to_ap = true;
                 }
 
                 if *connected {
@@ -543,16 +484,76 @@ impl<'a> WebManager<'a> {
             }
         }
 
-        if fallback_to_ap {
-            self.setup_ap(uart);
+        if let Some(reason) = fallback_reason {
+            self.last_error = Some(reason);
+            self.setup_ap(uart.as_deref_mut());
+        }
+
+        if let Some(u) = uart {
+            self.poll_improv(u).await;
         }
     }
 
-    pub async fn poll_improv(
-        &mut self,
-        uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>,
-        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
-    ) {
+    async fn scan_wifi_networks(&mut self) -> alloc::vec::Vec<(alloc::string::String, i8, bool)> {
+        let mut results: alloc::vec::Vec<(alloc::string::String, i8, bool)> = alloc::vec::Vec::new();
+        let was_ap = match &self.state {
+            WebState::AccessPoint => true,
+            WebState::Station { connected, .. } => {
+                if !*connected {
+                    return results;
+                }
+                false
+            }
+        };
+
+        if was_ap {
+            let ap_cfg = AccessPointConfig::default().with_ssid("Pala-One");
+            if self
+                .controller
+                .set_config(&WifiConfig::AccessPointStation(StationConfig::default(), ap_cfg))
+                .is_err()
+            {
+                return results;
+            }
+            let _ = self.controller.set_max_tx_power(WIFI_MAX_TX_POWER_QDBM);
+        }
+
+        let scan_cfg = ScanConfig::default().with_max(10);
+        if let embassy_futures::select::Either::First(Ok(aps)) = embassy_futures::select::select(
+            self.controller.scan_async(&scan_cfg),
+            embassy_time::Timer::after(embassy_time::Duration::from_secs(6)),
+        )
+        .await
+        {
+            for ap in aps {
+                let ssid_str = ap.ssid.as_str();
+                if ssid_str.is_empty() {
+                    continue;
+                }
+                let auth = !matches!(ap.auth_method, Some(AuthenticationMethod::None));
+                if let Some(existing) = results.iter_mut().find(|(s, _, _)| s == ssid_str) {
+                    if ap.signal_strength > existing.1 {
+                        existing.1 = ap.signal_strength;
+                        existing.2 = auth;
+                    }
+                } else {
+                    results.push((alloc::string::String::from(ssid_str), ap.signal_strength, auth));
+                }
+            }
+            pala_core::insertion_sort_by(&mut results, |a, b| b.1.cmp(&a.1));
+        }
+
+        if was_ap {
+            let _ = self.controller.set_config(&WifiConfig::AccessPoint(
+                AccessPointConfig::default().with_ssid("Pala-One"),
+            ));
+            let _ = self.controller.set_max_tx_power(WIFI_MAX_TX_POWER_QDBM);
+        }
+
+        results
+    }
+
+    pub async fn poll_improv(&mut self, uart: &mut esp_hal::uart::Uart<'_, esp_hal::Blocking>) {
         while uart.read_ready() {
             let mut byte_buf = [0u8; 1];
             if let Ok(1) = uart.read(&mut byte_buf) {
@@ -562,31 +563,36 @@ impl<'a> WebManager<'a> {
                         match cmd {
                             CMD_GET_CURRENT_STATE => {
                                 send_state(uart, self.improv_state);
+                                if self.improv_state == ImprovState::Provisioned
+                                    && let WebState::Station { ip, connected: true, .. } = &self.state
+                                    && !ip.is_empty()
+                                {
+                                    let local_url = alloc::format!("http://{ip}");
+                                    send_rpc_response(uart, CMD_GET_CURRENT_STATE, &[&local_url]);
+                                }
                             }
                             CMD_GET_DEVICE_INFO => {
                                 send_rpc_response(uart, CMD_GET_DEVICE_INFO, &[
                                     "pala-one",
                                     env!("CARGO_PKG_VERSION"),
                                     "ESP32-S3",
-                                    "Pala One E-Reader"
+                                    "Pala One E-Reader",
                                 ]);
                             }
                             CMD_WIFI_SETTINGS => {
                                 if let Some((ssid, password)) = parse_wifi_settings(&data) {
+                                    send_error(uart, ImprovError::NoError);
                                     self.improv_state = ImprovState::Provisioning;
                                     send_state(uart, self.improv_state);
-                                    
-                                    crate::settings::save_wifi_credentials(fs, &ssid, &password);
-                                    
+
                                     if let Ok(()) = self.setup_station(&ssid, &password).await {
-                                        if let WebState::Station { improv_pending, .. } = &mut self.state {
-                                            *improv_pending = true;
+                                        if let WebState::Station { improv_pending_creds, .. } = &mut self.state {
+                                            *improv_pending_creds = Some((ssid, password));
                                         }
-                                        // Break out of UART loop while station DHCP completes asynchronously in poll()
+                                        // Break out of UART loop while station DHCP verifies connectivity before saving
                                         break;
                                     }
                                     self.improv_state = ImprovState::Authorized;
-                                    send_state(uart, self.improv_state);
                                     send_error(uart, ImprovError::UnableToConnect);
                                     self.setup_ap(Some(uart));
                                     break;
@@ -594,20 +600,46 @@ impl<'a> WebManager<'a> {
                                 send_error(uart, ImprovError::InvalidRpc);
                             }
                             CMD_GET_WIFI_NETWORKS => {
+                                let networks = self.scan_wifi_networks().await;
+                                for (ssid, rssi, auth) in networks {
+                                    let rssi_str = alloc::format!("{rssi}");
+                                    let auth_str = if auth { "YES" } else { "NO" };
+                                    send_rpc_response(
+                                        uart,
+                                        CMD_GET_WIFI_NETWORKS,
+                                        &[&ssid, &rssi_str, auth_str],
+                                    );
+                                }
                                 send_rpc_response(uart, CMD_GET_WIFI_NETWORKS, &[]);
                             }
                             _ => {
-                                send_error(uart, ImprovError::UnknownCommand);
+                                send_error(uart, ImprovError::UnknownRpc);
                             }
                         }
                     }
-                    ParseResult::InvalidChecksum => {
+                    ParseResult::InvalidPacket => {
                         send_error(uart, ImprovError::InvalidRpc);
                     }
                     ParseResult::None => {}
                 }
             }
         }
+    }
+
+    pub async fn shutdown(mut self) {
+        self.drain_rx_queues();
+        if self.controller.is_connected() {
+            let _ = embassy_futures::select::select(
+                self.controller.disconnect_async(),
+                embassy_time::Timer::after(embassy_time::Duration::from_millis(500)),
+            )
+            .await;
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
+        }
+        self.drain_rx_queues();
+        drop(self);
+        // Yield to esp-rtos so delete_marked_tasks() reclaims deleted Wi-Fi task stacks/TCBs.
+        embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
     }
 
     #[must_use]
@@ -626,12 +658,13 @@ impl<'a> WebManager<'a> {
         match &self.state {
             WebState::AccessPoint => {
                 let state_str = match self.improv_state {
+                    ImprovState::Stopped => "Stopped",
                     ImprovState::AwaitingAuthorization => "AwaitingAuth",
                     ImprovState::Authorized => "Authorized",
                     ImprovState::Provisioning => "Provisioning",
                     ImprovState::Provisioned => "Provisioned",
                 };
-                (None, None, true, Some(state_str))
+                (None, None, true, self.last_error.or(Some(state_str)))
             }
             WebState::Station { ssid, ip, connected, .. } => {
                 if *connected {

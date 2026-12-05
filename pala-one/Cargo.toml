@@ -27,7 +27,7 @@ u8g2-fonts = { version = "0.8.0", features = ["embedded_graphics_textstyle"] }
 esp-storage = { version = "0.3", features = ["esp32s3", "nor-flash"] }
 littlefs2 = "0.7.1"
 embedded-storage = "0.3.1"
-esp-radio = { version = "0.18.0", features = ["esp32s3", "wifi", "esp-alloc"] }
+esp-radio = { version = "0.18.0", features = ["esp32s3", "wifi", "esp-alloc", "unstable"] }
 smoltcp = { version = "0.12.0", default-features = false, features = [
     "medium-ethernet",
     "proto-dhcpv4",

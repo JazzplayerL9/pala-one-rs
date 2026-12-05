@@ -324,9 +324,7 @@ impl Screen for ActiveScreen {
 async fn main(_spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
-    // Comment out logger initialization to prevent any log text from printing to UART0.
-    // This avoids interleaving/corrupting the binary packets of the Improv Wi-Fi protocol.
-    // esp_println::logger::init_logger_from_env();
+    // UART0 is used for Improv Wi-Fi Serial; keep esp_println logger disabled in normal builds.
     esp_alloc::heap_allocator!(size: 200 * 1024);
 
     let mut board =
@@ -499,8 +497,8 @@ async fn main(_spawner: Spawner) -> ! {
                 flush_pending_reader_progress(&mut current_screen, &mut fs);
                 global_settings.is_locked = true;
                 pala_one::settings::save_settings(&global_settings, &fs);
-                if web_manager.take().is_some() {
-                    esp_hal::delay::Delay::new().delay_millis(50);
+                if let Some(wm) = web_manager.take() {
+                    wm.shutdown().await;
                 }
                 info!("Screen locked -> entering deep sleep");
                 let keep_page = matches!(
@@ -558,8 +556,10 @@ async fn main(_spawner: Spawner) -> ! {
 
                     // If we are leaving the Upload screen, stop the WiFi radio
                     if let ActiveScreen::Upload(_) = current_screen {
-                        info!("Stopping WiFi radio");
-                        web_manager = None;
+                        info!("Stopping WiFi radio...");
+                        if let Some(wm) = web_manager.take() {
+                            wm.shutdown().await;
+                        }
                     }
 
                     // Flush pending reader progress and clear active wake-book marker on intentional exit
@@ -568,6 +568,7 @@ async fn main(_spawner: Spawner) -> ! {
                         pala_one::settings::clear_wake_book(&fs);
                     }
 
+                    let mut next_needs_redraw = true;
                     current_screen = match screen_type {
                         ScreenType::Library => ActiveScreen::Library(LibraryScreen::new()),
                         ScreenType::BookList => ActiveScreen::BookList(BookListScreen::new()),
@@ -577,70 +578,92 @@ async fn main(_spawner: Spawner) -> ! {
                             ActiveScreen::Reader(ReaderScreen::new(path))
                         }
                         ScreenType::Upload => {
-                            info!("Starting WiFi radio");
+                            let saved_wifi = pala_one::settings::load_wifi_credentials(&fs);
+                            let mut upload_screen = UploadScreen::new();
+                            if let Some((ref ssid, _)) = saved_wifi {
+                                upload_screen.is_ap = false;
+                                upload_screen.ssid = Some(ssid.clone());
+                                upload_screen.ip = None;
+                            } else {
+                                upload_screen.is_ap = true;
+                                upload_screen.improv_state = Some("Authorized");
+                            }
+
+                            // Refresh battery (ADC2) and finish the e-ink update before starting
+                            // Wi-Fi so ADC2 never overlaps the radio and display/RF peak currents
+                            // do not stack on battery power.
+                            let now_us = rtc.current_time_us();
+                            if now_us.saturating_sub(last_battery_read_us) >= 60_000_000 {
+                                last_battery = read_battery_status(
+                                    &mut adc,
+                                    &mut battery_pin,
+                                    &mut board.battery_ctrl,
+                                    &mut battery_monitor,
+                                );
+                                last_battery_read_us = now_us;
+                            }
+                            let _ = upload_screen.draw(
+                                &mut board.display,
+                                &mut fs,
+                                &global_settings,
+                            );
+                            let mut status_bar = pala_one::ui::statusbar::StatusBar {
+                                title: "Web Upload",
+                                battery: last_battery,
+                                dark_mode: global_settings.dark_mode,
+                            };
+                            let _ = status_bar.draw(&mut board.display);
+                            let _ = board.display.refresh_fast();
+                            fast_refresh_count = fast_refresh_count.saturating_add(1);
+                            // Allow the LiPo + 3.3 V rail to recover after e-ink booster discharge before Wi-Fi RF init.
+                            embassy_time::Timer::after(embassy_time::Duration::from_millis(150))
+                                .await;
+
+                            info!("Starting WiFi radio...");
                             let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
-                            if let Ok(mut wm) = pala_one::web::WebManager::new(wifi) {
-                                let mut upload_screen = UploadScreen::new();
-                                let mut cancelled = false;
-
-                                if let Some((ssid, password)) =
-                                    pala_one::settings::load_wifi_credentials(&fs)
-                                {
-                                    upload_screen.is_ap = false;
-                                    upload_screen.ssid = Some(ssid.clone());
-                                    upload_screen.ip = None;
-
-                                    // Draw the connecting screen first so the user gets immediate feedback
-                                    let _ = upload_screen.draw(
-                                        &mut board.display,
-                                        &mut fs,
-                                        &global_settings,
-                                    );
-                                    last_battery = read_battery_status(
-                                        &mut adc,
-                                        &mut battery_pin,
-                                        &mut board.battery_ctrl,
-                                        &mut battery_monitor,
-                                    );
-                                    last_battery_read_us = rtc.current_time_us();
-                                    let mut status_bar = pala_one::ui::statusbar::StatusBar {
-                                        title: "Web Upload",
-                                        battery: last_battery,
-                                        dark_mode: global_settings.dark_mode,
-                                    };
-                                    let _ = status_bar.draw(&mut board.display);
-                                    let _ = board.display.refresh();
-
+                            let creds = saved_wifi
+                                .as_ref()
+                                .map(|(s, p)| (s.as_str(), p.as_str()));
+                            if let Ok(mut wm) =
+                                pala_one::web::WebManager::new(wifi, creds, Some(&mut uart))
+                            {
+                                let next_screen = if saved_wifi.is_some() {
                                     match embassy_futures::select::select(
-                                        wm.setup_station(&ssid, &password),
+                                        wm.connect_station(),
                                         wait_for_cancel_button(&board.button),
                                     )
                                     .await
                                     {
-                                        embassy_futures::select::Either::First(Ok(())) => {}
+                                        embassy_futures::select::Either::First(Ok(())) => {
+                                            web_manager = Some(wm);
+                                            next_needs_redraw = false;
+                                            ActiveScreen::Upload(upload_screen)
+                                        }
                                         embassy_futures::select::Either::First(Err(())) => {
                                             wm.setup_ap(Some(&mut uart));
                                             upload_screen.is_ap = true;
+                                            upload_screen.ssid = None;
+                                            upload_screen.ip = None;
+                                            upload_screen.improv_state = wm.get_status().3;
+                                            web_manager = Some(wm);
+                                            ActiveScreen::Upload(upload_screen)
                                         }
                                         embassy_futures::select::Either::Second(()) => {
-                                            cancelled = true;
+                                            wm.shutdown().await;
+                                            ignore_until_release = board.button.is_low();
+                                            button_state = ButtonState::new();
+                                            ActiveScreen::Library(LibraryScreen::new())
                                         }
                                     }
                                 } else {
-                                    wm.setup_ap(Some(&mut uart));
-                                }
-
-                                last_activity_us = rtc.current_time_us();
-                                if cancelled {
-                                    drop(wm);
-                                    ignore_until_release = board.button.is_low();
-                                    button_state = ButtonState::new();
-                                    ActiveScreen::Library(LibraryScreen::new())
-                                } else {
                                     web_manager = Some(wm);
+                                    next_needs_redraw = false;
                                     ActiveScreen::Upload(upload_screen)
-                                }
+                                };
+                                last_activity_us = rtc.current_time_us();
+                                next_screen
                             } else {
+                                last_activity_us = rtc.current_time_us();
                                 ActiveScreen::Library(LibraryScreen::new())
                             }
                         }
@@ -654,7 +677,7 @@ async fn main(_spawner: Spawner) -> ! {
                             ActiveScreen::About(pala_one::ui::about::AboutScreen::new())
                         }
                     };
-                    needs_redraw = true;
+                    needs_redraw = next_needs_redraw;
                 }
             }
         }
@@ -663,6 +686,7 @@ async fn main(_spawner: Spawner) -> ! {
             if upload_screen.reset_requested {
                 upload_screen.reset_requested = false;
                 if let Some(wm) = &mut web_manager {
+                    wm.clear_error();
                     wm.setup_ap(Some(&mut uart));
                 }
                 upload_screen.is_ap = true;
@@ -693,8 +717,11 @@ async fn main(_spawner: Spawner) -> ! {
 
             let draw_bar = should_draw_status_bar(&current_screen, &global_settings);
             let now_us = rtc.current_time_us();
-            // Cache battery reading for 60s to avoid blocking ADC delay on page turns
-            if draw_bar && now_us.saturating_sub(last_battery_read_us) >= 60_000_000 {
+            // Cache battery reading for 60s and avoid reading ADC2 while Wi-Fi is active
+            if draw_bar
+                && web_manager.is_none()
+                && now_us.saturating_sub(last_battery_read_us) >= 60_000_000
+            {
                 last_battery = read_battery_status(
                     &mut adc,
                     &mut battery_pin,
@@ -751,8 +778,8 @@ async fn main(_spawner: Spawner) -> ! {
             if now_us.saturating_sub(last_activity_us) > timeout_us {
                 flush_pending_settings(&current_screen, &mut global_settings, &fs);
                 flush_pending_reader_progress(&mut current_screen, &mut fs);
-                if web_manager.take().is_some() {
-                    esp_hal::delay::Delay::new().delay_millis(50);
+                if let Some(wm) = web_manager.take() {
+                    wm.shutdown().await;
                 }
                 let keep_page = matches!(
                     &current_screen,
