@@ -100,6 +100,7 @@ struct HttpConnection {
 
 pub struct HttpServer {
     connections: Vec<HttpConnection>,
+    battery: pala_core::battery::BatteryStatus,
     pub had_activity: bool,
 }
 
@@ -639,11 +640,13 @@ fn apply_settings_query(req: &str, settings: &mut crate::settings::DeviceSetting
     changed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_request(
     req_data: &[u8],
     headers_end: usize,
     fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
     settings: &mut crate::settings::DeviceSettings,
+    battery: pala_core::battery::BatteryStatus,
     reserved_upload_bytes: usize,
     active_upload_files: &[String],
 ) -> HttpState {
@@ -902,11 +905,13 @@ fn dispatch_request(
     } else if req.starts_with("GET /info") {
         let stats = crate::statistics::Statistics::load(fs);
         let json = format!(
-            "{{\"version\":\"{}\",\"pages_read\":{},\"button_presses\":{},\"free_bytes\":{}}}",
+            "{{\"version\":\"{}\",\"pages_read\":{},\"button_presses\":{},\"free_bytes\":{},\"battery_pct\":{},\"battery_charging\":{}}}",
             env!("CARGO_PKG_VERSION"),
             stats.pages_read,
             stats.button_presses,
-            free_space_bytes(fs)
+            free_space_bytes(fs),
+            battery.percent,
+            battery.charging
         );
         HttpState::SendingResponse {
             response: json_response(&json),
@@ -939,6 +944,15 @@ fn dispatch_request(
                 response: text_response("409 Conflict", "Upload in progress. Wait before scanning."),
                 offset: 0,
             }
+        }
+    } else if req.starts_with("POST /wifi/clear") {
+        crate::settings::clear_wifi_credentials(fs);
+        HttpState::SendingResponse {
+            response: text_response(
+                "200 OK",
+                "Saved Wi-Fi cleared! Re-enter Upload mode to use AP mode.",
+            ),
+            offset: 0,
         }
     } else if req.starts_with("POST /wifi") {
         if let Some(ssid) = extract_query_param(req, "ssid") {
@@ -983,8 +997,13 @@ impl HttpServer {
     pub fn new() -> Self {
         Self {
             connections: Vec::new(),
+            battery: pala_core::battery::BatteryStatus::default(),
             had_activity: false,
         }
+    }
+
+    pub const fn set_battery(&mut self, battery: pala_core::battery::BatteryStatus) {
+        self.battery = battery;
     }
 
     pub fn clear_sockets(&mut self) {
@@ -1063,6 +1082,7 @@ impl HttpServer {
                 sockets,
                 fs,
                 settings,
+                self.battery,
                 reserved_bytes,
                 &active_files,
                 now_ms,
@@ -1075,11 +1095,13 @@ impl HttpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_connection(
         conn: &mut HttpConnection,
         sockets: &mut smoltcp::iface::SocketSet,
         fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
         settings: &mut crate::settings::DeviceSettings,
+        battery: pala_core::battery::BatteryStatus,
         reserved_upload_bytes: usize,
         active_upload_files: &[String],
         now_ms: u64,
@@ -1165,6 +1187,7 @@ impl HttpServer {
                             headers_end,
                             fs,
                             settings,
+                            battery,
                             reserved_upload_bytes,
                             active_upload_files,
                         );

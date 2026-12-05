@@ -571,6 +571,7 @@ async fn main(_spawner: Spawner) -> ! {
     loop {
         // Poll WiFi / Web Server on the Upload screen; otherwise service global Improv Serial.
         if let Some(wm) = &mut web_manager {
+            wm.set_battery(last_battery);
             let prev_dark = global_settings.dark_mode;
             let prev_rot = global_settings.rotate_180;
             wm.poll(&mut fs, &mut global_settings, Some(&mut uart)).await;

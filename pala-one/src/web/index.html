@@ -454,10 +454,16 @@
                 <div id="wifiScanList" style="display: none; flex-direction: column; gap: 0.4rem; max-height: 200px; overflow-y: auto;"></div>
                 <input id="wifiPass" type="password" placeholder="Password (leave blank if open)" maxlength="64"
                     style="padding: 0.75rem 1rem; border-radius: 10px; border: 1px solid var(--surface-border); background: rgba(0,0,0,0.25); color: var(--text-main); font-size: 1rem;">
-                <button type="button" onclick="saveWifi()"
-                    style="padding: 0.75rem 1.25rem; border-radius: 10px; border: none; background: var(--primary); color: white; font-weight: 600; font-size: 1rem; cursor: pointer;">
-                    Save Wi-Fi
-                </button>
+                <div style="display: flex; gap: 0.75rem; flex-wrap: wrap;">
+                    <button type="button" onclick="saveWifi()"
+                        style="flex: 1; padding: 0.75rem 1.25rem; border-radius: 10px; border: none; background: var(--primary); color: white; font-weight: 600; font-size: 1rem; cursor: pointer;">
+                        Save Wi-Fi
+                    </button>
+                    <button type="button" onclick="forgetWifi()"
+                        style="padding: 0.75rem 1rem; border-radius: 10px; border: 1px solid rgba(239,68,68,0.4); background: transparent; color: #ef4444; font-weight: 600; font-size: 0.95rem; cursor: pointer;">
+                        Forget Wi-Fi
+                    </button>
+                </div>
             </div>
         </div>
     </div>
@@ -1001,6 +1007,24 @@
                 .catch(() => alert('Network error while saving Wi-Fi.'));
         }
 
+        function forgetWifi() {
+            if (!confirm('Clear saved Wi-Fi credentials from device?')) return;
+            fetch('/wifi/clear', { method: 'POST' })
+                .then(async res => {
+                    const msg = await res.text();
+                    if (res.ok) {
+                        document.getElementById('wifiSsid').value = '';
+                        document.getElementById('wifiPass').value = '';
+                        toast.textContent = msg || 'Saved Wi-Fi cleared!';
+                        toast.classList.add('show');
+                        setTimeout(() => toast.classList.remove('show'), 2500);
+                    } else {
+                        alert(msg || 'Failed to clear Wi-Fi.');
+                    }
+                })
+                .catch(() => alert('Network error while clearing Wi-Fi.'));
+        }
+
         // --- Lock Screen / Screensaver Utility (250x122 1-bit XBM -> sleep.bin) ---
         const ssFile = document.getElementById('ssFile');
         const ssCanvas = document.getElementById('ssCanvas');
@@ -1398,7 +1422,8 @@
                 const res = await fetch('/info');
                 if (!res.ok) return;
                 const d = await res.json();
-                el.innerHTML = ` &bull; v${d.version} &bull; ${d.pages_read} pages read &bull; ${d.button_presses} presses`;
+                const batIcon = d.battery_charging ? '⚡' : '';
+                el.innerHTML = ` &bull; v${d.version} &bull; ${batIcon}${d.battery_pct}% bat &bull; ${d.pages_read} pages read &bull; ${d.button_presses} presses`;
             } catch (_) {}
         }
 

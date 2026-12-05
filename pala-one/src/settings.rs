@@ -97,6 +97,11 @@ pub fn save_wifi_credentials(
     );
 }
 
+pub fn clear_wifi_credentials(fs: &Filesystem<'_, PalaStorage>) {
+    let _ = fs.remove(littlefs2::path!(".wifi_ssid"));
+    let _ = fs.remove(littlefs2::path!(".wifi_pass"));
+}
+
 pub fn save_last_book(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
     let _ = fs.open_file_with_options_and_then(
         |o| o.write(true).create(true).truncate(true),

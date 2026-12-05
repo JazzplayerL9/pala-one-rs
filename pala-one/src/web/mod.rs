@@ -719,6 +719,10 @@ impl<'a> WebManager<'a> {
         self.http_server.is_busy()
     }
 
+    pub const fn set_battery(&mut self, battery: pala_core::battery::BatteryStatus) {
+        self.http_server.set_battery(battery);
+    }
+
     pub fn take_activity(&mut self) -> bool {
         let act = self.http_server.had_activity;
         self.http_server.had_activity = false;
