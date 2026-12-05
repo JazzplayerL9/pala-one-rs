@@ -60,9 +60,9 @@ impl HeltecWirelessPaper<'_> {
         delay.delay_ms(150);
 
         info!("BSP: Initializing Display SPI config...");
-        // 2. Setup SPI Config for E0213A367 / Display (6MHz Mode 0)
+        // 2. Setup SPI Config for E0213A367 / Display (10MHz Mode 0; panel supports up to 20MHz write)
         let spi_config = SpiConfig::default()
-            .with_frequency(Rate::from_mhz(6))
+            .with_frequency(Rate::from_mhz(10))
             .with_mode(Mode::_0);
 
         let spi_bus = Spi::new(peripherals.SPI2, spi_config)

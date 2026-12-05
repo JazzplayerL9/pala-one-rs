@@ -1,4 +1,4 @@
-use alloc::{format, string::String};
+use alloc::string::String;
 use embedded_graphics::{
     pixelcolor::BinaryColor,
     prelude::*,
@@ -37,12 +37,27 @@ impl StatusBar<'_> {
             bg_color,
         );
 
-        let batt_str = format!("{}%", self.battery.percent);
+        let mut pct_buf = [0u8; 4];
+        let pct = self.battery.percent.min(100);
+        let pct_len = if pct >= 100 {
+            pct_buf.copy_from_slice(b"100%");
+            4
+        } else if pct >= 10 {
+            pct_buf[0] = b'0' + (pct / 10);
+            pct_buf[1] = b'0' + (pct % 10);
+            pct_buf[2] = b'%';
+            3
+        } else {
+            pct_buf[0] = b'0' + pct;
+            pct_buf[1] = b'%';
+            2
+        };
+        let batt_str = core::str::from_utf8(&pct_buf[..pct_len]).unwrap_or("0%");
         let text_width = {
             use embedded_graphics::text::renderer::TextRenderer;
             header_text_style
                 .measure_string(
-                    &batt_str,
+                    batt_str,
                     Point::zero(),
                     embedded_graphics::text::Baseline::Top,
                 )
@@ -104,68 +119,56 @@ impl StatusBar<'_> {
             right_edge_x = ex - 2;
         }
 
-        // Calculate max width for title to avoid overlap
+        // Calculate max width for title to avoid overlap; fast-path when it fits without alloc
         let max_title_px = (right_edge_x - 10).max(20);
-
-        let mut display_title = String::new();
-        let mut current_width = 0;
-        let ellipsis_width = {
+        let full_title_width = {
             use embedded_graphics::text::renderer::TextRenderer;
             header_text_style
-                .measure_string("...", Point::zero(), embedded_graphics::text::Baseline::Top)
+                .measure_string(
+                    self.title,
+                    Point::zero(),
+                    embedded_graphics::text::Baseline::Top,
+                )
                 .next_position
                 .x
         };
-        let mut fits = true;
 
-        for c in self.title.chars() {
-            let mut s = [0; 4];
-            let c_str = c.encode_utf8(&mut s);
-            let cw = {
+        if full_title_width <= max_title_px {
+            Text::new(self.title, Point::new(4, 12), header_text_style.clone()).draw(display)?;
+        } else {
+            let mut display_title = String::new();
+            let mut current_width = 0;
+            let ellipsis_width = {
                 use embedded_graphics::text::renderer::TextRenderer;
                 header_text_style
-                    .measure_string(c_str, Point::zero(), embedded_graphics::text::Baseline::Top)
+                    .measure_string("...", Point::zero(), embedded_graphics::text::Baseline::Top)
                     .next_position
                     .x
             };
-            if current_width + cw > max_title_px {
-                fits = false;
-                break;
-            }
-            current_width += cw;
-            display_title.push(c);
-        }
+            let budget = (max_title_px - ellipsis_width).max(0);
 
-        if !fits {
-            while !display_title.is_empty() {
-                if current_width + ellipsis_width <= max_title_px {
-                    break;
-                }
-                let Some(c) = display_title.pop() else {
-                    break;
-                };
+            for c in self.title.chars() {
                 let mut s = [0; 4];
+                let c_str = c.encode_utf8(&mut s);
                 let cw = {
                     use embedded_graphics::text::renderer::TextRenderer;
                     header_text_style
-                        .measure_string(
-                            c.encode_utf8(&mut s),
-                            Point::zero(),
-                            embedded_graphics::text::Baseline::Top,
-                        )
+                        .measure_string(c_str, Point::zero(), embedded_graphics::text::Baseline::Top)
                         .next_position
                         .x
                 };
-                current_width -= cw;
+                if current_width + cw > budget {
+                    break;
+                }
+                current_width += cw;
+                display_title.push(c);
             }
             display_title.push_str("...");
+            Text::new(&display_title, Point::new(4, 12), header_text_style.clone()).draw(display)?;
         }
 
-        // Left align title
-        Text::new(&display_title, Point::new(4, 12), header_text_style.clone()).draw(display)?;
-
         // Right align battery percentage
-        Text::new(&batt_str, Point::new(text_x, 12), header_text_style).draw(display)?;
+        Text::new(batt_str, Point::new(text_x, 12), header_text_style).draw(display)?;
 
         Ok(())
     }

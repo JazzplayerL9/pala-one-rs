@@ -124,6 +124,15 @@ fn flush_pending_settings(
     }
 }
 
+fn flush_pending_reader_progress(
+    screen: &mut ActiveScreen,
+    fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
+) {
+    if let ActiveScreen::Reader(reader) = screen {
+        reader.flush_progress(fs);
+    }
+}
+
 async fn wait_for_cancel_button(button: &esp_hal::gpio::Input<'_>) {
     // Wait for button release first in case it is still held from triggering Upload
     while button.is_low() {
@@ -216,19 +225,20 @@ where
     let delay = esp_hal::delay::Delay::new();
     ctrl.set_low();
     ctrl.set_output_enable(true);
-    delay.delay_millis(12);
+    // R21/R26 (10K/10K) settle in microseconds; 5 ms gives ample margin
+    delay.delay_millis(5);
 
     // Discard 2 warmup samples for settling
     let _ = nb::block!(adc.read_oneshot(pin));
-    delay.delay_millis(3);
+    delay.delay_millis(1);
     let _ = nb::block!(adc.read_oneshot(pin));
-    delay.delay_millis(3);
+    delay.delay_millis(1);
 
     // Take 11 calibrated mV samples, drop 2 low + 2 high, average middle 7
     let mut samples = [0u16; 11];
     for sample in &mut samples {
         *sample = nb::block!(adc.read_oneshot(pin)).unwrap_or(0);
-        delay.delay_millis(2);
+        delay.delay_millis(1);
     }
     ctrl.set_output_enable(false);
 
@@ -244,7 +254,7 @@ use pala_one::ui::book_list::BookListScreen;
 use pala_one::ui::library::LibraryScreen;
 use pala_one::ui::reader::ReaderScreen;
 use pala_one::ui::upload::UploadScreen;
-use pala_one::ui::{Screen, ScreenType};
+use pala_one::ui::{ButtonAction, Screen, ScreenType};
 
 enum ActiveScreen {
     Library(LibraryScreen),
@@ -291,7 +301,7 @@ impl Screen for ActiveScreen {
         event: ButtonEvent,
         fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
         stats: &mut pala_one::statistics::Statistics,
-    ) -> Option<ScreenType> {
+    ) -> ButtonAction {
         match self {
             ActiveScreen::Library(s) => s.on_button(event, fs, stats),
             ActiveScreen::BookList(s) => s.on_button(event, fs, stats),
@@ -486,6 +496,7 @@ async fn main(_spawner: Spawner) -> ! {
 
             if event == ButtonEvent::LongPress {
                 flush_pending_settings(&current_screen, &mut global_settings, &fs);
+                flush_pending_reader_progress(&mut current_screen, &mut fs);
                 global_settings.is_locked = true;
                 pala_one::settings::save_settings(&global_settings, &fs);
                 if web_manager.take().is_some() {
@@ -516,7 +527,7 @@ async fn main(_spawner: Spawner) -> ! {
                 continue;
             }
 
-            let next_screen = current_screen.on_button(event, &mut fs, &mut global_stats);
+            let action = current_screen.on_button(event, &mut fs, &mut global_stats);
 
             // Live-sync SettingsScreen changes so StatusBar dark mode and rotation stay in sync
             if let ActiveScreen::Settings(ref screen) = current_screen {
@@ -532,114 +543,120 @@ async fn main(_spawner: Spawner) -> ! {
                 global_settings = updated;
             }
 
-            if let Some(screen_type) = next_screen {
-                // If leaving SettingsScreen, ensure settings are synced and full refresh runs
-                if let ActiveScreen::Settings(ref screen) = current_screen {
-                    global_settings = screen.current_settings();
-                    board.display.set_rotated(global_settings.rotate_180);
-                    force_full_refresh = true;
+            match action {
+                ButtonAction::None => {}
+                ButtonAction::Redraw => {
+                    needs_redraw = true;
                 }
-
-                // If we are leaving the Upload screen, stop the WiFi radio
-                if let ActiveScreen::Upload(_) = current_screen {
-                    info!("Stopping WiFi radio");
-                    web_manager = None;
-                }
-
-                // Clear active wake-book marker when intentionally exiting the reader
-                if let ActiveScreen::Reader(_) = current_screen {
-                    pala_one::settings::clear_wake_book(&fs);
-                }
-
-                current_screen = match screen_type {
-                    ScreenType::Library => ActiveScreen::Library(LibraryScreen::new()),
-                    ScreenType::BookList => ActiveScreen::BookList(BookListScreen::new()),
-                    ScreenType::Reader(path) => {
-                        pala_one::settings::save_wake_book(&fs, &path);
+                ButtonAction::Switch(screen_type) => {
+                    // If leaving SettingsScreen, ensure settings are synced and full refresh runs
+                    if let ActiveScreen::Settings(ref screen) = current_screen {
+                        global_settings = screen.current_settings();
+                        board.display.set_rotated(global_settings.rotate_180);
                         force_full_refresh = true;
-                        ActiveScreen::Reader(ReaderScreen::new(path))
                     }
-                    ScreenType::Upload => {
-                        info!("Starting WiFi radio");
-                        let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
-                        if let Ok(mut wm) = pala_one::web::WebManager::new(wifi) {
-                            let mut upload_screen = UploadScreen::new();
-                            let mut cancelled = false;
 
-                            if let Some((ssid, password)) =
-                                pala_one::settings::load_wifi_credentials(&fs)
-                            {
-                                upload_screen.is_ap = false;
-                                upload_screen.ssid = Some(ssid.clone());
-                                upload_screen.ip = None;
+                    // If we are leaving the Upload screen, stop the WiFi radio
+                    if let ActiveScreen::Upload(_) = current_screen {
+                        info!("Stopping WiFi radio");
+                        web_manager = None;
+                    }
 
-                                // Draw the connecting screen first so the user gets immediate feedback
-                                let _ = upload_screen.draw(
-                                    &mut board.display,
-                                    &mut fs,
-                                    &global_settings,
-                                );
-                                last_battery = read_battery_status(
-                                    &mut adc,
-                                    &mut battery_pin,
-                                    &mut board.battery_ctrl,
-                                    &mut battery_monitor,
-                                );
-                                last_battery_read_us = rtc.current_time_us();
-                                let mut status_bar = pala_one::ui::statusbar::StatusBar {
-                                    title: "Web Upload",
-                                    battery: last_battery,
-                                    dark_mode: global_settings.dark_mode,
-                                };
-                                let _ = status_bar.draw(&mut board.display);
-                                let _ = board.display.refresh();
+                    // Flush pending reader progress and clear active wake-book marker on intentional exit
+                    if matches!(current_screen, ActiveScreen::Reader(_)) {
+                        flush_pending_reader_progress(&mut current_screen, &mut fs);
+                        pala_one::settings::clear_wake_book(&fs);
+                    }
 
-                                match embassy_futures::select::select(
-                                    wm.setup_station(&ssid, &password),
-                                    wait_for_cancel_button(&board.button),
-                                )
-                                .await
+                    current_screen = match screen_type {
+                        ScreenType::Library => ActiveScreen::Library(LibraryScreen::new()),
+                        ScreenType::BookList => ActiveScreen::BookList(BookListScreen::new()),
+                        ScreenType::Reader(path) => {
+                            pala_one::settings::save_wake_book(&fs, &path);
+                            force_full_refresh = true;
+                            ActiveScreen::Reader(ReaderScreen::new(path))
+                        }
+                        ScreenType::Upload => {
+                            info!("Starting WiFi radio");
+                            let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
+                            if let Ok(mut wm) = pala_one::web::WebManager::new(wifi) {
+                                let mut upload_screen = UploadScreen::new();
+                                let mut cancelled = false;
+
+                                if let Some((ssid, password)) =
+                                    pala_one::settings::load_wifi_credentials(&fs)
                                 {
-                                    embassy_futures::select::Either::First(Ok(())) => {}
-                                    embassy_futures::select::Either::First(Err(())) => {
-                                        wm.setup_ap(Some(&mut uart));
-                                        upload_screen.is_ap = true;
+                                    upload_screen.is_ap = false;
+                                    upload_screen.ssid = Some(ssid.clone());
+                                    upload_screen.ip = None;
+
+                                    // Draw the connecting screen first so the user gets immediate feedback
+                                    let _ = upload_screen.draw(
+                                        &mut board.display,
+                                        &mut fs,
+                                        &global_settings,
+                                    );
+                                    last_battery = read_battery_status(
+                                        &mut adc,
+                                        &mut battery_pin,
+                                        &mut board.battery_ctrl,
+                                        &mut battery_monitor,
+                                    );
+                                    last_battery_read_us = rtc.current_time_us();
+                                    let mut status_bar = pala_one::ui::statusbar::StatusBar {
+                                        title: "Web Upload",
+                                        battery: last_battery,
+                                        dark_mode: global_settings.dark_mode,
+                                    };
+                                    let _ = status_bar.draw(&mut board.display);
+                                    let _ = board.display.refresh();
+
+                                    match embassy_futures::select::select(
+                                        wm.setup_station(&ssid, &password),
+                                        wait_for_cancel_button(&board.button),
+                                    )
+                                    .await
+                                    {
+                                        embassy_futures::select::Either::First(Ok(())) => {}
+                                        embassy_futures::select::Either::First(Err(())) => {
+                                            wm.setup_ap(Some(&mut uart));
+                                            upload_screen.is_ap = true;
+                                        }
+                                        embassy_futures::select::Either::Second(()) => {
+                                            cancelled = true;
+                                        }
                                     }
-                                    embassy_futures::select::Either::Second(()) => {
-                                        cancelled = true;
-                                    }
+                                } else {
+                                    wm.setup_ap(Some(&mut uart));
+                                }
+
+                                last_activity_us = rtc.current_time_us();
+                                if cancelled {
+                                    drop(wm);
+                                    ignore_until_release = board.button.is_low();
+                                    button_state = ButtonState::new();
+                                    ActiveScreen::Library(LibraryScreen::new())
+                                } else {
+                                    web_manager = Some(wm);
+                                    ActiveScreen::Upload(upload_screen)
                                 }
                             } else {
-                                wm.setup_ap(Some(&mut uart));
-                            }
-
-                            last_activity_us = rtc.current_time_us();
-                            if cancelled {
-                                drop(wm);
-                                ignore_until_release = board.button.is_low();
-                                button_state = ButtonState::new();
                                 ActiveScreen::Library(LibraryScreen::new())
-                            } else {
-                                web_manager = Some(wm);
-                                ActiveScreen::Upload(upload_screen)
                             }
-                        } else {
-                            ActiveScreen::Library(LibraryScreen::new())
                         }
-                    }
-                    ScreenType::Settings => ActiveScreen::Settings(
-                        pala_one::ui::settings::SettingsScreen::new(global_settings),
-                    ),
-                    ScreenType::Statistics => ActiveScreen::Statistics(
-                        pala_one::ui::statistics::StatisticsScreen::new(global_stats),
-                    ),
-                    ScreenType::About => {
-                        ActiveScreen::About(pala_one::ui::about::AboutScreen::new())
-                    }
-                };
+                        ScreenType::Settings => ActiveScreen::Settings(
+                            pala_one::ui::settings::SettingsScreen::new(global_settings),
+                        ),
+                        ScreenType::Statistics => ActiveScreen::Statistics(
+                            pala_one::ui::statistics::StatisticsScreen::new(global_stats),
+                        ),
+                        ScreenType::About => {
+                            ActiveScreen::About(pala_one::ui::about::AboutScreen::new())
+                        }
+                    };
+                    needs_redraw = true;
+                }
             }
-
-            needs_redraw = true;
         }
 
         if let ActiveScreen::Upload(ref mut upload_screen) = current_screen {
@@ -676,8 +693,8 @@ async fn main(_spawner: Spawner) -> ! {
 
             let draw_bar = should_draw_status_bar(&current_screen, &global_settings);
             let now_us = rtc.current_time_us();
-            // Cache battery reading for 30s to avoid ~40ms blocking ADC delay on every page turn
-            if draw_bar && now_us.saturating_sub(last_battery_read_us) >= 30_000_000 {
+            // Cache battery reading for 60s to avoid blocking ADC delay on page turns
+            if draw_bar && now_us.saturating_sub(last_battery_read_us) >= 60_000_000 {
                 last_battery = read_battery_status(
                     &mut adc,
                     &mut battery_pin,
@@ -710,31 +727,12 @@ async fn main(_spawner: Spawner) -> ! {
             needs_redraw = false;
         }
 
-        // Yield or enter light sleep when idle (Wi-Fi off, no pending clicks)
-        if web_manager
-            .as_ref()
-            .is_some_and(pala_one::web::WebManager::is_busy)
+        let now_us = rtc.current_time_us();
+        if let ActiveScreen::Reader(ref mut reader) = current_screen
+            && reader.has_dirty_progress()
+            && now_us.saturating_sub(last_activity_us) >= 5_000_000
         {
-            embassy_futures::yield_now().await;
-        } else if web_manager.is_some() {
-            embassy_time::Timer::after(embassy_time::Duration::from_millis(2)).await;
-        } else if !needs_redraw && button_state.is_idle() && !board.button.is_low() {
-            use esp_hal::gpio::RtcPinWithResistors as _;
-            button_state.reset_idle_timers();
-            let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
-            wakeup_pin.rtcio_pulldown(false);
-            wakeup_pin.rtcio_pullup(true);
-            let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
-            let ext1 = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(
-                &mut pins,
-                esp_hal::rtc_cntl::sleep::WakeupLevel::Low,
-            );
-            let timer = esp_hal::rtc_cntl::sleep::TimerWakeupSource::new(
-                core::time::Duration::from_millis(150),
-            );
-            rtc.sleep_light(&[&ext1, &timer]);
-        } else {
-            embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
+            reader.flush_progress(&mut fs);
         }
 
         // Sleep logic: allow Upload mode to sleep after 5 minutes of inactivity
@@ -750,8 +748,9 @@ async fn main(_spawner: Spawner) -> ! {
 
         if sleep_minutes > 0 {
             let timeout_us = u64::from(sleep_minutes) * 60 * 1_000_000;
-            if rtc.current_time_us().saturating_sub(last_activity_us) > timeout_us {
+            if now_us.saturating_sub(last_activity_us) > timeout_us {
                 flush_pending_settings(&current_screen, &mut global_settings, &fs);
+                flush_pending_reader_progress(&mut current_screen, &mut fs);
                 if web_manager.take().is_some() {
                     esp_hal::delay::Delay::new().delay_millis(50);
                 }
@@ -774,6 +773,49 @@ async fn main(_spawner: Spawner) -> ! {
                     keep_arg,
                 );
             }
+        }
+
+        // Yield or enter light sleep when idle (Wi-Fi off, no pending clicks)
+        if web_manager
+            .as_ref()
+            .is_some_and(pala_one::web::WebManager::is_busy)
+        {
+            embassy_futures::yield_now().await;
+        } else if web_manager.is_some() {
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(2)).await;
+        } else if !needs_redraw && button_state.is_idle() && !board.button.is_low() {
+            use esp_hal::gpio::RtcPinWithResistors as _;
+            button_state.reset_idle_timers();
+            let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
+            wakeup_pin.rtcio_pulldown(false);
+            wakeup_pin.rtcio_pullup(true);
+            let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
+            let ext1 = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(
+                &mut pins,
+                esp_hal::rtc_cntl::sleep::WakeupLevel::Low,
+            );
+
+            let elapsed_us = now_us.saturating_sub(last_activity_us);
+            let mut sleep_ms = 5_000u64;
+            if let ActiveScreen::Reader(ref reader) = current_screen
+                && reader.has_dirty_progress()
+            {
+                let rem_us = 5_000_000u64.saturating_sub(elapsed_us);
+                sleep_ms = sleep_ms.min(rem_us / 1000);
+            }
+            if sleep_minutes > 0 {
+                let timeout_us = u64::from(sleep_minutes) * 60 * 1_000_000;
+                let rem_us = timeout_us.saturating_sub(elapsed_us);
+                sleep_ms = sleep_ms.min(rem_us / 1000);
+            }
+            let sleep_ms = sleep_ms.clamp(100, 5_000);
+
+            let timer = esp_hal::rtc_cntl::sleep::TimerWakeupSource::new(
+                core::time::Duration::from_millis(sleep_ms),
+            );
+            rtc.sleep_light(&[&ext1, &timer]);
+        } else {
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
         }
     }
 }

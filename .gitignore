@@ -17,6 +17,7 @@ target
 # Data files
 /*.bin
 /*.txt
+*.pdf
 
 # IDEs
 /.idea

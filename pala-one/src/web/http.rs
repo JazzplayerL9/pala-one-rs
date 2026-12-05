@@ -358,7 +358,7 @@ fn build_book_list(fs: &mut Filesystem<'_, crate::storage::PalaStorage>) -> Stri
         Ok(())
     });
 
-    entries.sort_unstable_by(|(a, _), (b, _)| {
+    pala_core::insertion_sort_by(&mut entries, |(a, _), (b, _)| {
         let a_sleep = a == "sleep.bin";
         let b_sleep = b == "sleep.bin";
         a_sleep.cmp(&b_sleep).then_with(|| {
@@ -380,10 +380,7 @@ fn build_book_list(fs: &mut Filesystem<'_, crate::storage::PalaStorage>) -> Stri
         } else {
             let logical_size = logical_book_size(&name, fs).unwrap_or(size);
             let offset = read_book_offset(fs, &name);
-            let pct = (offset * 100)
-                .checked_div(logical_size)
-                .unwrap_or(0)
-                .min(100);
+            let pct = pala_core::progress_percent(offset, logical_size);
             let tag = if is_pbt_filename(&name) {
                 " &middot; PBT"
             } else {
@@ -599,6 +596,12 @@ fn dispatch_request(
         }
     } else if req.starts_with("POST /del") {
         if let Some(filename) = extract_query_param(req, "file") {
+            if active_upload_files.iter().any(|f| f == &filename) {
+                return HttpState::SendingResponse {
+                    response: text_response("409 Conflict", "File is currently being uploaded."),
+                    offset: 0,
+                };
+            }
             let mut path_buf = [0u8; 64];
             if let Some(path) = build_lfs_path(&filename, &mut path_buf) {
                 let _ = fs.remove(path);
@@ -611,9 +614,19 @@ fn dispatch_request(
             offset: 0,
         }
     } else if req.starts_with("POST /progress") {
+        let filename = extract_query_param(req, "file");
+        if filename
+            .as_deref()
+            .is_some_and(|name| active_upload_files.iter().any(|f| f == name))
+        {
+            return HttpState::SendingResponse {
+                response: text_response("409 Conflict", "File is currently being uploaded."),
+                offset: 0,
+            };
+        }
         let pct = extract_query_param(req, "pct").and_then(|s| s.parse::<usize>().ok());
         let offset = extract_query_param(req, "offset").and_then(|s| s.parse::<usize>().ok());
-        let ok = extract_query_param(req, "file")
+        let ok = filename
             .is_some_and(|filename| set_book_progress(fs, &filename, pct, offset));
         HttpState::SendingResponse {
             response: if ok {

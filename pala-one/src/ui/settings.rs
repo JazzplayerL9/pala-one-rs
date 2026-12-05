@@ -10,7 +10,7 @@ use embedded_graphics::{
 use heltec_wireless_paper::HeltecDisplay;
 use u8g2_fonts::{U8g2TextStyle, fonts};
 
-use super::Screen;
+use super::{ButtonAction, Screen, ScreenType};
 
 const SETTINGS_COUNT: usize = 12;
 const VISIBLE_ROWS: usize = 5;
@@ -221,16 +221,21 @@ impl Screen for SettingsScreen {
         event: crate::input::ButtonEvent,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
         _stats: &mut crate::statistics::Statistics,
-    ) -> Option<super::ScreenType> {
+    ) -> ButtonAction {
         match event {
-            crate::input::ButtonEvent::ShortPress => self.handle_short_press(),
-            crate::input::ButtonEvent::DoublePress => self.handle_double_press(),
+            crate::input::ButtonEvent::ShortPress => {
+                self.handle_short_press();
+                ButtonAction::Redraw
+            }
+            crate::input::ButtonEvent::DoublePress => {
+                self.handle_double_press();
+                ButtonAction::Redraw
+            }
             crate::input::ButtonEvent::TriplePress => {
                 crate::settings::save_settings(&self.settings, fs);
-                return Some(super::ScreenType::Library);
+                ButtonAction::Switch(ScreenType::Library)
             }
-            _ => {}
+            _ => ButtonAction::None,
         }
-        None
     }
 }

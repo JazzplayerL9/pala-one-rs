@@ -1,5 +1,5 @@
 use crate::book_stream::logical_book_size;
-use crate::ui::{Screen, ScreenType};
+use crate::ui::{ButtonAction, Screen, ScreenType};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -81,7 +81,7 @@ fn read_progress_pct(
             Ok(())
         });
     }
-    (offset * 100).checked_div(logical_size).unwrap_or(0).min(100)
+    pala_core::progress_percent(offset, logical_size) as usize
 }
 
 fn format_book_label(filename: &str, pct: usize) -> String {
@@ -128,7 +128,7 @@ impl Screen for BookListScreen {
                 }
                 Ok(())
             });
-            names.sort_unstable_by(|a, b| {
+            pala_core::insertion_sort_by(&mut names, |a, b| {
                 a.bytes()
                     .map(|c| c.to_ascii_lowercase())
                     .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
@@ -194,19 +194,21 @@ impl Screen for BookListScreen {
         event: crate::input::ButtonEvent,
         _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
         _stats: &mut crate::statistics::Statistics,
-    ) -> Option<ScreenType> {
+    ) -> ButtonAction {
         match event {
-            crate::input::ButtonEvent::ShortPress if !self.books.is_empty() => {
+            crate::input::ButtonEvent::ShortPress if self.books.len() > 1 => {
                 self.cursor = (self.cursor + 1) % self.books.len();
+                ButtonAction::Redraw
             }
-            crate::input::ButtonEvent::DoublePress if !self.books.is_empty() => {
-                return Some(ScreenType::Reader(self.books[self.cursor].filename.clone()));
+            crate::input::ButtonEvent::DoublePress => {
+                if let Some(book) = self.books.get(self.cursor) {
+                    ButtonAction::Switch(ScreenType::Reader(book.filename.clone()))
+                } else {
+                    ButtonAction::None
+                }
             }
-            crate::input::ButtonEvent::TriplePress => {
-                return Some(ScreenType::Library);
-            }
-            _ => {}
+            crate::input::ButtonEvent::TriplePress => ButtonAction::Switch(ScreenType::Library),
+            _ => ButtonAction::None,
         }
-        None
     }
 }

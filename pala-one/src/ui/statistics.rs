@@ -7,7 +7,7 @@ use heltec_wireless_paper::HeltecDisplay;
 use u8g2_fonts::{fonts, U8g2TextStyle};
 use alloc::format;
 
-use super::Screen;
+use super::{ButtonAction, Screen, ScreenType};
 use crate::statistics::Statistics;
 
 pub struct StatisticsScreen {
@@ -48,10 +48,11 @@ impl Screen for StatisticsScreen {
         Ok(())
     }
 
-    fn on_button(&mut self, event: crate::input::ButtonEvent, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> Option<super::ScreenType> {
-        if event != crate::input::ButtonEvent::None {
-            return Some(super::ScreenType::Library);
+    fn on_button(&mut self, event: crate::input::ButtonEvent, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> ButtonAction {
+        if event == crate::input::ButtonEvent::None {
+            ButtonAction::None
+        } else {
+            ButtonAction::Switch(ScreenType::Library)
         }
-        None
     }
 }

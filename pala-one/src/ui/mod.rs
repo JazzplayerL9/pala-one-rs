@@ -20,9 +20,14 @@ pub trait Screen {
     /// Draw the screen to the display.
     fn draw(&mut self, display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, settings: &crate::settings::DeviceSettings) -> Result<(), core::convert::Infallible>;
     
-    /// Handle a button event.
-    /// Returns an optional new `Screen` if transitioning, otherwise `None`.
-    fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, stats: &mut crate::statistics::Statistics) -> Option<ScreenType>;
+    /// Handle a button event and report whether a redraw or screen transition is needed.
+    fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, stats: &mut crate::statistics::Statistics) -> ButtonAction;
+}
+
+pub enum ButtonAction {
+    None,
+    Redraw,
+    Switch(ScreenType),
 }
 
 pub enum ScreenType {

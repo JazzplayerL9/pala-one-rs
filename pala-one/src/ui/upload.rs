@@ -1,4 +1,4 @@
-use super::{Screen, ScreenType};
+use super::{ButtonAction, Screen, ScreenType};
 use crate::input::ButtonEvent;
 use embedded_graphics::{
     pixelcolor::BinaryColor,
@@ -81,18 +81,18 @@ impl Screen for UploadScreen {
         Ok(())
     }
 
-    fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> Option<super::ScreenType> {
+    fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> ButtonAction {
         match event {
             ButtonEvent::LongPress | ButtonEvent::TriplePress => {
-                Some(ScreenType::Library)
+                ButtonAction::Switch(ScreenType::Library)
             }
             ButtonEvent::DoublePress => {
                 let _ = fs.remove(littlefs2::path!(".wifi_ssid"));
                 let _ = fs.remove(littlefs2::path!(".wifi_pass"));
                 self.reset_requested = true;
-                None
+                ButtonAction::Redraw
             }
-            _ => None,
+            _ => ButtonAction::None,
         }
     }
 }

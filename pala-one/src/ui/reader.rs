@@ -1,7 +1,7 @@
 use crate::book_stream::BookStream;
 use crate::input::ButtonEvent;
 use crate::ui::fonts::ReaderFont;
-use crate::ui::{Screen, ScreenType};
+use crate::ui::{ButtonAction, Screen, ScreenType};
 use alloc::vec::Vec;
 use alloc::{format, string::String};
 use embedded_graphics::{
@@ -16,18 +16,27 @@ use pala_core::bookmarks::{Bookmark, decode_bookmarks, encode_bookmarks, toggle_
 use pala_core::page_history::{decode_page_history, encode_page_history};
 use u8g2_fonts::{U8g2TextStyle, fonts};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReaderOverlay {
+    None,
+    Menu,
+    Bookmarks,
+}
+
 pub struct ReaderScreen {
     filename: String,
     stream: Option<BookStream>,
+    text_buf: Vec<u8>,
     page_offset: usize,
     page_history: Vec<usize>,
     progress_loaded: bool,
+    progress_dirty: bool,
+    unsaved_turns: u8,
     current_page_bytes: usize,
     file_size: usize,
     bookmarks: Vec<Bookmark>,
-    menu_open: bool,
+    overlay: ReaderOverlay,
     menu_cursor: usize,
-    bookmark_list_open: bool,
     bookmark_cursor: usize,
 }
 
@@ -37,17 +46,24 @@ impl ReaderScreen {
         Self {
             filename,
             stream: None,
+            text_buf: Vec::new(),
             page_offset: 0,
             page_history: Vec::new(),
             progress_loaded: false,
+            progress_dirty: false,
+            unsaved_turns: 0,
             current_page_bytes: 0,
             file_size: 0,
             bookmarks: Vec::new(),
-            menu_open: false,
+            overlay: ReaderOverlay::None,
             menu_cursor: 0,
-            bookmark_list_open: false,
             bookmark_cursor: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn has_dirty_progress(&self) -> bool {
+        self.progress_dirty
     }
 
     #[must_use]
@@ -58,7 +74,7 @@ impl ReaderScreen {
     /// Returns `true` when the reader menu or bookmark picker overlay is active.
     #[must_use]
     pub const fn is_overlay_open(&self) -> bool {
-        self.menu_open || self.bookmark_list_open
+        !matches!(self.overlay, ReaderOverlay::None)
     }
 
     fn get_meta_path<'b>(
@@ -132,17 +148,25 @@ impl ReaderScreen {
         snapped.min(self.page_offset.saturating_sub(1))
     }
 
-    fn save_progress(&self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
+    /// Persist any unsaved reading progress and page history to flash.
+    pub fn flush_progress(
+        &mut self,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    ) {
+        if !self.progress_dirty {
+            return;
+        }
         let mut buf = [0u8; 64];
         if let Ok(path_str) = self.get_meta_path(b"p", &mut buf)
             && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
         {
-            let offset_str = format!("{}", self.page_offset);
+            let mut num_buf = [0u8; 20];
+            let offset_bytes = format_usize_stack(self.page_offset, &mut num_buf);
             let _ = fs.open_file_with_options_and_then(
                 |opts| opts.write(true).create(true).truncate(true),
                 path,
                 |file| {
-                    file.write_all(offset_str.as_bytes())?;
+                    file.write_all(offset_bytes)?;
                     Ok(())
                 },
             );
@@ -161,6 +185,8 @@ impl ReaderScreen {
                 },
             );
         }
+        self.progress_dirty = false;
+        self.unsaved_turns = 0;
     }
 
     fn save_bookmarks(&self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
@@ -179,6 +205,20 @@ impl ReaderScreen {
             );
         }
     }
+}
+
+fn format_usize_stack(mut val: usize, buf: &mut [u8; 20]) -> &[u8] {
+    if val == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut idx = buf.len();
+    while val > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    &buf[idx..]
 }
 
 fn read_all_into(
@@ -261,7 +301,7 @@ impl Screen for ReaderScreen {
             }
         }
 
-        if self.bookmark_list_open {
+        if self.overlay == ReaderOverlay::Bookmarks {
             let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
             let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
             if self.bookmarks.is_empty() {
@@ -287,7 +327,7 @@ impl Screen for ReaderScreen {
             return Ok(());
         }
 
-        if self.menu_open {
+        if self.overlay == ReaderOverlay::Menu {
             let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
             let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
             let bm_action = if self.is_bookmarked() {
@@ -336,14 +376,16 @@ impl Screen for ReaderScreen {
             return Ok(());
         }
 
-        let mut text_buf = alloc::vec![0u8; 1024];
-        let read_len = stream.read_at(fs, self.page_offset, &mut text_buf);
+        if self.text_buf.len() != 1024 {
+            self.text_buf.resize(1024, 0);
+        }
+        let read_len = stream.read_at(fs, self.page_offset, &mut self.text_buf);
 
         let mut skip = 0;
-        while skip < read_len && skip < 3 && (text_buf[skip] & 0xC0) == 0x80 {
+        while skip < read_len && skip < 3 && (self.text_buf[skip] & 0xC0) == 0x80 {
             skip += 1;
         }
-        let slice = &text_buf[skip..read_len];
+        let slice = &self.text_buf[skip..read_len];
         let valid_str = match core::str::from_utf8(slice) {
             Ok(s) => s,
             Err(e) => core::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or(""),
@@ -414,65 +456,83 @@ impl Screen for ReaderScreen {
         event: crate::input::ButtonEvent,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
         stats: &mut crate::statistics::Statistics,
-    ) -> Option<super::ScreenType> {
-        if self.bookmark_list_open {
+    ) -> ButtonAction {
+        if self.overlay == ReaderOverlay::Bookmarks {
             match event {
-                ButtonEvent::ShortPress if !self.bookmarks.is_empty() => {
+                ButtonEvent::ShortPress if self.bookmarks.len() > 1 => {
                     self.bookmark_cursor = (self.bookmark_cursor + 1) % self.bookmarks.len();
+                    return ButtonAction::Redraw;
                 }
-                ButtonEvent::DoublePress if !self.bookmarks.is_empty() => {
-                    self.push_history(self.page_offset);
-                    self.page_offset = self.bookmarks[self.bookmark_cursor].offset;
-                    self.bookmark_list_open = false;
-                    self.menu_open = false;
-                    self.save_progress(fs);
+                ButtonEvent::DoublePress => {
+                    if let Some(bm_offset) = self
+                        .bookmarks
+                        .get(self.bookmark_cursor)
+                        .map(|bm| bm.offset)
+                    {
+                        self.push_history(self.page_offset);
+                        self.page_offset = if self.file_size > 0 {
+                            bm_offset.min(self.file_size - 1)
+                        } else {
+                            0
+                        };
+                        self.overlay = ReaderOverlay::None;
+                        self.progress_dirty = true;
+                        self.flush_progress(fs);
+                        return ButtonAction::Redraw;
+                    }
                 }
                 ButtonEvent::TriplePress => {
-                    self.bookmark_list_open = false;
+                    self.overlay = ReaderOverlay::Menu;
+                    return ButtonAction::Redraw;
                 }
                 _ => {}
             }
-            return None;
+            return ButtonAction::None;
         }
 
-        if self.menu_open {
+        if self.overlay == ReaderOverlay::Menu {
             match event {
                 ButtonEvent::ShortPress => {
                     self.menu_cursor = (self.menu_cursor + 1) % 4;
+                    return ButtonAction::Redraw;
                 }
                 ButtonEvent::DoublePress => match self.menu_cursor {
                     0 => {
-                        self.menu_open = false;
+                        self.overlay = ReaderOverlay::None;
+                        return ButtonAction::Redraw;
                     }
                     1 => {
                         if self.file_size > 0 && self.page_offset < self.file_size {
-                            let pct = (self.page_offset * 100)
-                                .checked_div(self.file_size)
-                                .unwrap_or(0);
+                            let pct = pala_core::progress_percent(self.page_offset, self.file_size);
                             let label = format!("{}% (byte {})", pct, self.page_offset);
                             toggle_bookmark(&mut self.bookmarks, self.page_offset, label);
                             self.save_bookmarks(fs);
                         }
-                        self.menu_open = false;
+                        self.overlay = ReaderOverlay::None;
+                        return ButtonAction::Redraw;
                     }
                     2 => {
                         self.bookmark_cursor = 0;
-                        self.bookmark_list_open = true;
+                        self.overlay = ReaderOverlay::Bookmarks;
+                        return ButtonAction::Redraw;
                     }
                     _ => {
+                        self.flush_progress(fs);
                         stats.save(fs);
-                        return Some(ScreenType::BookList);
+                        return ButtonAction::Switch(ScreenType::BookList);
                     }
                 },
                 ButtonEvent::TriplePress => {
-                    self.menu_open = false;
+                    self.overlay = ReaderOverlay::None;
+                    return ButtonAction::Redraw;
                 }
                 _ => {}
             }
-            return None;
+            return ButtonAction::None;
         }
 
         let mut changed = false;
+        let mut redraw = false;
         match event {
             crate::input::ButtonEvent::ShortPress
                 if self.current_page_bytes > 0
@@ -496,16 +556,27 @@ impl Screen for ReaderScreen {
                 }
             }
             ButtonEvent::TriplePress => {
+                self.flush_progress(fs);
                 self.menu_cursor = 0;
-                self.menu_open = true;
+                self.overlay = ReaderOverlay::Menu;
+                redraw = true;
             }
             _ => {}
         }
 
         if changed {
-            self.save_progress(fs);
+            self.progress_dirty = true;
+            self.unsaved_turns = self.unsaved_turns.saturating_add(1);
+            if self.unsaved_turns >= 5 {
+                self.flush_progress(fs);
+            }
+            return ButtonAction::Redraw;
         }
-        None
+        if redraw {
+            ButtonAction::Redraw
+        } else {
+            ButtonAction::None
+        }
     }
 }
 
@@ -540,6 +611,7 @@ fn render_page(
     let mut word_buf = [0u8; 128];
     let mut word_len_bytes = 0;
     let mut orig_word_bytes = 0;
+    let mut word_width_approx = 0;
     let mut current_line_width = 0;
     let mut line_has_content = false;
     let mut page_has_content = false;
@@ -566,14 +638,9 @@ fn render_page(
         let is_hyphen = mapped_c == '-';
 
         if is_whitespace || is_hyphen {
-            if is_hyphen {
-                let mut encode_buf = [0u8; 4];
-                let encoded = mapped_c.encode_utf8(&mut encode_buf);
-                if word_len_bytes + encoded.len() <= word_buf.len() {
-                    word_buf[word_len_bytes..word_len_bytes + encoded.len()]
-                        .copy_from_slice(encoded.as_bytes());
-                    word_len_bytes += encoded.len();
-                }
+            if is_hyphen && word_len_bytes < word_buf.len() {
+                word_buf[word_len_bytes] = b'-';
+                word_len_bytes += 1;
             }
 
             if word_len_bytes > 0 {
@@ -607,6 +674,7 @@ fn render_page(
             bytes_consumed = byte_idx + c.len_utf8();
             word_len_bytes = 0;
             orig_word_bytes = 0;
+            word_width_approx = 0;
 
             if mapped_c == '\n' {
                 let step = if !line_has_content && settings.half_para_gaps {
@@ -625,41 +693,52 @@ fn render_page(
         } else {
             let mut encode_buf = [0u8; 4];
             let encoded = mapped_c.encode_utf8(&mut encode_buf);
-            let current_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-            let current_str_width = font.measure_word(current_str, bionic);
-            let char_width = font.measure_str(encoded, false);
+            let char_width = font.measure_str(encoded, bionic);
 
-            if (current_str_width + char_width > max_width
+            if (word_width_approx + char_width + 4 > max_width
                 || word_len_bytes + encoded.len() > word_buf.len())
                 && word_len_bytes > 0
             {
-                if line_has_content && current_line_width + current_str_width > max_width {
+                let current_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
+                let current_str_width = font.measure_word(current_str, bionic);
+                let exact_char_width = if bionic {
+                    font.measure_str(encoded, false)
+                } else {
+                    char_width
+                };
+                if current_str_width + exact_char_width > max_width
+                    || word_len_bytes + encoded.len() > word_buf.len()
+                {
+                    if line_has_content && current_line_width + current_str_width > max_width {
+                        cursor_x = margin_x;
+                        cursor_y += line_height;
+                        current_line_width = 0;
+                        line_has_content = false;
+                        if cursor_y > bottom_limit {
+                            break;
+                        }
+                    }
+                    let _ = font.draw_word(
+                        current_str,
+                        Point::new(cursor_x, cursor_y),
+                        fg_color,
+                        bionic,
+                        display,
+                    );
+                    page_has_content = true;
+                    bytes_consumed = byte_idx;
                     cursor_x = margin_x;
                     cursor_y += line_height;
                     current_line_width = 0;
                     line_has_content = false;
+                    word_len_bytes = 0;
+                    orig_word_bytes = 0;
+                    word_width_approx = 0;
                     if cursor_y > bottom_limit {
                         break;
                     }
-                }
-                let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                let _ = font.draw_word(
-                    draw_str,
-                    Point::new(cursor_x, cursor_y),
-                    fg_color,
-                    bionic,
-                    display,
-                );
-                page_has_content = true;
-                bytes_consumed = byte_idx;
-                cursor_x = margin_x;
-                cursor_y += line_height;
-                current_line_width = 0;
-                line_has_content = false;
-                word_len_bytes = 0;
-                orig_word_bytes = 0;
-                if cursor_y > bottom_limit {
-                    break;
+                } else {
+                    word_width_approx = current_str_width;
                 }
             }
 
@@ -667,6 +746,7 @@ fn render_page(
                 word_buf[word_len_bytes..word_len_bytes + encoded.len()]
                     .copy_from_slice(encoded.as_bytes());
                 word_len_bytes += encoded.len();
+                word_width_approx += char_width;
             }
             orig_word_bytes += c.len_utf8();
         }

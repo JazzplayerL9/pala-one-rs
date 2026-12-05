@@ -1,4 +1,4 @@
-use crate::ui::{Screen, ScreenType};
+use crate::ui::{ButtonAction, Screen, ScreenType};
 use alloc::format;
 use alloc::string::String;
 use embedded_graphics::{pixelcolor::BinaryColor, prelude::*, text::Text};
@@ -11,6 +11,7 @@ const VISIBLE_ROWS: usize = 5;
 pub struct LibraryScreen {
     cursor: usize,
     last_book: Option<String>,
+    continue_label: Option<String>,
     loaded: bool,
 }
 
@@ -26,6 +27,7 @@ impl LibraryScreen {
         Self {
             cursor: 0,
             last_book: None,
+            continue_label: None,
             loaded: false,
         }
     }
@@ -60,6 +62,7 @@ impl Screen for LibraryScreen {
     ) -> Result<(), core::convert::Infallible> {
         if !self.loaded {
             self.last_book = crate::settings::load_last_book(fs);
+            self.continue_label = self.last_book.as_deref().map(format_continue_label);
             self.loaded = true;
         }
 
@@ -88,17 +91,12 @@ impl Screen for LibraryScreen {
         let line_height = 19;
         let offset = self.cursor.saturating_sub(VISIBLE_ROWS - 1);
 
-        let continue_label = self
-            .last_book
-            .as_deref()
-            .map(format_continue_label);
-
         for row_idx in 0..VISIBLE_ROWS {
             let i = offset + row_idx;
             if i >= count {
                 break;
             }
-            let label: &str = if let Some(ref cont) = continue_label {
+            let label: &str = if let Some(ref cont) = self.continue_label {
                 if i == 0 {
                     cont.as_str()
                 } else {
@@ -125,39 +123,39 @@ impl Screen for LibraryScreen {
         event: crate::input::ButtonEvent,
         _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
         _stats: &mut crate::statistics::Statistics,
-    ) -> Option<ScreenType> {
+    ) -> ButtonAction {
         let count = self.item_count();
         match event {
-            crate::input::ButtonEvent::ShortPress => {
+            crate::input::ButtonEvent::ShortPress if count > 1 => {
                 self.cursor = (self.cursor + 1) % count;
+                ButtonAction::Redraw
             }
             crate::input::ButtonEvent::DoublePress => {
                 if let Some(ref book) = self.last_book {
                     if self.cursor == 0 {
-                        return Some(ScreenType::Reader(book.clone()));
+                        return ButtonAction::Switch(ScreenType::Reader(book.clone()));
                     }
                     let base_idx = self.cursor - 1;
                     match BASE_ITEMS.get(base_idx).copied() {
-                        Some("Books") => return Some(ScreenType::BookList),
-                        Some("Upload") => return Some(ScreenType::Upload),
-                        Some("Statistics") => return Some(ScreenType::Statistics),
-                        Some("Settings") => return Some(ScreenType::Settings),
-                        Some("About") => return Some(ScreenType::About),
-                        _ => {}
+                        Some("Books") => ButtonAction::Switch(ScreenType::BookList),
+                        Some("Upload") => ButtonAction::Switch(ScreenType::Upload),
+                        Some("Statistics") => ButtonAction::Switch(ScreenType::Statistics),
+                        Some("Settings") => ButtonAction::Switch(ScreenType::Settings),
+                        Some("About") => ButtonAction::Switch(ScreenType::About),
+                        _ => ButtonAction::None,
                     }
                 } else {
                     match BASE_ITEMS.get(self.cursor).copied() {
-                        Some("Books") => return Some(ScreenType::BookList),
-                        Some("Upload") => return Some(ScreenType::Upload),
-                        Some("Statistics") => return Some(ScreenType::Statistics),
-                        Some("Settings") => return Some(ScreenType::Settings),
-                        Some("About") => return Some(ScreenType::About),
-                        _ => {}
+                        Some("Books") => ButtonAction::Switch(ScreenType::BookList),
+                        Some("Upload") => ButtonAction::Switch(ScreenType::Upload),
+                        Some("Statistics") => ButtonAction::Switch(ScreenType::Statistics),
+                        Some("Settings") => ButtonAction::Switch(ScreenType::Settings),
+                        Some("About") => ButtonAction::Switch(ScreenType::About),
+                        _ => ButtonAction::None,
                     }
                 }
             }
-            _ => {}
+            _ => ButtonAction::None,
         }
-        None
     }
 }

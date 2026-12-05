@@ -149,11 +149,11 @@ impl<'d> HeltecDisplay<'d> {
     }
 
     fn send_frame_data(&mut self) -> Result<(), DisplayError> {
-        // Stream 16 columns (256 bytes) at a time instead of allocating a 4000-byte buffer on the stack
-        let mut chunk = [0u8; 256];
+        // Stream 32 columns (512 bytes) at a time to halve SPI transactions while keeping stack tiny
+        let mut chunk = [0u8; 512];
         let mut x = 0;
         while x < 250 {
-            let cols = core::cmp::min(16, 250 - x);
+            let cols = core::cmp::min(32, 250 - x);
             let mut idx = 0;
             for cx in x..(x + cols) {
                 for y in (0..16).rev() {

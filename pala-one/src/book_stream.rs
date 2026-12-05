@@ -128,8 +128,11 @@ pub struct BookStream {
     pbt_header: Option<PbtHeader>,
     cached_block_idx: Option<usize>,
     cached_block_data: Vec<u8>,
+    txt_cache_offset: Option<usize>,
     logical_size: usize,
 }
+
+const TXT_CACHE_BYTES: usize = 2048;
 
 impl BookStream {
     /// Open and inspect `filename` from the filesystem root.
@@ -170,6 +173,7 @@ impl BookStream {
             pbt_header,
             cached_block_idx: None,
             cached_block_data: Vec::new(),
+            txt_cache_offset: None,
             logical_size,
         })
     }
@@ -190,18 +194,41 @@ impl BookStream {
             return 0;
         }
         let Some(ref header) = self.pbt_header else {
+            let max_read = core::cmp::min(out.len(), self.logical_size - offset);
+            if let Some(base) = self.txt_cache_offset
+                && offset >= base
+                && offset.saturating_add(max_read) <= base.saturating_add(self.cached_block_data.len())
+            {
+                let rel = offset - base;
+                out[..max_read].copy_from_slice(&self.cached_block_data[rel..rel + max_read]);
+                return max_read;
+            }
+
             let mut path_buf = [0u8; 64];
             let Some(path) = build_root_path(&self.filename, &mut path_buf) else {
                 return 0;
             };
-            let mut read_len = 0;
+            let to_read = core::cmp::min(
+                self.logical_size - offset,
+                core::cmp::max(max_read, TXT_CACHE_BYTES),
+            );
+            self.cached_block_data.resize(to_read, 0);
+            let mut got = 0;
             let _ = fs.open_file_and_then(path, |file| {
                 if file.seek(SeekFrom::Start(offset as u32)).is_ok() {
-                    read_len = read_exact_file(file, out);
+                    got = read_exact_file(file, &mut self.cached_block_data);
                 }
                 Ok(())
             });
-            return read_len;
+            self.cached_block_data.truncate(got);
+            if got > 0 {
+                self.txt_cache_offset = Some(offset);
+                let copy_len = core::cmp::min(max_read, got);
+                out[..copy_len].copy_from_slice(&self.cached_block_data[..copy_len]);
+                return copy_len;
+            }
+            self.txt_cache_offset = None;
+            return 0;
         };
 
         let block_size = header.block_size as usize;

@@ -206,22 +206,22 @@ impl ReaderFont {
 /// Byte length of the leading bold prefix for Bionic Reading (`0` if word shouldn't split).
 #[must_use]
 pub fn bionic_prefix_bytes(word: &str) -> usize {
-    let mut chars = word.chars();
-    let Some(first) = chars.next() else {
-        return 0;
-    };
-    if !first.is_alphanumeric() {
+    let mut starts = [0usize; 5];
+    let mut count = 0usize;
+    for (idx, ch) in word.char_indices() {
+        if count == 0 && !ch.is_alphanumeric() {
+            return 0;
+        }
+        if count < starts.len() {
+            starts[count] = idx;
+        }
+        count += 1;
+    }
+    if count <= 1 {
         return 0;
     }
-    let count = word.chars().count();
-    let strong = if count <= 3 {
-        1
-    } else {
-        (count / 2).min(4)
-    };
-    word.char_indices()
-        .nth(strong)
-        .map_or(0, |(byte_idx, _)| byte_idx)
+    let strong = if count <= 3 { 1 } else { (count / 2).min(4) };
+    starts[strong]
 }
 
 /// Measure pixel width of `text` in the 12pt bold UI menu font (`helvB12_te`).
