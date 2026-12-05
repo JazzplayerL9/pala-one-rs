@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use littlefs2::fs::Filesystem;
 use littlefs2::io::SeekFrom;
 use littlefs2::path::Path;
-use pala_core::pbt::{PBT_BLOCK_SIZE, PbtError, PbtHeader, decode_block, is_pbt_filename};
+use pala_core::pbt::{PBT_BLOCK_SIZE, PbtDecoder, PbtError, PbtHeader, decode_block, is_pbt_filename};
 
 use crate::storage::PalaStorage;
 
@@ -48,62 +48,123 @@ pub fn logical_book_size(filename: &str, fs: &mut Filesystem<'_, PalaStorage>) -
     result
 }
 
+/// Result of one incremental `.pbt` validation step.
+pub enum PbtValidationStep {
+    InProgress,
+    Valid(u32),
+    Invalid(PbtError),
+}
+
+/// Incremental `.pbt` file validator that verifies a few blocks per tick to avoid blocking.
+pub struct PbtValidator {
+    header: PbtHeader,
+    next_block: usize,
+    record_buf: Vec<u8>,
+    decoder: PbtDecoder,
+}
+
+impl PbtValidator {
+    /// Open `path`, validate its PBT1 header and offset table, and prepare block verification.
+    pub fn begin(path: &Path, fs: &mut Filesystem<'_, PalaStorage>) -> Result<Self, PbtError> {
+        let mut header_result: Result<PbtHeader, PbtError> = Err(PbtError::Truncated);
+        let _ = fs.open_file_and_then(path, |file| {
+            let physical_size = file.len().unwrap_or(0) as u32;
+            let mut prefix = [0u8; 16];
+            if read_exact_file(file, &mut prefix) != 16 {
+                header_result = Err(PbtError::Truncated);
+                return Ok(());
+            }
+            let (_decoded_size, _block_count, table_end) = match PbtHeader::parse_prefix(&prefix) {
+                Ok(v) => v,
+                Err(e) => {
+                    header_result = Err(e);
+                    return Ok(());
+                }
+            };
+            let mut hdr_buf = vec![0u8; table_end as usize];
+            hdr_buf[..16].copy_from_slice(&prefix);
+            let rest_len = (table_end as usize) - 16;
+            if rest_len > 0 && read_exact_file(file, &mut hdr_buf[16..]) != rest_len {
+                header_result = Err(PbtError::Truncated);
+                return Ok(());
+            }
+            header_result = PbtHeader::parse_full(&hdr_buf, physical_size);
+            Ok(())
+        });
+        let header = header_result?;
+        Ok(Self {
+            header,
+            next_block: 0,
+            record_buf: vec![0u8; (PBT_BLOCK_SIZE as usize) + 8],
+            decoder: PbtDecoder::new(),
+        })
+    }
+
+    /// Verify up to `max_blocks` blocks of `path` and return current validation progress.
+    pub fn step(
+        &mut self,
+        path: &Path,
+        fs: &mut Filesystem<'_, PalaStorage>,
+        max_blocks: usize,
+    ) -> PbtValidationStep {
+        let total = self.header.block_count as usize;
+        if self.next_block >= total {
+            return PbtValidationStep::Valid(self.header.decoded_size);
+        }
+        let target_end = self.next_block.saturating_add(max_blocks).min(total);
+        let mut step_err: Option<PbtError> = None;
+        let opened = fs.open_file_and_then(path, |file| {
+            while self.next_block < target_end {
+                let i = self.next_block;
+                let Some((start, len)) = self.header.block_physical_range(i) else {
+                    step_err = Some(PbtError::InvalidOffsetTable);
+                    return Ok(());
+                };
+                if file.seek(SeekFrom::Start(start)).is_err()
+                    || read_exact_file(file, &mut self.record_buf[..len]) != len
+                {
+                    step_err = Some(PbtError::Truncated);
+                    return Ok(());
+                }
+                if let Err(e) = self
+                    .decoder
+                    .decode_block(&self.record_buf[..len], self.header.expected_block_len(i))
+                {
+                    step_err = Some(e);
+                    return Ok(());
+                }
+                self.next_block += 1;
+            }
+            Ok(())
+        });
+
+        if opened.is_err() {
+            return PbtValidationStep::Invalid(PbtError::Truncated);
+        }
+        if let Some(err) = step_err {
+            return PbtValidationStep::Invalid(err);
+        }
+        if self.next_block >= total {
+            PbtValidationStep::Valid(self.header.decoded_size)
+        } else {
+            PbtValidationStep::InProgress
+        }
+    }
+}
+
 /// Validate a complete `.pbt` file on disk (header, offset table, and every block's CRC-32).
 pub fn validate_pbt_file(
     path: &Path,
     fs: &mut Filesystem<'_, PalaStorage>,
 ) -> Result<u32, PbtError> {
-    let mut validation_result: Result<u32, PbtError> = Err(PbtError::Truncated);
-    let _ = fs.open_file_and_then(path, |file| {
-        let physical_size = file.len().unwrap_or(0) as u32;
-        let mut prefix = [0u8; 16];
-        if read_exact_file(file, &mut prefix) != 16 {
-            validation_result = Err(PbtError::Truncated);
-            return Ok(());
+    let mut validator = PbtValidator::begin(path, fs)?;
+    loop {
+        match validator.step(path, fs, usize::MAX) {
+            PbtValidationStep::InProgress => {}
+            PbtValidationStep::Valid(size) => return Ok(size),
+            PbtValidationStep::Invalid(err) => return Err(err),
         }
-        let (_decoded_size, _block_count, table_end) = match PbtHeader::parse_prefix(&prefix) {
-            Ok(v) => v,
-            Err(e) => {
-                validation_result = Err(e);
-                return Ok(());
-            }
-        };
-        let mut hdr_buf = vec![0u8; table_end as usize];
-        hdr_buf[..16].copy_from_slice(&prefix);
-        let rest_len = (table_end as usize) - 16;
-        if rest_len > 0 && read_exact_file(file, &mut hdr_buf[16..]) != rest_len {
-            validation_result = Err(PbtError::Truncated);
-            return Ok(());
-        }
-        let header = match PbtHeader::parse_full(&hdr_buf, physical_size) {
-            Ok(h) => h,
-            Err(e) => {
-                validation_result = Err(e);
-                return Ok(());
-            }
-        };
-
-        let mut record_buf = vec![0u8; (PBT_BLOCK_SIZE as usize) + 8];
-        for i in 0..(header.block_count as usize) {
-            let Some((start, len)) = header.block_physical_range(i) else {
-                validation_result = Err(PbtError::InvalidOffsetTable);
-                return Ok(());
-            };
-            if file.seek(SeekFrom::Start(start)).is_err()
-                || read_exact_file(file, &mut record_buf[..len]) != len
-            {
-                validation_result = Err(PbtError::Truncated);
-                return Ok(());
-            }
-            if let Err(e) = decode_block(&record_buf[..len], header.expected_block_len(i)) {
-                validation_result = Err(e);
-                return Ok(());
-            }
-        }
-        validation_result = Ok(header.decoded_size);
-        Ok(())
-    });
-    validation_result
+    }
 }
 
 fn read_exact_file(

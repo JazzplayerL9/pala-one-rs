@@ -12,7 +12,7 @@ This document describes the architecture, hardware abstraction, storage layout, 
 | [`pala-core`](pala-core/Cargo.toml) | Pure, hardware-independent (`no_std`) codecs (`DeviceSettings`, `PBT1` + CRC-32), Improv Wi-Fi Serial codec/parser (`improv`), `LiPo` OCV battery monitor (`battery`), URL/HTTP helpers, bookmarks, page history, `insertion_sort_by`, and `progress_percent`. | Host (`x86_64`) & ESP32-S3 |
 | [`pala-one`](pala-one/Cargo.toml) | Main e-reader firmware binary (`esp-rtos` / Embassy async main loop, `LittleFS2`, `BookStream`, UI, Wi-Fi/HTTP/DNS/DHCP/Improv). | `xtensa-esp32s3-none-elf` |
 
-Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'`, and `codegen-units = 1`, producing a **778,512-byte** (~760 KiB) image (**51.7%** of the `1,507,328`-byte `factory` app partition in [`pala-one/partitions.csv`](pala-one/partitions.csv)).
+Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'`, and `codegen-units = 1`, producing a **780,720-byte** (~762 KiB) image (**51.8%** of the `1,507,328`-byte `factory` app partition in [`pala-one/partitions.csv`](pala-one/partitions.csv)).
 
 ---
 
@@ -43,7 +43,7 @@ Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'
 
 ## 3. Storage Layout, `BookStream` & Safe Recovery (`storage.rs`, `book_stream.rs`, `storage_recovery.rs`)
 
-- **Partition**: `6.50 MiB` (`0x680000`) `LittleFS2` volume inside the `spiffs` partition starting at flash offset `0x180000` (`4096`-byte erase blocks, `128`-byte read/write, `512`-byte cache, `128`-byte lookahead). App partition `factory` is `0x170000` (`1.44 MiB` / `1,507,328` bytes).
+- **Partition**: `6.50 MiB` (`0x680000`) `LittleFS2` volume inside the `spiffs` partition starting at flash offset `0x180000` (`4096`-byte erase blocks, `128`-byte read/write, `512`-byte cache, `128`-byte lookahead). [`PalaStorage`](pala-one/src/storage.rs) calls `NorFlash` / `ReadNorFlash` directly so LittleFS writes program flash without redundant sector erases. App partition `factory` is `0x170000` (`1.44 MiB` / `1,507,328` bytes).
 - **Buffered Book Access (`BookStream`)**: [book_stream.rs](pala-one/src/book_stream.rs) unifies random-access reads across plain `.txt` and packed `.pbt` (`PBT1`) books—maintaining a **2 KiB RAM read cache** for `.txt` files and a **4 KiB single-block decoded RAM cache** with IEEE CRC-32 verification for `.pbt` containers ([pbt.rs](pala-core/src/pbt.rs)).
 - **Safe Mount Recovery**: If `Filesystem::mount` fails at boot, [main.rs](pala-one/src/bin/main.rs) enters [`StorageRecoveryScreen`](pala-one/src/ui/storage_recovery.rs) instead of auto-formatting:
   - **Try Again** retries mounting without touching flash.
@@ -85,7 +85,7 @@ Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'
 Entering **Upload** starts [`WebManager`](pala-one/src/web/mod.rs):
 
 1. **Station vs. AP Fallback**:
-   - Draws the pre-Wi-Fi Upload screen and waits `150 ms` for rail settle before radio startup, clears `wifi_force_pd` after light sleep, caps TX power to `11 dBm`, disables the unused USB PHY (`ESP_PHY_CONFIG_PHY_ENABLE_USB=false`), uses an 8-slot Wi-Fi event queue, and scans all channels sorted by RSSI (`failure_retry_cnt = 3`). If `.wifi_ssid` exists, `connect_station` attempts association (`16 s` cooperative timeout, retrying only on `WifiError::Disconnected`) and DHCPv4 (`20 s` non-blocking timeout with immediate `"Link lost"` fallback) while watching GPIO0 for cancel; on failure, timeout, or `DoublePress` in [`UploadScreen`](pala-one/src/ui/upload.rs), it falls back to **AP mode** (`Pala-One` at `192.168.71.1`). On exit, `WebManager::shutdown()` drains RX queues, disconnects cleanly, drops the controller, and yields so `esp-rtos` reclaims Wi-Fi task stacks.
+   - Draws the pre-Wi-Fi Upload screen and waits `150 ms` for rail settle before radio startup, clears `wifi_force_pd` after light sleep, caps TX power to `11 dBm`, disables the unused USB PHY (`ESP_PHY_CONFIG_PHY_ENABLE_USB=false`), caps `ControllerConfig` dynamic buffers (`dynamic_rx_buf_num = 16`, `dynamic_tx_buf_num = 16`), uses an 8-slot Wi-Fi event queue, and scans all channels sorted by RSSI (`failure_retry_cnt = 3`). If `.wifi_ssid` exists, `connect_station` attempts association (`16 s` cooperative timeout, retrying only on `WifiError::Disconnected`) and DHCPv4 (`20 s` non-blocking timeout with immediate `"Link lost"` fallback) while watching GPIO0 for cancel; on failure, timeout, or `DoublePress` in [`UploadScreen`](pala-one/src/ui/upload.rs), it falls back to **AP mode** (`Pala-One` at `192.168.71.1`). On exit, `WebManager::shutdown()` drains RX queues, disconnects cleanly, drops the controller, and yields so `esp-rtos` reclaims Wi-Fi task stacks.
 2. **AP Services**:
    - **DHCP Server** ([dhcp.rs](pala-one/src/web/dhcp.rs)): UDP port 67, assigns `192.168.71.2`.
    - **Captive-Portal DNS** ([dns.rs](pala-one/src/web/dns.rs)): UDP port 53, resolves all queries to `192.168.71.1` (60s TTL).
@@ -95,7 +95,7 @@ Entering **Upload** starts [`WebManager`](pala-one/src/web/mod.rs):
    - `GET /favicon.ico`: Returns `204 No Content`.
    - `GET /book-text?file=...`: Streams decoded UTF-8 book text (`.txt` or `.pbt`) for in-browser search.
    - `GET /bookmarks?file=...`: Exports saved bookmarks (`offset`, `percent`, `label`) as JSON.
-   - `POST /upload?file=...`: Sanitizes flat filenames, rejects existing files unless `&overwrite=1` (`409 Conflict`), checks free space (`507 Insufficient Storage`), streams through a **16 KiB** RAM buffer, and validates `.pbt` headers + block CRC-32s on completion (`400 Bad Request` on invalid `.pbt`).
+   - `POST /upload?file=...`: Sanitizes flat filenames, rejects existing files unless `&overwrite=1` (`409 Conflict`), checks free space (`507 Insufficient Storage`), streams through an **8 KiB** RAM buffer, and validates `.pbt` headers + block CRC-32s incrementally (4 blocks per poll via a reusable [`PbtDecoder`](pala-core/src/pbt.rs); `400 Bad Request` on invalid `.pbt`).
    - `POST /progress?file=...&pct=...` (or `&offset=...`): Rejects while that file is actively uploading (`409 Conflict`), otherwise snaps to a UTF-8/word boundary and clears stale backward history.
    - `POST /del?file=...`: Rejects while that file is actively uploading (`409 Conflict`), deletes the file plus sidecars (`.p`, `.h`, `.bm`), and clears matching `.last_book`/`.wake_book` markers.
    - `POST /wifi?ssid=...&pass=...`: Saves Station Wi-Fi credentials to LittleFS.

@@ -47,21 +47,8 @@ fn read_progress_pct(
     }
 
     let mut buf = [0u8; 64];
-    buf[0] = b'/';
-    buf[1] = b'.';
-    let name_bytes = filename.as_bytes();
-    let max_name = 64 - 4;
-    let mut copy_len = core::cmp::min(name_bytes.len(), max_name);
-    while copy_len > 0 && !filename.is_char_boundary(copy_len) {
-        copy_len -= 1;
-    }
-    buf[2..2 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
-    buf[2 + copy_len] = b'.';
-    buf[3 + copy_len] = b'p';
-    buf[4 + copy_len] = 0;
-
     let mut offset = 0usize;
-    if let Ok(path_str) = core::str::from_utf8(&buf[..=(4 + copy_len)])
+    if let Some(path_str) = pala_core::http_util::format_meta_path_nul(filename, b"p", &mut buf)
         && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
     {
         let _ = fs.open_file_and_then(path, |file| {

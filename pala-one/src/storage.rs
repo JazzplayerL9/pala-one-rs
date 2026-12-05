@@ -4,7 +4,7 @@
 //! `128`-byte read/write, `512`-byte cache, `128`-byte lookahead) to [`littlefs2::driver::Storage`].
 
 use esp_storage::FlashStorage;
-use embedded_storage::{ReadStorage, Storage as _};
+use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use littlefs2::driver::Storage;
 use littlefs2::consts;
 
@@ -48,7 +48,7 @@ impl Storage for PalaStorage {
         if offset.checked_add(buffer.len()).is_none_or(|end| end > STORAGE_SIZE) {
             return Err(littlefs2::io::Error::IO);
         }
-        self.flash.read((STORAGE_OFFSET + offset) as u32, buffer)
+        ReadNorFlash::read(&mut self.flash, (STORAGE_OFFSET + offset) as u32, buffer)
             .map_err(|_| littlefs2::io::Error::IO)?;
         Ok(buffer.len())
     }
@@ -57,20 +57,21 @@ impl Storage for PalaStorage {
         if offset.checked_add(data.len()).is_none_or(|end| end > STORAGE_SIZE) {
             return Err(littlefs2::io::Error::IO);
         }
-        self.flash.write((STORAGE_OFFSET + offset) as u32, data)
+        NorFlash::write(&mut self.flash, (STORAGE_OFFSET + offset) as u32, data)
             .map_err(|_| littlefs2::io::Error::IO)?;
         Ok(data.len())
     }
 
     fn erase(&mut self, offset: usize, len: usize) -> littlefs2::io::Result<usize> {
-        use embedded_storage::nor_flash::NorFlash;
         if offset.checked_add(len).is_none_or(|end| end > STORAGE_SIZE) {
             return Err(littlefs2::io::Error::IO);
         }
-        self.flash.erase(
+        NorFlash::erase(
+            &mut self.flash,
             (STORAGE_OFFSET + offset) as u32,
-            (STORAGE_OFFSET + offset + len) as u32
-        ).map_err(|_| littlefs2::io::Error::IO)?;
+            (STORAGE_OFFSET + offset + len) as u32,
+        )
+        .map_err(|_| littlefs2::io::Error::IO)?;
         Ok(len)
     }
 }

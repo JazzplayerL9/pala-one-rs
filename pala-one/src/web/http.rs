@@ -8,8 +8,8 @@
 //!   in-browser full-text search & jump.
 //! - `GET /bookmarks?file=...`: Exports saved bookmarks (`offset`, `percent`, `label`) as JSON.
 //! - `POST /upload?file=...`: Validates filename & free space (`507`), rejects existing
-//!   files unless `&overwrite=1` (`409`), validates `.pbt` containers on completion, and
-//!   streams incoming bytes through a 16 KiB RAM buffer to `LittleFS`.
+//!   files unless `&overwrite=1` (`409`), validates `.pbt` containers incrementally on
+//!   completion, and streams incoming bytes through an 8 KiB RAM buffer to `LittleFS`.
 //! - `POST /progress?file=...&pct=...` or `&offset=...`: Rejects concurrent uploads with
 //!   `409 Conflict`, otherwise jumps reading progress with UTF-8/word boundary snapping.
 //! - `POST /del?file=...`: Rejects concurrent uploads with `409 Conflict`, otherwise deletes
@@ -17,6 +17,7 @@
 //! - `POST /wifi?ssid=...&pass=...`: Persists Station Wi-Fi credentials to `LittleFS`.
 
 extern crate alloc;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use alloc::{format, string::String};
 use core::fmt::Write as _;
@@ -25,13 +26,14 @@ use littlefs2::io::Write as _;
 use log::{error, info};
 use pala_core::bookmarks::decode_bookmarks;
 use pala_core::http_util::{
-    escape_html, extract_query_param, format_bytes, parse_content_length, sanitize_flat_filename,
+    escape_html, extract_query_param, format_bytes, format_meta_path_nul, parse_content_length,
+    sanitize_flat_filename,
 };
 use pala_core::pbt::is_pbt_filename;
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 
-use crate::book_stream::{BookStream, logical_book_size, validate_pbt_file};
+use crate::book_stream::{BookStream, PbtValidationStep, PbtValidator, logical_book_size};
 
 pub enum HttpState {
     Idle,
@@ -78,6 +80,10 @@ pub enum HttpState {
         remaining: usize,
         buffer: Vec<u8>,
     },
+    ValidatingPbt {
+        filename: String,
+        validator: Box<PbtValidator>,
+    },
     SendingResponse {
         response: String,
         offset: usize,
@@ -97,7 +103,8 @@ pub struct HttpServer {
 }
 
 const INDEX_HTML: &str = include_str!("index.html");
-const UPLOAD_BUF_SIZE: usize = 16384;
+const UPLOAD_BUF_SIZE: usize = 8192;
+const PBT_VALIDATE_BLOCKS_PER_TICK: usize = 4;
 const MAX_HEADER_BYTES: usize = 4096;
 const IDLE_CONNECTED_TIMEOUT_MS: u64 = 10_000;
 const HEADER_TIMEOUT_MS: u64 = 10_000;
@@ -150,20 +157,7 @@ fn build_meta_path<'a>(
     buf: &'a mut [u8; 64],
 ) -> Option<&'a littlefs2::path::Path> {
     let clean = sanitize_flat_filename(filename)?;
-    let name_bytes = clean.as_bytes();
-    let max_name = 64 - 3 - ext.len();
-    let mut copy_len = core::cmp::min(name_bytes.len(), max_name);
-    while copy_len > 0 && !clean.is_char_boundary(copy_len) {
-        copy_len -= 1;
-    }
-    buf[0] = b'/';
-    buf[1] = b'.';
-    buf[2..2 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
-    buf[2 + copy_len] = b'.';
-    let ext_start = 3 + copy_len;
-    buf[ext_start..ext_start + ext.len()].copy_from_slice(ext);
-    buf[ext_start + ext.len()] = 0;
-    let path_str = core::str::from_utf8(&buf[..=ext_start + ext.len()]).ok()?;
+    let path_str = format_meta_path_nul(clean, ext, buf)?;
     littlefs2::path::Path::from_str_with_nul(path_str).ok()
 }
 
@@ -271,21 +265,52 @@ fn set_book_progress(
     saved
 }
 
-fn finalize_upload(
-    filename: &str,
+fn remove_upload_if_incomplete(
+    state: &HttpState,
     fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
-) -> String {
-    if is_pbt_filename(filename) {
+) {
+    if let HttpState::ReceivingUpload { filename, .. }
+    | HttpState::ValidatingPbt { filename, .. } = state
+    {
         let mut path_buf = [0u8; 64];
-        if let Some(path) = build_lfs_path(filename, &mut path_buf)
-            && let Err(e) = validate_pbt_file(path, fs)
-        {
-            error!("Invalid PBT1 upload '{filename}': {e:?}");
+        if let Some(path) = build_lfs_path(filename, &mut path_buf) {
             let _ = fs.remove(path);
-            return text_response("400 Bad Request", "Invalid or corrupted PBT1 file.");
         }
     }
-    text_response("200 OK", "OK")
+}
+
+fn start_finalize_upload(
+    filename: String,
+    fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+) -> HttpState {
+    if is_pbt_filename(&filename) {
+        let mut path_buf = [0u8; 64];
+        let Some(path) = build_lfs_path(&filename, &mut path_buf) else {
+            return HttpState::SendingResponse {
+                response: text_response("400 Bad Request", "Invalid filename"),
+                offset: 0,
+            };
+        };
+        match PbtValidator::begin(path, fs) {
+            Ok(validator) => HttpState::ValidatingPbt {
+                filename,
+                validator: Box::new(validator),
+            },
+            Err(e) => {
+                error!("Invalid PBT1 upload '{filename}': {e:?}");
+                let _ = fs.remove(path);
+                HttpState::SendingResponse {
+                    response: text_response("400 Bad Request", "Invalid or corrupted PBT1 file."),
+                    offset: 0,
+                }
+            }
+        }
+    } else {
+        HttpState::SendingResponse {
+            response: text_response("200 OK", "OK"),
+            offset: 0,
+        }
+    }
 }
 
 fn safe_disposition_stem(filename: &str) -> String {
@@ -585,10 +610,7 @@ fn dispatch_request(
                     buffer: Vec::with_capacity(UPLOAD_BUF_SIZE),
                 }
             } else {
-                HttpState::SendingResponse {
-                    response: finalize_upload(&filename, fs),
-                    offset: 0,
-                }
+                start_finalize_upload(filename, fs)
             }
         } else {
             HttpState::SendingResponse {
@@ -716,15 +738,22 @@ impl HttpServer {
             let mut reserved_bytes = 0usize;
             let mut active_files: Vec<String> = Vec::new();
             for (other_idx, other) in self.connections.iter().enumerate() {
-                if other_idx != idx
-                    && let HttpState::ReceivingUpload {
-                        filename,
-                        remaining,
-                        buffer,
-                    } = &other.state
-                {
-                    reserved_bytes = reserved_bytes.saturating_add(*remaining + buffer.len());
-                    active_files.push(filename.clone());
+                if other_idx != idx {
+                    match &other.state {
+                        HttpState::ReceivingUpload {
+                            filename,
+                            remaining,
+                            buffer,
+                        } => {
+                            reserved_bytes =
+                                reserved_bytes.saturating_add(*remaining + buffer.len());
+                            active_files.push(filename.clone());
+                        }
+                        HttpState::ValidatingPbt { filename, .. } => {
+                            active_files.push(filename.clone());
+                        }
+                        _ => {}
+                    }
                 }
             }
             if Self::process_connection(
@@ -754,12 +783,7 @@ impl HttpServer {
         let socket = sockets.get_mut::<tcp::Socket>(conn.socket_handle);
 
         if !socket.is_active() && !socket.is_listening() {
-            if let HttpState::ReceivingUpload { filename, .. } = &conn.state {
-                let mut path_buf = [0u8; 64];
-                if let Some(path) = build_lfs_path(filename, &mut path_buf) {
-                    let _ = fs.remove(path);
-                }
-            }
+            remove_upload_if_incomplete(&conn.state, fs);
             let _ = socket.listen(80);
             conn.state = HttpState::Idle;
             conn.last_activity_ms = now_ms;
@@ -784,12 +808,7 @@ impl HttpServer {
             _ => TRANSFER_TIMEOUT_MS,
         };
         if now_ms.saturating_sub(conn.last_activity_ms) >= limit {
-            if let HttpState::ReceivingUpload { filename, .. } = &conn.state {
-                let mut path_buf = [0u8; 64];
-                if let Some(path) = build_lfs_path(filename, &mut path_buf) {
-                    let _ = fs.remove(path);
-                }
-            }
+            remove_upload_if_incomplete(&conn.state, fs);
             socket.abort();
             conn.state = HttpState::Idle;
             conn.last_activity_ms = now_ms;
@@ -799,7 +818,10 @@ impl HttpServer {
 
         if !matches!(
             conn.state,
-            HttpState::Idle | HttpState::ReadingHeaders { .. } | HttpState::ReceivingUpload { .. }
+            HttpState::Idle
+                | HttpState::ReadingHeaders { .. }
+                | HttpState::ReceivingUpload { .. }
+                | HttpState::ValidatingPbt { .. }
         ) && !socket.may_send()
         {
             socket.close();
@@ -940,11 +962,11 @@ impl HttpServer {
 
                     if *remaining == 0 && buffer.is_empty() {
                         info!("Upload complete!");
-                        let response = finalize_upload(filename, fs);
-                        conn.state = HttpState::SendingResponse {
-                            response,
-                            offset: 0,
-                        };
+                        buffer.clear();
+                        buffer.shrink_to_fit();
+                        let completed_name = core::mem::take(filename);
+                        conn.state = start_finalize_upload(completed_name, fs);
+                        had_activity = true;
                     }
                 } else if !socket.may_recv() {
                     let mut path_buf = [0u8; 64];
@@ -953,6 +975,53 @@ impl HttpServer {
                     }
                     socket.close();
                     conn.state = HttpState::Idle;
+                }
+            }
+            HttpState::ValidatingPbt {
+                filename,
+                validator,
+            } => {
+                if !socket.may_send() {
+                    let mut path_buf = [0u8; 64];
+                    if let Some(path) = build_lfs_path(filename, &mut path_buf) {
+                        let _ = fs.remove(path);
+                    }
+                    socket.close();
+                    conn.state = HttpState::Idle;
+                    return false;
+                }
+                let mut path_buf = [0u8; 64];
+                if let Some(path) = build_lfs_path(filename, &mut path_buf) {
+                    match validator.step(path, fs, PBT_VALIDATE_BLOCKS_PER_TICK) {
+                        PbtValidationStep::InProgress => {
+                            had_activity = true;
+                        }
+                        PbtValidationStep::Valid(_) => {
+                            had_activity = true;
+                            conn.state = HttpState::SendingResponse {
+                                response: text_response("200 OK", "OK"),
+                                offset: 0,
+                            };
+                        }
+                        PbtValidationStep::Invalid(e) => {
+                            error!("Invalid PBT1 upload '{filename}': {e:?}");
+                            let _ = fs.remove(path);
+                            had_activity = true;
+                            conn.state = HttpState::SendingResponse {
+                                response: text_response(
+                                    "400 Bad Request",
+                                    "Invalid or corrupted PBT1 file.",
+                                ),
+                                offset: 0,
+                            };
+                        }
+                    }
+                } else {
+                    had_activity = true;
+                    conn.state = HttpState::SendingResponse {
+                        response: text_response("400 Bad Request", "Invalid filename"),
+                        offset: 0,
+                    };
                 }
             }
             HttpState::StreamingBookText {

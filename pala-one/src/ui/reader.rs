@@ -81,21 +81,8 @@ impl ReaderScreen {
         &self,
         ext: &[u8],
         buf: &'b mut [u8; 64],
-    ) -> Result<&'b str, core::str::Utf8Error> {
-        buf[0] = b'/';
-        buf[1] = b'.';
-        let name_bytes = self.filename.as_bytes();
-        let max_name = 64 - 3 - ext.len();
-        let mut copy_len = core::cmp::min(name_bytes.len(), max_name);
-        while copy_len > 0 && !self.filename.is_char_boundary(copy_len) {
-            copy_len -= 1;
-        }
-        buf[2..2 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
-        buf[2 + copy_len] = b'.';
-        let ext_start = 3 + copy_len;
-        buf[ext_start..ext_start + ext.len()].copy_from_slice(ext);
-        buf[ext_start + ext.len()] = 0;
-        core::str::from_utf8(&buf[..=(ext_start + ext.len())])
+    ) -> Option<&'b str> {
+        pala_core::http_util::format_meta_path_nul(&self.filename, ext, buf)
     }
 
     fn is_bookmarked(&self) -> bool {
@@ -157,7 +144,7 @@ impl ReaderScreen {
             return;
         }
         let mut buf = [0u8; 64];
-        if let Ok(path_str) = self.get_meta_path(b"p", &mut buf)
+        if let Some(path_str) = self.get_meta_path(b"p", &mut buf)
             && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
         {
             let mut num_buf = [0u8; 20];
@@ -172,7 +159,7 @@ impl ReaderScreen {
             );
         }
         let mut hbuf = [0u8; 64];
-        if let Ok(path_str) = self.get_meta_path(b"h", &mut hbuf)
+        if let Some(path_str) = self.get_meta_path(b"h", &mut hbuf)
             && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
         {
             let encoded = encode_page_history(&self.page_history);
@@ -191,7 +178,7 @@ impl ReaderScreen {
 
     fn save_bookmarks(&self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
         let mut buf = [0u8; 64];
-        if let Ok(path_str) = self.get_meta_path(b"bm", &mut buf)
+        if let Some(path_str) = self.get_meta_path(b"bm", &mut buf)
             && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
         {
             let encoded = encode_bookmarks(&self.bookmarks);
@@ -262,7 +249,7 @@ impl Screen for ReaderScreen {
             self.progress_loaded = true;
             crate::settings::save_last_book(fs, &self.filename);
             let mut buf = [0u8; 64];
-            if let Ok(path_str) = self.get_meta_path(b"p", &mut buf)
+            if let Some(path_str) = self.get_meta_path(b"p", &mut buf)
                 && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
             {
                 let _ = fs.open_file_and_then(path, |file| {
@@ -277,7 +264,7 @@ impl Screen for ReaderScreen {
                 });
             }
             let mut hbuf = [0u8; 64];
-            if let Ok(path_str) = self.get_meta_path(b"h", &mut hbuf)
+            if let Some(path_str) = self.get_meta_path(b"h", &mut hbuf)
                 && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
             {
                 let _ = fs.open_file_and_then(path, |file| {
@@ -288,7 +275,7 @@ impl Screen for ReaderScreen {
                 });
             }
             let mut bm_buf = [0u8; 64];
-            if let Ok(path_str) = self.get_meta_path(b"bm", &mut bm_buf)
+            if let Some(path_str) = self.get_meta_path(b"bm", &mut bm_buf)
                 && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
             {
                 let _ = fs.open_file_and_then(path, |file| {

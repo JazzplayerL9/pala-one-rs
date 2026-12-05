@@ -3,6 +3,8 @@
 //! Stores exact UTF-8 text in independently seekable 4096-byte blocks, each
 //! optionally zlib-compressed and verified with IEEE CRC-32 (`0xEDB88320`).
 
+use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 
 pub const PBT_MAGIC: [u8; 4] = *b"PBT1";
@@ -197,6 +199,82 @@ pub fn decode_block(record: &[u8], expected_len: usize) -> Result<Vec<u8>, PbtEr
     Ok(decoded)
 }
 
+/// Reusable PBT1 block decoder that allocates its `DecompressorOxide` and 4 KiB output
+/// buffer once instead of reallocating on every block during full-file validation.
+pub struct PbtDecoder {
+    decomp: Box<miniz_oxide::inflate::core::DecompressorOxide>,
+    out: Vec<u8>,
+}
+
+impl Default for PbtDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PbtDecoder {
+    /// Allocate a reusable PBT1 block decoder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            decomp: Box::default(),
+            out: vec![0u8; PBT_BLOCK_SIZE as usize],
+        }
+    }
+
+    /// Decode and CRC-verify one physical PBT1 block record into the internal buffer.
+    pub fn decode_block(
+        &mut self,
+        record: &[u8],
+        expected_len: usize,
+    ) -> Result<&[u8], PbtError> {
+        if expected_len > PBT_BLOCK_SIZE as usize {
+            return Err(PbtError::LengthMismatch);
+        }
+        if record.len() < 8 {
+            return Err(PbtError::Truncated);
+        }
+        let len_word = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+        let expected_crc = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
+        let is_raw = (len_word & PBT_RAW_FLAG) != 0;
+        let payload_len = (len_word & !PBT_RAW_FLAG) as usize;
+        if record.len() != 8 + payload_len {
+            return Err(PbtError::LengthMismatch);
+        }
+        let payload = &record[8..];
+
+        if is_raw {
+            if payload.len() != expected_len {
+                return Err(PbtError::LengthMismatch);
+            }
+            self.out[..expected_len].copy_from_slice(payload);
+        } else {
+            self.decomp.init();
+            let flags = miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
+                | miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+            let (status, _in_consumed, out_consumed) = miniz_oxide::inflate::core::decompress(
+                &mut self.decomp,
+                payload,
+                &mut self.out[..expected_len],
+                0,
+                flags,
+            );
+            if status != miniz_oxide::inflate::TINFLStatus::Done {
+                return Err(PbtError::DecompressFailed);
+            }
+            if out_consumed != expected_len {
+                return Err(PbtError::LengthMismatch);
+            }
+        }
+
+        if crc32(&self.out[..expected_len]) != expected_crc {
+            return Err(PbtError::CrcMismatch);
+        }
+
+        Ok(&self.out[..expected_len])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +384,53 @@ mod tests {
         assert!(!is_pbt_filename("日本"));
         assert!(!is_book_filename("日本"));
         assert!(is_pbt_filename("日本.pbt"));
+    }
+
+    #[test]
+    fn reusable_decoder_validates_multiple_blocks_and_errors() {
+        let mut text = Vec::new();
+        for i in 0..400 {
+            text.extend_from_slice(b"Block validation line ");
+            text.push(b'0' + (i % 10) as u8);
+            text.push(b'\n');
+        }
+        let mut decoder = PbtDecoder::new();
+        for compress in [true, false] {
+            let pbt = pack_pbt_test(&text, compress);
+            let prefix: [u8; 16] = pbt[..16].try_into().unwrap();
+            let (_, _, table_end) = PbtHeader::parse_prefix(&prefix).unwrap();
+            let hdr = PbtHeader::parse_full(&pbt[..table_end as usize], pbt.len() as u32).unwrap();
+            assert!(hdr.block_count >= 2);
+
+            let mut decoded = Vec::new();
+            for i in 0..hdr.block_count as usize {
+                let (start, len) = hdr.block_physical_range(i).unwrap();
+                let blk = decoder
+                    .decode_block(
+                        &pbt[start as usize..start as usize + len],
+                        hdr.expected_block_len(i),
+                    )
+                    .unwrap();
+                decoded.extend_from_slice(blk);
+            }
+            assert_eq!(decoded, text);
+        }
+
+        // Verify error detection on truncated and corrupted records
+        let pbt = pack_pbt_test(&text, true);
+        let prefix: [u8; 16] = pbt[..16].try_into().unwrap();
+        let (_, _, table_end) = PbtHeader::parse_prefix(&prefix).unwrap();
+        let hdr = PbtHeader::parse_full(&pbt[..table_end as usize], pbt.len() as u32).unwrap();
+        let (start, len) = hdr.block_physical_range(0).unwrap();
+        let rec = &pbt[start as usize..start as usize + len];
+        assert_eq!(decoder.decode_block(&rec[..4], hdr.expected_block_len(0)), Err(PbtError::Truncated));
+
+        let mut bad_crc = rec.to_vec();
+        bad_crc[4] ^= 0xFF;
+        assert_eq!(decoder.decode_block(&bad_crc, hdr.expected_block_len(0)), Err(PbtError::CrcMismatch));
+
+        let mut bad_payload = rec.to_vec();
+        bad_payload[9] ^= 0xFF;
+        assert!(decoder.decode_block(&bad_payload, hdr.expected_block_len(0)).is_err());
     }
 }

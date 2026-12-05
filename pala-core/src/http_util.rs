@@ -75,6 +75,38 @@ pub fn sanitize_flat_filename(filename: &str) -> Option<&str> {
     Some(clean)
 }
 
+/// Format a `LittleFS` sidecar path (`/.<name>.<ext>\0`) into a 64-byte buffer.
+///
+/// Truncates `filename` on a valid UTF-8 boundary so `'/'`, `'.'`, `name`, `'.'`, `ext`,
+/// and the trailing NUL terminator always fit within 64 bytes (`4 + copy_len + ext.len() <= 64`).
+#[must_use]
+pub fn format_meta_path_nul<'a>(
+    filename: &str,
+    ext: &[u8],
+    buf: &'a mut [u8; 64],
+) -> Option<&'a str> {
+    let max_name = 64usize.checked_sub(4 + ext.len())?;
+    if max_name == 0 || ext.is_empty() {
+        return None;
+    }
+    let name_bytes = filename.as_bytes();
+    let mut copy_len = core::cmp::min(name_bytes.len(), max_name);
+    while copy_len > 0 && !filename.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
+    if copy_len == 0 {
+        return None;
+    }
+    buf[0] = b'/';
+    buf[1] = b'.';
+    buf[2..2 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    buf[2 + copy_len] = b'.';
+    let ext_start = 3 + copy_len;
+    buf[ext_start..ext_start + ext.len()].copy_from_slice(ext);
+    buf[ext_start + ext.len()] = 0;
+    core::str::from_utf8(&buf[..=ext_start + ext.len()]).ok()
+}
+
 /// Escape HTML/attribute special characters.
 #[must_use]
 pub fn escape_html(input: &str) -> String {
@@ -146,5 +178,32 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(4096), "4 KB");
         assert_eq!(format_bytes(3 * 1024 * 1024 + 512 * 1024), "3.5 MB");
+    }
+
+    #[test]
+    fn formats_meta_paths_without_overflow_for_long_and_utf8_names() {
+        for len in [1usize, 58, 59, 60, 61, 62, 80] {
+            let name = "a".repeat(len);
+            for ext in [b"p".as_slice(), b"h".as_slice(), b"bm".as_slice()] {
+                let mut buf = [0u8; 64];
+                let path = format_meta_path_nul(&name, ext, &mut buf).unwrap();
+                assert!(path.len() <= 64);
+                assert!(path.ends_with('\0'));
+                let ext_str = core::str::from_utf8(ext).unwrap();
+                assert!(path.trim_end_matches('\0').ends_with(&format!(".{ext_str}")));
+            }
+        }
+
+        // 58 ASCII bytes + 3-byte UTF-8 char crosses the 58/59/60 boundary for bm/p/h
+        let utf8_name = format!("{}日.pbt", "x".repeat(58));
+        let mut buf = [0u8; 64];
+        let bm = format_meta_path_nul(&utf8_name, b"bm", &mut buf).unwrap();
+        assert_eq!(bm, format!("/.{}.bm\0", "x".repeat(58)));
+        assert!(bm.len() <= 64);
+
+        let mut buf = [0u8; 64];
+        assert_eq!(format_meta_path_nul("", b"p", &mut buf), None);
+        assert_eq!(format_meta_path_nul("book.txt", b"", &mut buf), None);
+        assert_eq!(format_meta_path_nul("book.txt", &[b'x'; 60], &mut buf), None);
     }
 }

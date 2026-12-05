@@ -217,7 +217,9 @@ impl<'a> WebManager<'a> {
             WifiConfig::AccessPoint(AccessPointConfig::default().with_ssid("Pala-One"))
         };
         let ctrl_cfg = esp_radio::wifi::ControllerConfig::default()
-            .with_initial_config(initial_config);
+            .with_initial_config(initial_config)
+            .with_dynamic_rx_buf_num(16)
+            .with_dynamic_tx_buf_num(16);
         let (mut controller, interfaces) = esp_radio::wifi::new(wifi, ctrl_cfg)?;
         let _ = controller.set_max_tx_power(WIFI_MAX_TX_POWER_QDBM);
 
