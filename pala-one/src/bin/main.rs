@@ -312,7 +312,7 @@ impl Screen for ActiveScreen {
 )]
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) -> ! {
-    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::_80MHz);
+    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
     // Comment out logger initialization to prevent any log text from printing to UART0.
     // This avoids interleaving/corrupting the binary packets of the Improv Wi-Fi protocol.
@@ -392,8 +392,8 @@ async fn main(_spawner: Spawner) -> ! {
     let mut rtc = esp_hal::rtc_cntl::Rtc::new(lpwr);
 
     // If woken while locked, require a hold to unlock; otherwise return to deep sleep.
-    // HeltecWirelessPaper::new spent ~50 ms stabilizing Vext, so if the button
-    // is continuously held from boot, wait ~700 ms more (~750 ms total).
+    // HeltecWirelessPaper::new spent ~150 ms stabilizing Vext, so if the button
+    // is continuously held from boot, wait ~600 ms more (~750 ms total).
     if global_settings.is_locked {
         let wake_check_start = Instant::now();
         let mut held_from_boot = board.button.is_low();
@@ -402,7 +402,7 @@ async fn main(_spawner: Spawner) -> ! {
             let pressed = board.button.is_low();
             if !pressed {
                 held_from_boot = false;
-            } else if held_from_boot && wake_check_start.elapsed().as_millis() >= 700 {
+            } else if held_from_boot && wake_check_start.elapsed().as_millis() >= 600 {
                 global_settings.is_locked = false;
                 pala_one::settings::save_settings(&global_settings, &fs);
                 unlocked = true;
@@ -719,8 +719,11 @@ async fn main(_spawner: Spawner) -> ! {
         } else if web_manager.is_some() {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(2)).await;
         } else if !needs_redraw && button_state.is_idle() && !board.button.is_low() {
+            use esp_hal::gpio::RtcPinWithResistors as _;
             button_state.reset_idle_timers();
             let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
+            wakeup_pin.rtcio_pulldown(false);
+            wakeup_pin.rtcio_pullup(true);
             let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
             let ext1 = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(
                 &mut pins,

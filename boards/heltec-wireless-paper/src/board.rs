@@ -57,7 +57,7 @@ impl HeltecWirelessPaper<'_> {
 
         // Allow time for the Vext power rail and display controller to stabilize
         let mut delay = Delay::new();
-        delay.delay_ms(50);
+        delay.delay_ms(150);
 
         info!("BSP: Initializing Display SPI config...");
         // 2. Setup SPI Config for E0213A367 / Display (6MHz Mode 0)
@@ -226,7 +226,11 @@ fn reset_rtc_pads_on_boot() {
     LPWR::regs().pad_hold().write(|w| unsafe { w.bits(0) });
 
     let rtcio = RTC_IO::regs();
-    for idx in 0..=14usize {
+    // Preserve GPIO0 RTC pull-up so button wakeup cannot float LOW in light/deep sleep
+    rtcio
+        .touch_pad(0)
+        .modify(|_, w| w.mux_sel().clear_bit().rde().clear_bit().rue().set_bit());
+    for idx in 1..=14usize {
         rtcio
             .touch_pad(idx)
             .modify(|_, w| w.mux_sel().clear_bit().rue().clear_bit().rde().clear_bit());

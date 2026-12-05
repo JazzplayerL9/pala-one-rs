@@ -78,15 +78,17 @@ impl<'d> HeltecDisplay<'d> {
     }
 
     pub fn wait_until_idle(&self) {
+        let start = esp_hal::time::Instant::now();
+        let timeout = esp_hal::time::Duration::from_secs(5);
         match self.revision {
             BoardRevision::V1_1 => {
-                while self.busy.is_low() {
-                    // Spin wait
+                while self.busy.is_low() && start.elapsed() < timeout {
+                    // Spin wait with safety timeout
                 }
             }
             BoardRevision::V1_2 => {
-                while self.busy.is_high() {
-                    // Spin wait
+                while self.busy.is_high() && start.elapsed() < timeout {
+                    // Spin wait with safety timeout
                 }
             }
         }
