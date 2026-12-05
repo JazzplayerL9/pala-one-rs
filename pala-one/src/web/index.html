@@ -463,7 +463,7 @@
     </div>
 
     <footer>
-        Pala One E-Reader &bull; Free Space: {FREE_SPACE}
+        Pala One E-Reader &bull; Free Space: {FREE_SPACE}<span id="deviceStats"></span>
     </footer>
 
     <div class="toast" id="toast">Upload Complete!</div>
@@ -1391,7 +1391,19 @@
             }
         }
 
+        async function loadDeviceInfo() {
+            const el = document.getElementById('deviceStats');
+            if (!el) return;
+            try {
+                const res = await fetch('/info');
+                if (!res.ok) return;
+                const d = await res.json();
+                el.innerHTML = ` &bull; v${d.version} &bull; ${d.pages_read} pages read &bull; ${d.button_presses} presses`;
+            } catch (_) {}
+        }
+
         loadSettings();
+        loadDeviceInfo();
     </script>
 </body>
 </html>

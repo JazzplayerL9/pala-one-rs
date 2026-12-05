@@ -899,6 +899,19 @@ fn dispatch_request(
             response,
             offset: 0,
         }
+    } else if req.starts_with("GET /info") {
+        let stats = crate::statistics::Statistics::load(fs);
+        let json = format!(
+            "{{\"version\":\"{}\",\"pages_read\":{},\"button_presses\":{},\"free_bytes\":{}}}",
+            env!("CARGO_PKG_VERSION"),
+            stats.pages_read,
+            stats.button_presses,
+            free_space_bytes(fs)
+        );
+        HttpState::SendingResponse {
+            response: json_response(&json),
+            offset: 0,
+        }
     } else if req.starts_with("GET /settings") {
         let json = format_settings_json(settings);
         HttpState::SendingResponse {

@@ -635,9 +635,17 @@ impl Screen for ReaderScreen {
                 "Bookmark Page"
             };
             let bm_list = format!("Bookmarks ({})", self.bookmarks.len());
-            let items: [&str; 4] = ["Resume", bm_action, &bm_list, "Back to Books"];
-            for (i, item) in items.iter().enumerate() {
-                let y = 34 + (i as i32 * 18);
+            let items: [&str; 6] = [
+                "Resume",
+                bm_action,
+                &bm_list,
+                "Jump +10%",
+                "Jump -10%",
+                "Back to Books",
+            ];
+            let offset = self.menu_cursor.saturating_sub(4);
+            for (i, item) in items.iter().enumerate().skip(offset).take(5) {
+                let y = 32 + ((i - offset) as i32 * 16);
                 if i == self.menu_cursor {
                     let _ = Text::new(">", Point::new(4, y), selected_style.clone()).draw(display);
                     let _ = Text::new(item, Point::new(14, y), selected_style.clone()).draw(display);
@@ -838,7 +846,7 @@ impl Screen for ReaderScreen {
         if self.overlay == ReaderOverlay::Menu {
             match event {
                 ButtonEvent::ShortPress => {
-                    self.menu_cursor = (self.menu_cursor + 1) % 4;
+                    self.menu_cursor = (self.menu_cursor + 1) % 6;
                     return ButtonAction::Redraw;
                 }
                 ButtonEvent::DoublePress => match self.menu_cursor {
@@ -860,6 +868,22 @@ impl Screen for ReaderScreen {
                         self.bookmark_cursor = 0;
                         self.overlay = ReaderOverlay::Bookmarks;
                         return ButtonAction::Redraw;
+                    }
+                    3 | 4 => {
+                        if self.file_size > 0 {
+                            let step = (self.file_size / 10).max(1);
+                            self.page_offset = if self.menu_cursor == 3 {
+                                self.page_offset.saturating_add(step).min(self.file_size - 1)
+                            } else {
+                                self.page_offset.saturating_sub(step)
+                            };
+                            self.bookmark_jump_pending = true;
+                            self.pending_target_page = None;
+                            self.progress_dirty = true;
+                            self.flush_offset_only(fs);
+                        }
+                        self.overlay = ReaderOverlay::None;
+                        return ButtonAction::FullRedraw;
                     }
                     _ => {
                         self.flush_progress(fs);
