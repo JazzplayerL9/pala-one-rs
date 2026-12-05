@@ -557,11 +557,93 @@ fn text_response(status: &str, body: &str) -> String {
     )
 }
 
+fn json_response(json: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{json}",
+        json.len()
+    )
+}
+
+fn parse_query_u8(req: &str, key: &str) -> Option<u8> {
+    extract_query_param(req, key)?.parse::<u8>().ok()
+}
+
+fn parse_query_bool(req: &str, key: &str) -> Option<bool> {
+    match extract_query_param(req, key)?.as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn format_settings_json(s: &crate::settings::DeviceSettings) -> String {
+    format!(
+        "{{\"font_family\":{},\"font_size\":{},\"line_spacing\":{},\"margins\":{},\"status_bar_mode\":{},\"sleep_timeout\":{},\"full_refresh_every\":{},\"half_para_gaps\":{},\"bionic_reading\":{},\"dark_mode\":{},\"rotate_180\":{},\"keep_page_on_sleep\":{}}}",
+        s.font_family,
+        s.font_size,
+        s.line_spacing,
+        s.margins,
+        s.status_bar_mode,
+        s.sleep_timeout,
+        s.full_refresh_every,
+        s.half_para_gaps,
+        s.bionic_reading,
+        s.dark_mode,
+        s.rotate_180,
+        s.keep_page_on_sleep
+    )
+}
+
+fn apply_settings_query(req: &str, settings: &mut crate::settings::DeviceSettings) -> bool {
+    let mut changed = false;
+    if let Some(v) = parse_query_u8(req, "ff").filter(|&v| v <= 1) {
+        settings.font_family = v;
+        changed = true;
+    }
+    if let Some(v) = parse_query_u8(req, "fs").filter(|&v| v <= 3) {
+        settings.font_size = v;
+        changed = true;
+    }
+    if let Some(v) = parse_query_u8(req, "ls").filter(|&v| v <= 3) {
+        settings.line_spacing = v;
+        changed = true;
+    }
+    if let Some(v) = parse_query_u8(req, "mg").filter(|&v| v <= 2) {
+        settings.margins = v;
+        changed = true;
+    }
+    if let Some(v) = parse_query_u8(req, "sb").filter(|&v| v <= 2) {
+        settings.status_bar_mode = v;
+        changed = true;
+    }
+    if let Some(v) = parse_query_u8(req, "st").filter(|&v| matches!(v, 0 | 1 | 2 | 5 | 15 | 30)) {
+        settings.sleep_timeout = v;
+        changed = true;
+    }
+    if let Some(v) = parse_query_u8(req, "fr").filter(|&v| matches!(v, 0 | 10 | 20 | 50)) {
+        settings.full_refresh_every = v;
+        changed = true;
+    }
+    for (key, field) in [
+        ("hp", &mut settings.half_para_gaps),
+        ("br", &mut settings.bionic_reading),
+        ("dm", &mut settings.dark_mode),
+        ("rt", &mut settings.rotate_180),
+        ("kp", &mut settings.keep_page_on_sleep),
+    ] {
+        if let Some(v) = parse_query_bool(req, key) {
+            *field = v;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn dispatch_request(
     req_data: &[u8],
     headers_end: usize,
     fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
-    settings: &crate::settings::DeviceSettings,
+    settings: &mut crate::settings::DeviceSettings,
     reserved_upload_bytes: usize,
     active_upload_files: &[String],
 ) -> HttpState {
@@ -817,6 +899,25 @@ fn dispatch_request(
             response,
             offset: 0,
         }
+    } else if req.starts_with("GET /settings") {
+        let json = format_settings_json(settings);
+        HttpState::SendingResponse {
+            response: json_response(&json),
+            offset: 0,
+        }
+    } else if req.starts_with("POST /settings") {
+        let ok = apply_settings_query(req, settings);
+        if ok {
+            crate::settings::save_settings(settings, fs);
+        }
+        HttpState::SendingResponse {
+            response: if ok {
+                text_response("200 OK", "Settings saved!")
+            } else {
+                text_response("400 Bad Request", "No valid settings provided.")
+            },
+            offset: 0,
+        }
     } else if req.starts_with("GET /wifi/scan") {
         if active_upload_files.is_empty() {
             HttpState::WaitingWifiScan
@@ -901,10 +1002,7 @@ impl HttpServer {
     }
 
     pub fn complete_wifi_scan(&mut self, json_body: &str, now_ms: u64) {
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{json_body}",
-            json_body.len()
-        );
+        let response = json_response(json_body);
         for conn in &mut self.connections {
             if matches!(conn.state, HttpState::WaitingWifiScan) {
                 conn.state = HttpState::SendingResponse {
@@ -921,7 +1019,7 @@ impl HttpServer {
         &mut self,
         sockets: &mut smoltcp::iface::SocketSet,
         fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
-        settings: &crate::settings::DeviceSettings,
+        settings: &mut crate::settings::DeviceSettings,
         now_ms: u64,
     ) {
         let mut activity = false;
@@ -968,7 +1066,7 @@ impl HttpServer {
         conn: &mut HttpConnection,
         sockets: &mut smoltcp::iface::SocketSet,
         fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
-        settings: &crate::settings::DeviceSettings,
+        settings: &mut crate::settings::DeviceSettings,
         reserved_upload_bytes: usize,
         active_upload_files: &[String],
         now_ms: u64,

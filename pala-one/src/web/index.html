@@ -310,6 +310,84 @@
             </div>
         </div>
 
+        <!-- Reader Settings Card -->
+        <div class="card">
+            <h2>Reader Settings</h2>
+            <p style="color: var(--text-muted); font-size: 0.9rem; margin-top: 0;">
+                Customize typography, display, and power behavior right from your browser.
+            </p>
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; font-size: 0.9rem;">
+                <label style="display: flex; flex-direction: column; gap: 0.3rem;">Font Family
+                    <select id="cfgFontFamily" style="padding: 0.55rem 0.65rem; border-radius: 8px; background: rgba(0,0,0,0.35); color: var(--text-main); border: 1px solid var(--surface-border);">
+                        <option value="0">Helvetica</option>
+                        <option value="1">OpenDyslexic</option>
+                    </select>
+                </label>
+                <label style="display: flex; flex-direction: column; gap: 0.3rem;">Font Size
+                    <select id="cfgFontSize" style="padding: 0.55rem 0.65rem; border-radius: 8px; background: rgba(0,0,0,0.35); color: var(--text-main); border: 1px solid var(--surface-border);">
+                        <option value="0">8pt (Small)</option>
+                        <option value="1">10pt (Medium)</option>
+                        <option value="2">12pt (Large)</option>
+                        <option value="3">14pt (Huge)</option>
+                    </select>
+                </label>
+                <label style="display: flex; flex-direction: column; gap: 0.3rem;">Line Spacing
+                    <select id="cfgLineSpacing" style="padding: 0.55rem 0.65rem; border-radius: 8px; background: rgba(0,0,0,0.35); color: var(--text-main); border: 1px solid var(--surface-border);">
+                        <option value="0">+0 px (Tight)</option>
+                        <option value="1">+1 px</option>
+                        <option value="2">+2 px</option>
+                        <option value="3">+3 px (Relaxed)</option>
+                    </select>
+                </label>
+                <label style="display: flex; flex-direction: column; gap: 0.3rem;">Margins
+                    <select id="cfgMargins" style="padding: 0.55rem 0.65rem; border-radius: 8px; background: rgba(0,0,0,0.35); color: var(--text-main); border: 1px solid var(--surface-border);">
+                        <option value="0">Narrow</option>
+                        <option value="1">Normal</option>
+                        <option value="2">Wide</option>
+                    </select>
+                </label>
+                <label style="display: flex; flex-direction: column; gap: 0.3rem;">Status Bar
+                    <select id="cfgStatusBar" style="padding: 0.55rem 0.65rem; border-radius: 8px; background: rgba(0,0,0,0.35); color: var(--text-main); border: 1px solid var(--surface-border);">
+                        <option value="0">Full</option>
+                        <option value="1">Minimal</option>
+                        <option value="2">Hidden</option>
+                    </select>
+                </label>
+                <label style="display: flex; flex-direction: column; gap: 0.3rem;">Auto Full-Refresh
+                    <select id="cfgFullRefresh" style="padding: 0.55rem 0.65rem; border-radius: 8px; background: rgba(0,0,0,0.35); color: var(--text-main); border: 1px solid var(--surface-border);">
+                        <option value="0">Off</option>
+                        <option value="10">Every 10 pages</option>
+                        <option value="20">Every 20 pages</option>
+                        <option value="50">Every 50 pages</option>
+                    </select>
+                </label>
+                <label style="display: flex; flex-direction: column; gap: 0.3rem;">Sleep Timer
+                    <select id="cfgSleepTimer" style="padding: 0.55rem 0.65rem; border-radius: 8px; background: rgba(0,0,0,0.35); color: var(--text-main); border: 1px solid var(--surface-border);">
+                        <option value="1">1 min</option>
+                        <option value="2">2 min</option>
+                        <option value="5">5 min</option>
+                        <option value="15">15 min</option>
+                        <option value="30">30 min</option>
+                        <option value="0">Never</option>
+                    </select>
+                </label>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 1rem; margin: 0.9rem 0; font-size: 0.9rem;">
+                <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgHalfPara" type="checkbox"> Half Para Gaps</label>
+                <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgBionic" type="checkbox"> Bionic Reading</label>
+                <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgDark" type="checkbox"> Dark Mode</label>
+                <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgRotate" type="checkbox"> Rotate 180&deg;</label>
+                <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgKeepPage" type="checkbox"> Keep Page on Sleep</label>
+            </div>
+            <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+                <button id="cfgSaveBtn" type="button" onclick="saveSettings()"
+                    style="padding: 0.75rem 1.25rem; border-radius: 10px; border: none; background: var(--primary); color: white; font-weight: 600; font-size: 1rem; cursor: pointer;">
+                    Save Settings
+                </button>
+                <span id="cfgStatus" style="font-size: 0.88rem; color: var(--text-muted);"></span>
+            </div>
+        </div>
+
         <!-- Lock Screen / Screensaver Card -->
         <div class="card">
             <h2>Lock Screen / Screensaver</h2>
@@ -1227,6 +1305,93 @@
                     .catch(() => alert('Network error while resetting lock screen.'));
             }
         }
+
+        let initialLayoutKey = '';
+        function getLayoutKey(s) {
+            return `${s.font_family}:${s.font_size}:${s.line_spacing}:${s.margins}:${s.status_bar_mode}:${s.half_para_gaps}:${s.bionic_reading}`;
+        }
+
+        async function loadSettings() {
+            const status = document.getElementById('cfgStatus');
+            try {
+                const res = await fetch('/settings');
+                if (!res.ok) return;
+                const s = await res.json();
+                document.getElementById('cfgFontFamily').value = String(s.font_family);
+                document.getElementById('cfgFontSize').value = String(s.font_size);
+                document.getElementById('cfgLineSpacing').value = String(s.line_spacing);
+                document.getElementById('cfgMargins').value = String(s.margins);
+                document.getElementById('cfgStatusBar').value = String(s.status_bar_mode);
+                document.getElementById('cfgFullRefresh').value = String(s.full_refresh_every);
+                document.getElementById('cfgSleepTimer').value = String(s.sleep_timeout);
+                document.getElementById('cfgHalfPara').checked = Boolean(s.half_para_gaps);
+                document.getElementById('cfgBionic').checked = Boolean(s.bionic_reading);
+                document.getElementById('cfgDark').checked = Boolean(s.dark_mode);
+                document.getElementById('cfgRotate').checked = Boolean(s.rotate_180);
+                document.getElementById('cfgKeepPage').checked = Boolean(s.keep_page_on_sleep);
+                initialLayoutKey = getLayoutKey(s);
+            } catch (_) {
+                status.textContent = 'Could not load current settings.';
+            }
+        }
+
+        async function saveSettings() {
+            const btn = document.getElementById('cfgSaveBtn');
+            const status = document.getElementById('cfgStatus');
+            const payload = {
+                font_family: Number(document.getElementById('cfgFontFamily').value),
+                font_size: Number(document.getElementById('cfgFontSize').value),
+                line_spacing: Number(document.getElementById('cfgLineSpacing').value),
+                margins: Number(document.getElementById('cfgMargins').value),
+                status_bar_mode: Number(document.getElementById('cfgStatusBar').value),
+                full_refresh_every: Number(document.getElementById('cfgFullRefresh').value),
+                sleep_timeout: Number(document.getElementById('cfgSleepTimer').value),
+                half_para_gaps: document.getElementById('cfgHalfPara').checked,
+                bionic_reading: document.getElementById('cfgBionic').checked,
+                dark_mode: document.getElementById('cfgDark').checked,
+                rotate_180: document.getElementById('cfgRotate').checked,
+                keep_page_on_sleep: document.getElementById('cfgKeepPage').checked
+            };
+            const q = new URLSearchParams({
+                ff: String(payload.font_family),
+                fs: String(payload.font_size),
+                ls: String(payload.line_spacing),
+                mg: String(payload.margins),
+                sb: String(payload.status_bar_mode),
+                fr: String(payload.full_refresh_every),
+                st: String(payload.sleep_timeout),
+                hp: payload.half_para_gaps ? '1' : '0',
+                br: payload.bionic_reading ? '1' : '0',
+                dm: payload.dark_mode ? '1' : '0',
+                rt: payload.rotate_180 ? '1' : '0',
+                kp: payload.keep_page_on_sleep ? '1' : '0'
+            });
+            btn.disabled = true;
+            status.textContent = 'Saving settings...';
+            try {
+                const res = await fetch('/settings?' + q.toString(), { method: 'POST' });
+                if (res.ok) {
+                    const nextKey = getLayoutKey(payload);
+                    status.textContent = 'Settings saved!';
+                    toast.textContent = 'Reader settings saved!';
+                    toast.classList.add('show');
+                    if (initialLayoutKey && nextKey !== initialLayoutKey) {
+                        setTimeout(() => window.location.reload(), 900);
+                    } else {
+                        setTimeout(() => toast.classList.remove('show'), 2500);
+                    }
+                    initialLayoutKey = nextKey;
+                } else {
+                    status.textContent = await res.text() || 'Failed to save settings.';
+                }
+            } catch (_) {
+                status.textContent = 'Network error while saving settings.';
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        loadSettings();
     </script>
 </body>
 </html>

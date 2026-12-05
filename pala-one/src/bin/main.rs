@@ -571,9 +571,18 @@ async fn main(_spawner: Spawner) -> ! {
     loop {
         // Poll WiFi / Web Server on the Upload screen; otherwise service global Improv Serial.
         if let Some(wm) = &mut web_manager {
-            wm.poll(&mut fs, &global_settings, Some(&mut uart)).await;
+            let prev_dark = global_settings.dark_mode;
+            let prev_rot = global_settings.rotate_180;
+            wm.poll(&mut fs, &mut global_settings, Some(&mut uart)).await;
             if wm.take_activity() {
                 last_activity_us = rtc.current_time_us();
+            }
+            if global_settings.rotate_180 != prev_rot {
+                board.display.set_rotated(global_settings.rotate_180);
+            }
+            if global_settings.rotate_180 != prev_rot || global_settings.dark_mode != prev_dark {
+                force_full_refresh = true;
+                needs_redraw = true;
             }
         } else if !global_settings.is_locked
             && uart.read_ready()
@@ -666,6 +675,8 @@ async fn main(_spawner: Spawner) -> ! {
                             wm.shutdown().await;
                         }
                         pala_one::power::set_cpu_freq(pala_one::power::CpuFreq::Low80);
+                        board.display.set_rotated(global_settings.rotate_180);
+                        force_full_refresh = true;
                     }
 
                     // Flush pending reader progress and force a clean full refresh on reader exit

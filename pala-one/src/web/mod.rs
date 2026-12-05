@@ -467,7 +467,7 @@ impl<'a> WebManager<'a> {
     pub async fn poll(
         &mut self,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
-        settings: &crate::settings::DeviceSettings,
+        settings: &mut crate::settings::DeviceSettings,
         uart: Option<&mut esp_hal::uart::Uart<'_, esp_hal::Blocking>>,
     ) {
         let now_ms = current_uptime_ms();
