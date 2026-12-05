@@ -729,12 +729,7 @@ async fn main(_spawner: Spawner) -> ! {
             let timer = esp_hal::rtc_cntl::sleep::TimerWakeupSource::new(
                 core::time::Duration::from_millis(150),
             );
-            let mut light_cfg = esp_hal::rtc_cntl::sleep::RtcSleepConfig::default();
-            light_cfg.set_modem_pd_en(true);
-            light_cfg.set_int_8m_pd_en(true);
-            light_cfg.set_bias_sleep_slp(true);
-            light_cfg.set_pd_cur_slp(true);
-            rtc.sleep(&light_cfg, &[&ext1, &timer]);
+            rtc.sleep_light(&[&ext1, &timer]);
         } else {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
         }
