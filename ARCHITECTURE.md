@@ -9,10 +9,10 @@ This document describes the architecture, hardware abstraction, storage layout, 
 | Crate | Purpose | Target |
 | :--- | :--- | :--- |
 | [`boards/heltec-wireless-paper`](boards/heltec-wireless-paper/Cargo.toml) | Board support & 250×122 e-ink display driver (`HeltecDisplay`) for Heltec Wireless Paper v1.1 / v1.2. | `xtensa-esp32s3-none-elf` |
-| [`pala-core`](pala-core/Cargo.toml) | Pure, hardware-independent (`no_std`) codecs (`DeviceSettings`, `PBT1` + CRC-32), `LiPo` OCV battery monitor (`battery`), URL/HTTP helpers, bookmarks, page history, `insertion_sort_by`, and `progress_percent`. | Host (`x86_64`) & ESP32-S3 |
+| [`pala-core`](pala-core/Cargo.toml) | Pure, hardware-independent (`no_std`) codecs (`DeviceSettings`, `PBT1` + CRC-32), Improv Wi-Fi Serial codec/parser (`improv`), `LiPo` OCV battery monitor (`battery`), URL/HTTP helpers, bookmarks, page history, `insertion_sort_by`, and `progress_percent`. | Host (`x86_64`) & ESP32-S3 |
 | [`pala-one`](pala-one/Cargo.toml) | Main e-reader firmware binary (`esp-rtos` / Embassy async main loop, `LittleFS2`, `BookStream`, UI, Wi-Fi/HTTP/DNS/DHCP/Improv). | `xtensa-esp32s3-none-elf` |
 
-Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'`, and `codegen-units = 1`, producing a **764,768-byte** (~747 KiB) image (**50.7%** of the `1,507,328`-byte `factory` app partition in [`pala-one/partitions.csv`](pala-one/partitions.csv)).
+Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'`, and `codegen-units = 1`, producing a **778,512-byte** (~760 KiB) image (**51.7%** of the `1,507,328`-byte `factory` app partition in [`pala-one/partitions.csv`](pala-one/partitions.csv)).
 
 ---
 
@@ -26,7 +26,7 @@ Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'
 - **Calibrated Battery Monitoring** ([battery.rs](pala-core/src/battery.rs), [main.rs](pala-one/src/bin/main.rs)):
   - `GPIO19` (`battery_ctrl`) stays high-Z when idle to prevent leakage, is driven `LOW` for 5 ms during measurement, and feeds the 2:1 resistor divider on `GPIO20` (`ADC2`, `Attenuation::_11dB`, `AdcCalCurve`).
   - Discards 2 warmup samples, captures 11 calibrated mV readings, computes `trimmed_mean_mv` * 2 (dropping the 2 lowest and 2 highest samples), and updates `BatteryMonitor` (20-point `LiPo` OCV LUT, EMA smoothing, charging detection at `>= 4230 mV` or `+40 mV` plug jump with hysteresis, and low-battery warning state).
-  - Readings are cached for **60 seconds** between status-bar draws to avoid blocking page turns.
+  - Readings are cached for **60 seconds** between status-bar draws to avoid blocking page turns, and periodic ADC2 reads are skipped while Wi-Fi is active (`web_manager.is_none()`).
 
 ---
 
@@ -85,12 +85,12 @@ Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'
 Entering **Upload** starts [`WebManager`](pala-one/src/web/mod.rs):
 
 1. **Station vs. AP Fallback**:
-   - If `.wifi_ssid` exists, `setup_station` attempts Wi-Fi association (`15 s` cooperative timeout) and DHCPv4 (`20 s` non-blocking timeout) while watching GPIO0 so the user can cancel with a press; on failure, timeout, or `DoublePress` in [`UploadScreen`](pala-one/src/ui/upload.rs), it falls back to **AP mode** (`Pala-One` at `192.168.71.1`).
+   - Draws the pre-Wi-Fi Upload screen and waits `150 ms` for rail settle before radio startup, clears `wifi_force_pd` after light sleep, caps TX power to `11 dBm`, disables the unused USB PHY (`ESP_PHY_CONFIG_PHY_ENABLE_USB=false`), uses an 8-slot Wi-Fi event queue, and scans all channels sorted by RSSI (`failure_retry_cnt = 3`). If `.wifi_ssid` exists, `connect_station` attempts association (`16 s` cooperative timeout, retrying only on `WifiError::Disconnected`) and DHCPv4 (`20 s` non-blocking timeout with immediate `"Link lost"` fallback) while watching GPIO0 for cancel; on failure, timeout, or `DoublePress` in [`UploadScreen`](pala-one/src/ui/upload.rs), it falls back to **AP mode** (`Pala-One` at `192.168.71.1`). On exit, `WebManager::shutdown()` drains RX queues, disconnects cleanly, drops the controller, and yields so `esp-rtos` reclaims Wi-Fi task stacks.
 2. **AP Services**:
    - **DHCP Server** ([dhcp.rs](pala-one/src/web/dhcp.rs)): UDP port 67, assigns `192.168.71.2`.
    - **Captive-Portal DNS** ([dns.rs](pala-one/src/web/dns.rs)): UDP port 53, resolves all queries to `192.168.71.1` (60s TTL).
 3. **Multi-Socket HTTP Server** ([http.rs](pala-one/src/web/http.rs)) & Portal ([index.html](pala-one/src/web/index.html)):
-   - Manages a **3-socket TCP pool** (16 KiB RX / 4 KiB TX per socket, `10 s` idle/header and `30 s` transfer timeouts) so concurrent browser requests do not stall.
+   - Manages a **3-socket TCP pool** (8 KiB RX / 4 KiB TX per socket, `10 s` idle/header and `30 s` transfer timeouts) so concurrent browser requests do not stall.
    - `GET /`: Streams `index.html` with the sorted LittleFS book list, per-book `%`, and live free space. Client-side JS supports offline `.epub` -> `.txt` conversion, optional `.pbt` zlib compression, `Save` download, `BM` export, **Find & Jump**, and a 250×122 Floyd-Steinberg Lock Screen / Screensaver utility.
    - `GET /favicon.ico`: Returns `204 No Content`.
    - `GET /book-text?file=...`: Streams decoded UTF-8 book text (`.txt` or `.pbt`) for in-browser search.
@@ -99,8 +99,8 @@ Entering **Upload** starts [`WebManager`](pala-one/src/web/mod.rs):
    - `POST /progress?file=...&pct=...` (or `&offset=...`): Rejects while that file is actively uploading (`409 Conflict`), otherwise snaps to a UTF-8/word boundary and clears stale backward history.
    - `POST /del?file=...`: Rejects while that file is actively uploading (`409 Conflict`), deletes the file plus sidecars (`.p`, `.h`, `.bm`), and clears matching `.last_book`/`.wake_book` markers.
    - `POST /wifi?ssid=...&pass=...`: Saves Station Wi-Fi credentials to LittleFS.
-4. **Improv Wi-Fi Serial** ([web/mod.rs](pala-one/src/web/mod.rs)):
-   - Drains `UART0` bytes into `ImprovParser` for USB-serial provisioning (`CMD_WIFI_SETTINGS`, `CMD_GET_CURRENT_STATE`, `CMD_GET_DEVICE_INFO`, `CMD_GET_WIFI_NETWORKS`).
+4. **Improv Wi-Fi Serial** ([`pala_core::improv`](pala-core/src/improv.rs), [web/mod.rs](pala-one/src/web/mod.rs)):
+   - Drains `UART0` bytes into `ImprovParser` with newline-framed (`0x0A`) packets for USB-serial provisioning (`CMD_GET_CURRENT_STATE`, `CMD_GET_DEVICE_INFO`, Station + AP network scanning via `CMD_GET_WIFI_NETWORKS`, and verified-before-save `CMD_WIFI_SETTINGS` that writes credentials to flash only after DHCP succeeds).
 
 ---
 

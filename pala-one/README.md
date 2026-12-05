@@ -12,7 +12,7 @@ The goal of this firmware is to provide a fast, memory-safe, distraction-free re
   - Drag and drop `.txt`, `.pbt`, or `.epub` books (`.epub` is converted offline in the browser, with optional in-browser `.pbt` compression).
   - Search inside any book and jump directly to a phrase/chapter offset (or jump by percentage), plus download books (`Save`) and export bookmarks (`BM`).
   - Convert any PNG/JPG/WebP or `sleep.bin` into a 250×122 1-bit lock screen with Floyd-Steinberg dithering.
-  - Configure home Wi-Fi via Web UI or Improv Serial over USB, with concurrent-upload `HTTP 409` protection on deletes/jumps and a 5-minute Upload inactivity timeout.
+  - Configure home Wi-Fi via Web UI or Improv Wi-Fi Serial over USB (with network scanning and verified-before-save provisioning), with concurrent-upload `HTTP 409` protection on deletes/jumps and a 5-minute Upload inactivity timeout.
 - **Battery & Sleep**: Factory-calibrated ADC (`AdcCalCurve`) LiPo OCV battery gauge (cached 60 s between status-bar reads) with charging/low-battery indicators, adaptive idle Light Sleep (`100 ms`–`5 s` + GPIO0 wake) when Wi-Fi is off, immediate Deep Sleep on lock (`LongPress`) with hold-to-unlock accidental-wake guard and compact padlock badge, optional **Keep Page** sleep view, and auto-resume to the last open book.
 - **Statistics & About**: Tracks lifetime pages read and total button presses (persisted to flash), plus an About screen showing firmware version and button gestures.
 
