@@ -1,4 +1,5 @@
 use alloc::{format, string::String, vec::Vec};
+use core::fmt::Write as _;
 
 /// Decode percent-encoded and `+`-encoded URL components.
 #[must_use]
@@ -137,6 +138,31 @@ pub fn format_bytes(bytes: usize) -> String {
     }
 }
 
+/// Format discovered Wi-Fi networks as a JSON array with safely escaped SSIDs.
+#[must_use]
+pub fn format_wifi_scan_json(networks: &[(String, i8, bool)]) -> String {
+    let mut out = String::from("[");
+    for (idx, (ssid, rssi, secure)) in networks.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"ssid\":\"");
+        for ch in ssid.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        let _ = write!(out, "\",\"rssi\":{rssi},\"secure\":{secure}}}");
+    }
+    out.push(']');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +231,18 @@ mod tests {
         assert_eq!(format_meta_path_nul("", b"p", &mut buf), None);
         assert_eq!(format_meta_path_nul("book.txt", b"", &mut buf), None);
         assert_eq!(format_meta_path_nul("book.txt", &[b'x'; 60], &mut buf), None);
+    }
+
+    #[test]
+    fn formats_and_escapes_wifi_scan_json() {
+        let nets = [
+            (alloc::string::String::from("Home\"Net\\1\n"), -52i8, true),
+            (alloc::string::String::from("CafeGuest"), -74i8, false),
+        ];
+        assert_eq!(
+            format_wifi_scan_json(&nets),
+            "[{\"ssid\":\"Home\\\"Net\\\\1\\u000a\",\"rssi\":-52,\"secure\":true},{\"ssid\":\"CafeGuest\",\"rssi\":-74,\"secure\":false}]"
+        );
+        assert_eq!(format_wifi_scan_json(&[]), "[]");
     }
 }

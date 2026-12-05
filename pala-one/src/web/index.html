@@ -364,8 +364,16 @@
                 Configure your home Wi-Fi so Upload mode connects automatically.
             </p>
             <div style="display: flex; flex-direction: column; gap: 0.75rem;">
-                <input id="wifiSsid" type="text" placeholder="Wi-Fi Network (SSID)" maxlength="32"
-                    style="padding: 0.75rem 1rem; border-radius: 10px; border: 1px solid var(--surface-border); background: rgba(0,0,0,0.25); color: var(--text-main); font-size: 1rem;">
+                <div style="display: flex; gap: 0.5rem;">
+                    <input id="wifiSsid" type="text" placeholder="Wi-Fi Network (SSID)" maxlength="32"
+                        style="flex: 1; min-width: 0; padding: 0.75rem 1rem; border-radius: 10px; border: 1px solid var(--surface-border); background: rgba(0,0,0,0.25); color: var(--text-main); font-size: 1rem;">
+                    <button id="wifiScanBtn" type="button" onclick="scanWifi()"
+                        style="padding: 0.75rem 1rem; border-radius: 10px; border: 1px solid var(--surface-border); background: rgba(255,255,255,0.08); color: var(--text-main); font-weight: 600; font-size: 0.95rem; cursor: pointer; white-space: nowrap;">
+                        Scan
+                    </button>
+                </div>
+                <div id="wifiScanStatus" style="font-size: 0.85rem; color: var(--text-muted); display: none;"></div>
+                <div id="wifiScanList" style="display: none; flex-direction: column; gap: 0.4rem; max-height: 200px; overflow-y: auto;"></div>
                 <input id="wifiPass" type="password" placeholder="Password (leave blank if open)" maxlength="64"
                     style="padding: 0.75rem 1rem; border-radius: 10px; border: 1px solid var(--surface-border); background: rgba(0,0,0,0.25); color: var(--text-main); font-size: 1rem;">
                 <button type="button" onclick="saveWifi()"
@@ -801,6 +809,56 @@
                         else alert("Failed to delete.");
                     })
                     .catch(() => alert('Network error while deleting file.'));
+            }
+        }
+
+        async function scanWifi() {
+            const btn = document.getElementById('wifiScanBtn');
+            const status = document.getElementById('wifiScanStatus');
+            const list = document.getElementById('wifiScanList');
+            btn.disabled = true;
+            btn.textContent = 'Scanning...';
+            status.style.display = 'block';
+            status.textContent = 'Scanning nearby 2.4 GHz networks...';
+            list.style.display = 'none';
+            list.innerHTML = '';
+
+            try {
+                const res = await fetch('/wifi/scan');
+                if (!res.ok) {
+                    throw new Error((await res.text()) || `HTTP ${res.status}`);
+                }
+                const nets = await res.json();
+                if (!Array.isArray(nets) || nets.length === 0) {
+                    status.textContent = 'No Wi-Fi networks found. Try again or enter SSID manually.';
+                    return;
+                }
+                status.textContent = `Select a network (${nets.length} found):`;
+                list.style.display = 'flex';
+                for (const net of nets) {
+                    const item = document.createElement('button');
+                    item.type = 'button';
+                    item.style.cssText = 'display:flex;justify-content:space-between;align-items:center;padding:0.55rem 0.85rem;border-radius:10px;border:1px solid var(--surface-border);background:rgba(255,255,255,0.04);color:var(--text-main);cursor:pointer;font-size:0.92rem;text-align:left;';
+                    const nameSpan = document.createElement('span');
+                    nameSpan.textContent = net.ssid;
+                    const metaSpan = document.createElement('span');
+                    metaSpan.style.cssText = 'font-size:0.82rem;color:var(--text-muted);margin-left:0.75rem;white-space:nowrap;';
+                    metaSpan.textContent = `${net.rssi} dBm ${net.secure ? '🔒' : 'Open'}`;
+                    item.appendChild(nameSpan);
+                    item.appendChild(metaSpan);
+                    item.onclick = () => {
+                        document.getElementById('wifiSsid').value = net.ssid;
+                        const passInput = document.getElementById('wifiPass');
+                        if (!net.secure) passInput.value = '';
+                        passInput.focus();
+                    };
+                    list.appendChild(item);
+                }
+            } catch (err) {
+                status.textContent = 'Scan failed: ' + (err.message || err);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Scan';
             }
         }
 

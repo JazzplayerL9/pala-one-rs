@@ -84,6 +84,7 @@ pub enum HttpState {
         filename: String,
         validator: Box<PbtValidator>,
     },
+    WaitingWifiScan,
     SendingResponse {
         response: String,
         offset: usize,
@@ -660,6 +661,15 @@ fn dispatch_request(
             },
             offset: 0,
         }
+    } else if req.starts_with("GET /wifi/scan") {
+        if active_upload_files.is_empty() {
+            HttpState::WaitingWifiScan
+        } else {
+            HttpState::SendingResponse {
+                response: text_response("409 Conflict", "Upload in progress. Wait before scanning."),
+                offset: 0,
+            }
+        }
     } else if req.starts_with("POST /wifi") {
         if let Some(ssid) = extract_query_param(req, "ssid") {
             let pass = extract_query_param(req, "pass").unwrap_or_default();
@@ -725,6 +735,30 @@ impl HttpServer {
         self.connections
             .iter()
             .any(|c| !matches!(c.state, HttpState::Idle))
+    }
+
+    #[must_use]
+    pub fn has_pending_wifi_scan(&self) -> bool {
+        self.connections
+            .iter()
+            .any(|c| matches!(c.state, HttpState::WaitingWifiScan))
+    }
+
+    pub fn complete_wifi_scan(&mut self, json_body: &str, now_ms: u64) {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{json_body}",
+            json_body.len()
+        );
+        for conn in &mut self.connections {
+            if matches!(conn.state, HttpState::WaitingWifiScan) {
+                conn.state = HttpState::SendingResponse {
+                    response: response.clone(),
+                    offset: 0,
+                };
+                conn.last_activity_ms = now_ms;
+                self.had_activity = true;
+            }
+        }
     }
 
     pub fn process(
@@ -840,7 +874,7 @@ impl HttpServer {
         }
 
         match &mut conn.state {
-            HttpState::Idle => {}
+            HttpState::Idle | HttpState::WaitingWifiScan => {}
             HttpState::ReadingHeaders { buf } => {
                 if socket.can_recv() {
                     let mut tmp = [0u8; 1024];

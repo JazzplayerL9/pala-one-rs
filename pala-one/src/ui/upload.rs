@@ -68,10 +68,11 @@ impl Screen for UploadScreen {
             let ssid_fit = crate::ui::fonts::truncate_menu_label(&ssid_msg, 236);
             Text::new(&ssid_fit, Point::new(10, 56), body_style.clone()).draw(display)?;
             if let Some(ip) = &self.ip {
+                Text::new("http://pala-one.local/", Point::new(10, 74), body_style.clone())
+                    .draw(display)?;
                 let mut ip_msg = alloc::string::String::new();
-                let _ = core::fmt::write(&mut ip_msg, format_args!("Open http://{ip}/"));
-                Text::new(&ip_msg, Point::new(10, 74), body_style.clone()).draw(display)?;
-                Text::new("Status: Ready", Point::new(10, 92), body_style.clone()).draw(display)?;
+                let _ = core::fmt::write(&mut ip_msg, format_args!("IP: {ip}"));
+                Text::new(&ip_msg, Point::new(10, 92), body_style.clone()).draw(display)?;
             } else {
                 Text::new("Obtaining IP (DHCP)...", Point::new(10, 74), body_style.clone()).draw(display)?;
             }
