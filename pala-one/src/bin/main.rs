@@ -169,6 +169,7 @@ fn enter_deep_sleep(
     use esp_hal::gpio::{RtcPin as _, RtcPinWithResistors as _};
 
     if draw_screen {
+        let mut burst = pala_one::power::CpuBurst::new();
         if let Some((screen, settings, battery)) = keep_page {
             let _ = screen.draw(&mut board.display, fs, settings);
             if should_draw_status_bar(screen, settings) {
@@ -191,6 +192,7 @@ fn enter_deep_sleep(
                 draw_lock_badge(&mut board.display);
             }
         }
+        burst.restore();
         let _ = board.display.refresh();
     }
     stats.save(fs);
@@ -533,6 +535,9 @@ async fn main(_spawner: Spawner) -> ! {
     let mut last_battery_read_us = rtc.current_time_us();
     let mut fast_refresh_count: u8 = 0;
 
+    // Drop to 80 MHz after boot init; layout/prefetch bursts and Wi-Fi will raise to 240 MHz.
+    pala_one::power::set_cpu_freq(pala_one::power::CpuFreq::Low80);
+
     let mut last_activity_us = rtc.current_time_us();
     loop {
         // Poll WiFi / Web Server only if we are on the Upload Screen
@@ -620,12 +625,13 @@ async fn main(_spawner: Spawner) -> ! {
                         force_full_refresh = true;
                     }
 
-                    // If we are leaving the Upload screen, stop the WiFi radio
+                    // If we are leaving the Upload screen, stop the WiFi radio and drop back to 80 MHz
                     if let ActiveScreen::Upload(_) = current_screen {
                         info!("Stopping WiFi radio...");
                         if let Some(wm) = web_manager.take() {
                             wm.shutdown().await;
                         }
+                        pala_one::power::set_cpu_freq(pala_one::power::CpuFreq::Low80);
                     }
 
                     // Flush pending reader progress and force a clean full refresh on reader exit
@@ -643,6 +649,7 @@ async fn main(_spawner: Spawner) -> ! {
                             ActiveScreen::Reader(ReaderScreen::new(path))
                         }
                         ScreenType::Upload => {
+                            pala_one::power::set_cpu_freq(pala_one::power::CpuFreq::High240);
                             let saved_wifi = pala_one::settings::load_wifi_credentials(&fs);
                             let mut upload_screen = UploadScreen::new();
                             if let Some((ref ssid, _)) = saved_wifi {
@@ -716,6 +723,9 @@ async fn main(_spawner: Spawner) -> ! {
                                         }
                                         embassy_futures::select::Either::Second(()) => {
                                             wm.shutdown().await;
+                                            pala_one::power::set_cpu_freq(
+                                                pala_one::power::CpuFreq::Low80,
+                                            );
                                             button_state.discard_wake_press(board.button.is_low());
                                             ActiveScreen::Library(LibraryScreen::new())
                                         }
@@ -728,6 +738,7 @@ async fn main(_spawner: Spawner) -> ! {
                                 last_activity_us = rtc.current_time_us();
                                 next_screen
                             } else {
+                                pala_one::power::set_cpu_freq(pala_one::power::CpuFreq::Low80);
                                 last_activity_us = rtc.current_time_us();
                                 ActiveScreen::Library(LibraryScreen::new())
                             }
@@ -777,7 +788,8 @@ async fn main(_spawner: Spawner) -> ! {
         }
 
         if needs_redraw && !global_settings.is_locked {
-            // Draw into buffer
+            // Burst to 240 MHz for layout/font rendering, then restore before e-ink busy wait.
+            let mut burst = pala_one::power::CpuBurst::new();
             let _ = current_screen.draw(&mut board.display, &mut fs, &global_settings);
 
             let draw_bar = should_draw_status_bar(&current_screen, &global_settings);
@@ -806,6 +818,8 @@ async fn main(_spawner: Spawner) -> ! {
                 };
                 let _ = status_bar.draw(&mut board.display);
             }
+
+            burst.restore();
 
             let cadence_due = global_settings.full_refresh_every > 0
                 && fast_refresh_count >= global_settings.full_refresh_every;
@@ -837,6 +851,7 @@ async fn main(_spawner: Spawner) -> ! {
                 && !board.button.is_low()
                 && reader.has_pending_prefetch()
             {
+                let _burst = pala_one::power::CpuBurst::new();
                 reader.prefetch_next_page(&mut fs);
             }
         }

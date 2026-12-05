@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod book_stream;
 pub mod input;
+pub mod power;
 pub mod ui;
 pub mod storage;
 pub mod web;
