@@ -163,7 +163,7 @@ fn build_meta_path<'a>(
 }
 
 fn remove_book_sidecars(fs: &mut Filesystem<'_, crate::storage::PalaStorage>, filename: &str) {
-    for ext in [b"p".as_slice(), b"h".as_slice(), b"bm".as_slice()] {
+    for ext in [b"p".as_slice(), b"h".as_slice(), b"bm".as_slice(), b"pc".as_slice()] {
         let mut meta_buf = [0u8; 64];
         if let Some(meta_path) = build_meta_path(filename, ext, &mut meta_buf) {
             let _ = fs.remove(meta_path);

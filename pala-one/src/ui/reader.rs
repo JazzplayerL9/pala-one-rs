@@ -1,5 +1,6 @@
 use crate::book_stream::BookStream;
 use crate::input::ButtonEvent;
+use crate::settings::DeviceSettings;
 use crate::ui::fonts::ReaderFont;
 use crate::ui::{ButtonAction, Screen, ScreenType};
 use alloc::vec::Vec;
@@ -13,7 +14,9 @@ use embedded_graphics::{
 use heltec_wireless_paper::HeltecDisplay;
 use littlefs2::io::Write as _;
 use pala_core::bookmarks::{Bookmark, decode_bookmarks, encode_bookmarks, toggle_bookmark};
-use pala_core::page_history::{decode_page_history, encode_page_history};
+use pala_core::page_cache::{
+    MAX_CACHED_PAGES, PageCacheLayout, PageOffsetTable, decode_page_cache, encode_page_cache,
+};
 use u8g2_fonts::{U8g2TextStyle, fonts};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,7 +32,12 @@ pub struct ReaderScreen {
     stream: Option<BookStream>,
     text_buf: Vec<u8>,
     page_offset: usize,
-    page_history: Vec<usize>,
+    page_table: PageOffsetTable,
+    current_page: usize,
+    cached_layout: Option<PageCacheLayout>,
+    cache_dirty: bool,
+    bookmark_jump_pending: bool,
+    pending_target_page: Option<usize>,
     progress_loaded: bool,
     progress_dirty: bool,
     unsaved_turns: u8,
@@ -51,7 +59,12 @@ impl ReaderScreen {
             stream: None,
             text_buf: Vec::new(),
             page_offset: 0,
-            page_history: Vec::new(),
+            page_table: PageOffsetTable::new(),
+            current_page: 0,
+            cached_layout: None,
+            cache_dirty: false,
+            bookmark_jump_pending: true,
+            pending_target_page: None,
             progress_loaded: false,
             progress_dirty: false,
             unsaved_turns: 0,
@@ -69,6 +82,11 @@ impl ReaderScreen {
     #[must_use]
     pub const fn has_dirty_progress(&self) -> bool {
         self.progress_dirty
+    }
+
+    #[must_use]
+    pub fn has_dirty_cache(&self) -> bool {
+        self.cache_dirty && self.page_table.len() > 1
     }
 
     #[must_use]
@@ -118,11 +136,7 @@ impl ReaderScreen {
         !matches!(self.overlay, ReaderOverlay::None)
     }
 
-    fn get_meta_path<'b>(
-        &self,
-        ext: &[u8],
-        buf: &'b mut [u8; 64],
-    ) -> Option<&'b str> {
+    fn get_meta_path<'b>(&self, ext: &[u8], buf: &'b mut [u8; 64]) -> Option<&'b str> {
         pala_core::http_util::format_meta_path_nul(&self.filename, ext, buf)
     }
 
@@ -130,54 +144,8 @@ impl ReaderScreen {
         self.bookmarks.iter().any(|b| b.offset == self.page_offset)
     }
 
-    fn push_history(&mut self, offset: usize) {
-        if self.page_history.len() >= 64 {
-            self.page_history.remove(0);
-        }
-        self.page_history.push(offset);
-    }
-
-    /// Estimate a clean previous-page byte offset when `page_history` is empty
-    /// (for example after jumping via the Web UI).
-    fn step_back_without_history(
-        &mut self,
-        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
-    ) -> usize {
-        if self.page_offset == 0 {
-            return 0;
-        }
-        let step = self.current_page_bytes.clamp(128, 1024);
-        let candidate = self.page_offset.saturating_sub(step);
-        if candidate == 0 {
-            return 0;
-        }
-        let Some(ref mut stream) = self.stream else {
-            return candidate;
-        };
-        let mut probe = [0u8; 64];
-        let n = stream.read_at(fs, candidate, &mut probe);
-        let mut adj = 0usize;
-        while adj < n && (probe[adj] & 0xC0) == 0x80 {
-            adj += 1;
-        }
-        // Snap forward to the start of the next word if it still stays strictly before current page
-        let mut ws = adj;
-        while ws < n && ws < adj + 32 && !probe[ws].is_ascii_whitespace() {
-            ws += 1;
-        }
-        while ws < n && ws < adj + 40 && probe[ws].is_ascii_whitespace() {
-            ws += 1;
-        }
-        let snapped = if ws < n && candidate + ws < self.page_offset {
-            candidate + ws
-        } else {
-            candidate + adj
-        };
-        snapped.min(self.page_offset.saturating_sub(1))
-    }
-
-    /// Persist any unsaved reading progress and page history to flash.
-    pub fn flush_progress(
+    /// Persist only the byte-offset checkpoint (`/.<book>.p`) for fast periodic saves.
+    pub fn flush_offset_only(
         &mut self,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
     ) {
@@ -199,22 +167,68 @@ impl ReaderScreen {
                 },
             );
         }
-        let mut hbuf = [0u8; 64];
-        if let Some(path_str) = self.get_meta_path(b"h", &mut hbuf)
-            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
-        {
-            let encoded = encode_page_history(&self.page_history);
-            let _ = fs.open_file_with_options_and_then(
-                |opts| opts.write(true).create(true).truncate(true),
-                path,
-                |file| {
-                    file.write_all(&encoded)?;
-                    Ok(())
-                },
-            );
-        }
         self.progress_dirty = false;
         self.unsaved_turns = 0;
+    }
+
+    fn load_page_cache(
+        &self,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        file_size: usize,
+        layout: PageCacheLayout,
+    ) -> Option<PageOffsetTable> {
+        let mut buf = [0u8; 64];
+        let path_str = self.get_meta_path(b"pc", &mut buf)?;
+        let path = littlefs2::path::Path::from_str_with_nul(path_str).ok()?;
+        let max_bytes = 28 + MAX_CACHED_PAGES * 4 + 4;
+        let mut decoded = None;
+        let _ = fs.open_file_and_then(path, |file| {
+            let cap = file.len().unwrap_or(0);
+            if cap >= 36 && cap <= max_bytes {
+                let mut raw = alloc::vec![0u8; cap];
+                let len = read_all_into(file, &mut raw);
+                decoded = decode_page_cache(&raw[..len], file_size as u32, layout);
+            }
+            Ok(())
+        });
+        decoded
+    }
+
+    fn save_page_cache(&mut self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
+        if !self.cache_dirty || self.page_table.len() <= 1 || self.file_size == 0 {
+            return;
+        }
+        let Some(layout) = self.cached_layout else {
+            return;
+        };
+        let mut buf = [0u8; 64];
+        if let Some(path_str) = self.get_meta_path(b"pc", &mut buf)
+            && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
+        {
+            let encoded = encode_page_cache(self.file_size as u32, layout, &self.page_table);
+            if fs
+                .open_file_with_options_and_then(
+                    |opts| opts.write(true).create(true).truncate(true),
+                    path,
+                    |file| {
+                        file.write_all(&encoded)?;
+                        Ok(())
+                    },
+                )
+                .is_ok()
+            {
+                self.cache_dirty = false;
+            }
+        }
+    }
+
+    /// Persist unsaved reading progress and any updated page offset cache to flash.
+    pub fn flush_progress(
+        &mut self,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    ) {
+        self.flush_offset_only(fs);
+        self.save_page_cache(fs);
     }
 
     fn save_bookmarks(&self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
@@ -233,6 +247,178 @@ impl ReaderScreen {
             );
         }
     }
+
+    fn sync_pagination(
+        &mut self,
+        display: &mut HeltecDisplay,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        settings: &DeviceSettings,
+        font: &ReaderFont,
+        fg_color: BinaryColor,
+        bg_color: BinaryColor,
+    ) {
+        let layout = PageCacheLayout::from_settings(settings);
+        if self.cached_layout != Some(layout) {
+            if let Some(disk_table) = self.load_page_cache(fs, self.file_size, layout) {
+                self.page_table = disk_table;
+                self.cache_dirty = false;
+            } else {
+                self.page_table.reset();
+                self.cache_dirty = false;
+            }
+            self.cached_layout = Some(layout);
+            self.bookmark_jump_pending = true;
+        }
+
+        if let Some(target_page) = self.pending_target_page.take() {
+            let need_reset = target_page < self.page_table.first_page();
+            if need_reset {
+                if let Some(disk_table) = self.load_page_cache(fs, self.file_size, layout)
+                    && target_page >= disk_table.first_page()
+                {
+                    self.page_table = disk_table;
+                } else {
+                    self.page_table.reset();
+                }
+            }
+            let mut scanned = 0usize;
+            let mut showed_progress = false;
+            while !self.page_table.eof_reached() && self.page_table.end_page() <= target_page {
+                if scanned == 200 && !showed_progress {
+                    show_indexing_notice(display, fg_color, bg_color);
+                    showed_progress = true;
+                }
+                let last_off = self.page_table.last_offset();
+                let Some(ref mut stream) = self.stream else {
+                    break;
+                };
+                let next_off = measure_page_at(
+                    stream,
+                    fs,
+                    &mut self.text_buf,
+                    last_off,
+                    self.file_size,
+                    font,
+                    settings,
+                );
+                if !self.page_table.append(next_off, self.file_size) {
+                    self.cache_dirty = true;
+                    break;
+                }
+                self.cache_dirty = true;
+                scanned += 1;
+            }
+            if showed_progress {
+                display.clear_buffer(bg_color);
+            }
+            let resolved = target_page.min(self.page_table.end_page().saturating_sub(1));
+            self.current_page = resolved;
+            self.page_offset = self.page_table.offset_at(resolved).unwrap_or(0);
+            self.bookmark_jump_pending = false;
+            return;
+        }
+
+        let offset_matches = self
+            .page_table
+            .contains(self.current_page)
+            && self.page_table.offset_at(self.current_page) == Some(self.page_offset);
+        if !self.bookmark_jump_pending && offset_matches {
+            return;
+        }
+
+        let target = self.page_offset.min(self.file_size.saturating_sub(1));
+        let first_off = self
+            .page_table
+            .offset_at(self.page_table.first_page())
+            .unwrap_or(0);
+        if target < first_off {
+            self.page_table.reset();
+            self.cache_dirty = false;
+        }
+
+        let mut scanned = 0usize;
+        let mut showed_progress = false;
+        while !self.page_table.eof_reached() && self.page_table.last_offset() < target {
+            if scanned == 200 && !showed_progress {
+                show_indexing_notice(display, fg_color, bg_color);
+                showed_progress = true;
+            }
+            let last_off = self.page_table.last_offset();
+            let Some(ref mut stream) = self.stream else {
+                break;
+            };
+            let next_off = measure_page_at(
+                stream,
+                fs,
+                &mut self.text_buf,
+                last_off,
+                self.file_size,
+                font,
+                settings,
+            );
+            if !self.page_table.append(next_off, self.file_size) {
+                self.cache_dirty = true;
+                break;
+            }
+            self.cache_dirty = true;
+            scanned += 1;
+        }
+        if showed_progress {
+            display.clear_buffer(bg_color);
+        }
+
+        let resolved_page = self.page_table.page_for_offset(target).unwrap_or(0);
+        self.current_page = resolved_page;
+        self.page_offset = self.page_table.offset_at(resolved_page).unwrap_or(0);
+        self.bookmark_jump_pending = false;
+    }
+}
+
+fn show_indexing_notice(display: &mut HeltecDisplay, fg_color: BinaryColor, bg_color: BinaryColor) {
+    display.clear_buffer(bg_color);
+    let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
+    let _ = Text::new("Indexing pages...", Point::new(56, 66), style).draw(display);
+    let _ = display.refresh_fast();
+}
+
+fn read_aligned_utf8_slice<'a>(
+    stream: &mut BookStream,
+    fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    text_buf: &'a mut Vec<u8>,
+    offset: usize,
+) -> (usize, &'a str, usize) {
+    if text_buf.len() != 1024 {
+        text_buf.resize(1024, 0);
+    }
+    let read_len = stream.read_at(fs, offset, text_buf);
+    let mut skip = 0;
+    while skip < read_len && skip < 3 && (text_buf[skip] & 0xC0) == 0x80 {
+        skip += 1;
+    }
+    let slice = &text_buf[skip..read_len];
+    let valid_str = match core::str::from_utf8(slice) {
+        Ok(s) => s,
+        Err(e) => core::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or(""),
+    };
+    (skip, valid_str, read_len)
+}
+
+fn measure_page_at(
+    stream: &mut BookStream,
+    fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    text_buf: &mut Vec<u8>,
+    offset: usize,
+    file_size: usize,
+    font: &ReaderFont,
+    settings: &DeviceSettings,
+) -> usize {
+    let (skip, valid_str, read_len) = read_aligned_utf8_slice(stream, fs, text_buf, offset);
+    let at_eof = offset + read_len >= file_size;
+    let mut bytes_consumed = skip + layout_page(None, font, BinaryColor::On, valid_str, settings, at_eof);
+    if bytes_consumed == skip && !valid_str.is_empty() {
+        bytes_consumed = skip + valid_str.len();
+    }
+    offset + bytes_consumed
 }
 
 fn format_usize_stack(mut val: usize, buf: &mut [u8; 20]) -> &[u8] {
@@ -272,7 +458,7 @@ impl Screen for ReaderScreen {
         &mut self,
         display: &mut HeltecDisplay,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
-        settings: &crate::settings::DeviceSettings,
+        settings: &DeviceSettings,
     ) -> Result<(), core::convert::Infallible> {
         let bg_color = if settings.dark_mode {
             BinaryColor::On
@@ -304,17 +490,6 @@ impl Screen for ReaderScreen {
                     Ok(())
                 });
             }
-            let mut hbuf = [0u8; 64];
-            if let Some(path_str) = self.get_meta_path(b"h", &mut hbuf)
-                && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
-            {
-                let _ = fs.open_file_and_then(path, |file| {
-                    let mut raw = [0u8; 256];
-                    let len = read_all_into(file, &mut raw);
-                    self.page_history = decode_page_history(&raw[..len]);
-                    Ok(())
-                });
-            }
             let mut bm_buf = [0u8; 64];
             if let Some(path_str) = self.get_meta_path(b"bm", &mut bm_buf)
                 && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
@@ -327,6 +502,7 @@ impl Screen for ReaderScreen {
                     Ok(())
                 });
             }
+            self.bookmark_jump_pending = true;
         }
 
         if self.overlay == ReaderOverlay::Bookmarks {
@@ -376,6 +552,19 @@ impl Screen for ReaderScreen {
                     let _ = Text::new(item, Point::new(14, y), style.clone()).draw(display);
                 }
             }
+            let pct = pala_core::progress_percent(self.page_offset, self.file_size);
+            let footer = if self.page_table.eof_reached() {
+                format!(
+                    "Page {} / {} ({}%)",
+                    self.current_page + 1,
+                    self.page_table.end_page(),
+                    pct
+                )
+            } else {
+                format!("Page {} ({}%)", self.current_page + 1, pct)
+            };
+            let footer_style = U8g2TextStyle::new(fonts::u8g2_font_helvR08_te, fg_color);
+            let _ = Text::new(&footer, Point::new(10, 117), footer_style).draw(display);
             return Ok(());
         }
 
@@ -383,14 +572,14 @@ impl Screen for ReaderScreen {
             self.stream = BookStream::open(&self.filename, fs);
         }
 
-        let Some(ref mut stream) = self.stream else {
+        let Some(logical_size) = self.stream.as_ref().map(BookStream::logical_size) else {
             let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
             let _ = Text::new("Unable to open book.", Point::new(10, 40), style).draw(display);
             self.current_page_bytes = 0;
             return Ok(());
         };
 
-        self.file_size = stream.logical_size();
+        self.file_size = logical_size;
 
         if self.file_size == 0 {
             let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
@@ -399,6 +588,9 @@ impl Screen for ReaderScreen {
             return Ok(());
         }
 
+        let font = ReaderFont::new(settings.font_family, settings.font_size);
+        self.sync_pagination(display, fs, settings, &font, fg_color, bg_color);
+
         if self.page_offset >= self.file_size {
             let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
             let _ = Text::new("End of book.", Point::new(10, 40), style).draw(display);
@@ -406,31 +598,36 @@ impl Screen for ReaderScreen {
             return Ok(());
         }
 
-        if self.text_buf.len() != 1024 {
-            self.text_buf.resize(1024, 0);
-        }
-        let read_len = stream.read_at(fs, self.page_offset, &mut self.text_buf);
-
-        let mut skip = 0;
-        while skip < read_len && skip < 3 && (self.text_buf[skip] & 0xC0) == 0x80 {
-            skip += 1;
-        }
-        let slice = &self.text_buf[skip..read_len];
-        let valid_str = match core::str::from_utf8(slice) {
-            Ok(s) => s,
-            Err(e) => core::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or(""),
+        let Some(ref mut stream) = self.stream else {
+            return Ok(());
         };
-
-        let font = ReaderFont::new(settings.font_family, settings.font_size);
+        let (skip, valid_str, read_len) =
+            read_aligned_utf8_slice(stream, fs, &mut self.text_buf, self.page_offset);
         let at_eof = self.page_offset + read_len >= self.file_size;
-        let mut bytes_consumed =
-            skip + render_page(display, &font, fg_color, valid_str, settings, at_eof);
+        let mut bytes_consumed = skip
+            + layout_page(
+                Some(display),
+                &font,
+                fg_color,
+                valid_str,
+                settings,
+                at_eof,
+            );
 
         if bytes_consumed == skip && !valid_str.is_empty() {
             bytes_consumed = skip + valid_str.len();
         }
 
         self.current_page_bytes = bytes_consumed;
+
+        let next_off = self.page_offset.saturating_add(bytes_consumed);
+        if self.current_page + 1 == self.page_table.end_page() {
+            let was_eof = self.page_table.eof_reached();
+            let appended = self.page_table.append(next_off, self.file_size);
+            if appended || (!was_eof && self.page_table.eof_reached()) {
+                self.cache_dirty = true;
+            }
+        }
 
         // Draw reading progress indicator according to status_bar_mode
         if self.file_size > 0 {
@@ -443,10 +640,27 @@ impl Screen for ReaderScreen {
             };
             match settings.status_bar_mode {
                 0 => {
+                    let page_label = format!("{}", self.current_page + 1);
+                    let page_style = U8g2TextStyle::new(fonts::u8g2_font_helvR08_te, fg_color);
+                    let page_w = {
+                        use embedded_graphics::text::renderer::TextRenderer as _;
+                        page_style
+                            .measure_string(
+                                &page_label,
+                                Point::zero(),
+                                embedded_graphics::text::Baseline::Top,
+                            )
+                            .next_position
+                            .x
+                    };
+                    let page_x = (248 - page_w).max(180);
+                    let _ = Text::new(&page_label, Point::new(page_x, 121), page_style).draw(display);
+
+                    let track_w = u32::try_from((page_x - 8).max(40)).unwrap_or(40);
                     let progress_width =
-                        ((progress_pos as u64 * 250) / (self.file_size as u64)) as u32;
-                    let progress_width = core::cmp::min(progress_width, 250);
-                    let _ = Rectangle::new(Point::new(0, 118), Size::new(progress_width, 4))
+                        ((progress_pos as u64 * u64::from(track_w)) / (self.file_size as u64)) as u32;
+                    let progress_width = core::cmp::min(progress_width, track_w);
+                    let _ = Rectangle::new(Point::new(2, 117), Size::new(progress_width, 4))
                         .into_styled(PrimitiveStyle::with_fill(fg_color))
                         .draw(display);
                 }
@@ -506,12 +720,13 @@ impl Screen for ReaderScreen {
                         .get(self.bookmark_cursor)
                         .map(|bm| bm.offset)
                     {
-                        self.push_history(self.page_offset);
                         self.page_offset = if self.file_size > 0 {
                             bm_offset.min(self.file_size - 1)
                         } else {
                             0
                         };
+                        self.bookmark_jump_pending = true;
+                        self.pending_target_page = None;
                         self.overlay = ReaderOverlay::None;
                         self.progress_dirty = true;
                         self.flush_progress(fs);
@@ -541,7 +756,7 @@ impl Screen for ReaderScreen {
                     1 => {
                         if self.file_size > 0 && self.page_offset < self.file_size {
                             let pct = pala_core::progress_percent(self.page_offset, self.file_size);
-                            let label = format!("{}% (byte {})", pct, self.page_offset);
+                            let label = format!("p.{} ({}%)", self.current_page + 1, pct);
                             toggle_bookmark(&mut self.bookmarks, self.page_offset, label);
                             self.save_bookmarks(fs);
                         }
@@ -573,26 +788,40 @@ impl Screen for ReaderScreen {
 
         let mut changed = false;
         match event {
-            crate::input::ButtonEvent::ShortPress
-                if self.current_page_bytes > 0
-                    && self.page_offset + self.current_page_bytes < self.file_size =>
-            {
-                stats.pages_read += 1;
-                if stats.pages_read.is_multiple_of(10) {
-                    self.stats_dirty = true;
+            crate::input::ButtonEvent::ShortPress => {
+                let next_from_table = self.page_table.offset_at(self.current_page + 1);
+                if let Some(next_off) = next_from_table {
+                    stats.pages_read += 1;
+                    if stats.pages_read.is_multiple_of(10) {
+                        self.stats_dirty = true;
+                    }
+                    self.current_page += 1;
+                    self.page_offset = next_off;
+                    changed = true;
+                } else if self.current_page_bytes > 0
+                    && self.page_offset + self.current_page_bytes < self.file_size
+                {
+                    let next_off = self.page_offset + self.current_page_bytes;
+                    if self.page_table.append(next_off, self.file_size) {
+                        self.cache_dirty = true;
+                    }
+                    stats.pages_read += 1;
+                    if stats.pages_read.is_multiple_of(10) {
+                        self.stats_dirty = true;
+                    }
+                    self.current_page += 1;
+                    self.page_offset = next_off;
+                    changed = true;
                 }
-                self.push_history(self.page_offset);
-                self.page_offset += self.current_page_bytes;
-                changed = true;
             }
-            ButtonEvent::DoublePress => {
-                if let Some(prev_offset) = self.page_history.pop() {
-                    self.page_offset = prev_offset;
-                    changed = true;
-                } else if self.page_offset > 0 {
-                    self.page_offset = self.step_back_without_history(fs);
-                    changed = true;
+            ButtonEvent::DoublePress if self.current_page > 0 => {
+                self.current_page -= 1;
+                if let Some(prev_off) = self.page_table.offset_at(self.current_page) {
+                    self.page_offset = prev_off;
+                } else {
+                    self.pending_target_page = Some(self.current_page);
                 }
+                changed = true;
             }
             ButtonEvent::TriplePress => {
                 self.flush_progress(fs);
@@ -616,12 +845,12 @@ impl Screen for ReaderScreen {
     }
 }
 
-fn render_page(
-    display: &mut HeltecDisplay,
+fn layout_page(
+    mut display: Option<&mut HeltecDisplay>,
     font: &ReaderFont,
     fg_color: BinaryColor,
     valid_str: &str,
-    settings: &crate::settings::DeviceSettings,
+    settings: &DeviceSettings,
     at_eof: bool,
 ) -> usize {
     let margin_x = match settings.margins {
@@ -693,14 +922,18 @@ fn render_page(
                     }
                 }
 
-                let drawn_w = font.draw_word(
-                    draw_str,
-                    Point::new(cursor_x, cursor_y),
-                    fg_color,
-                    bionic,
-                    display,
-                );
-                let advance = drawn_w.max(word_width);
+                let advance = if let Some(disp) = display.as_deref_mut() {
+                    font.draw_word(
+                        draw_str,
+                        Point::new(cursor_x, cursor_y),
+                        fg_color,
+                        bionic,
+                        disp,
+                    )
+                    .max(word_width)
+                } else {
+                    word_width
+                };
                 cursor_x += advance;
                 current_line_width += advance;
                 line_has_content = true;
@@ -754,13 +987,15 @@ fn render_page(
                             break;
                         }
                     }
-                    let _ = font.draw_word(
-                        current_str,
-                        Point::new(cursor_x, cursor_y),
-                        fg_color,
-                        bionic,
-                        display,
-                    );
+                    if let Some(disp) = display.as_deref_mut() {
+                        let _ = font.draw_word(
+                            current_str,
+                            Point::new(cursor_x, cursor_y),
+                            fg_color,
+                            bionic,
+                            disp,
+                        );
+                    }
                     page_has_content = true;
                     bytes_consumed = byte_idx;
                     cursor_x = margin_x;
@@ -801,13 +1036,15 @@ fn render_page(
             }
         }
         if fits {
-            let _ = font.draw_word(
-                draw_str,
-                Point::new(cursor_x, cursor_y),
-                fg_color,
-                bionic,
-                display,
-            );
+            if let Some(disp) = display {
+                let _ = font.draw_word(
+                    draw_str,
+                    Point::new(cursor_x, cursor_y),
+                    fg_color,
+                    bionic,
+                    disp,
+                );
+            }
             bytes_consumed += orig_word_bytes;
         }
     }

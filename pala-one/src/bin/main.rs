@@ -836,11 +836,12 @@ async fn main(_spawner: Spawner) -> ! {
 
         let now_us = rtc.current_time_us();
         if let ActiveScreen::Reader(ref mut reader) = current_screen {
-            if reader.needs_periodic_flush()
-                || (reader.has_dirty_progress()
-                    && now_us.saturating_sub(last_activity_us) >= 5_000_000)
+            if (reader.has_dirty_progress() || reader.has_dirty_cache())
+                && now_us.saturating_sub(last_activity_us) >= 5_000_000
             {
                 reader.flush_progress(&mut fs);
+            } else if reader.needs_periodic_flush() {
+                reader.flush_offset_only(&mut fs);
             }
             if reader.has_dirty_stats() {
                 global_stats.save(&fs);
