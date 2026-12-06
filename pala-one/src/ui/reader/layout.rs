@@ -13,6 +13,69 @@ use u8g2_fonts::{U8g2TextStyle, fonts};
 
 const PARA_INDENT_PX: i32 = 12;
 
+struct LineWord {
+    start: usize,
+    len: usize,
+    width: i32,
+    trailing_space: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_line_words(
+    display: &mut Option<&mut HeltecDisplay>,
+    font: &ReaderFont,
+    fg_color: BinaryColor,
+    bionic: bool,
+    line_buf: &[u8],
+    words: &mut Vec<LineWord>,
+    line_text: &mut Vec<u8>,
+    line_start_x: i32,
+    margin_x: i32,
+    max_width: i32,
+    space_width: i32,
+    cursor_y: i32,
+    justify_line: bool,
+) {
+    if words.is_empty() {
+        return;
+    }
+    if let Some(disp) = display.as_deref_mut() {
+        let count = words.len();
+        let gaps = words[..count.saturating_sub(1)]
+            .iter()
+            .filter(|w| w.trailing_space)
+            .count() as i32;
+        let words_width: i32 = words.iter().map(|w| w.width).sum();
+        let slack = max_width - (line_start_x - margin_x) - words_width - gaps * space_width;
+        let (extra_base, extra_rem) = if justify_line && gaps > 0 && slack > 0 && slack <= max_width / 3 {
+            (slack / gaps, slack % gaps)
+        } else {
+            (0, 0)
+        };
+
+        let mut x = line_start_x;
+        let mut gap_idx = 0;
+        for (idx, w) in words.iter().enumerate() {
+            let word_str = core::str::from_utf8(&line_buf[w.start..w.start + w.len]).unwrap_or("");
+            let adv = font
+                .draw_word(word_str, Point::new(x, cursor_y), fg_color, bionic, disp)
+                .max(w.width);
+            x += adv;
+            if idx + 1 < count && w.trailing_space {
+                let extra = if gap_idx < extra_rem {
+                    extra_base + 1
+                } else {
+                    extra_base
+                };
+                x += space_width + extra;
+                gap_idx += 1;
+            }
+        }
+    }
+    words.clear();
+    line_text.clear();
+}
+
 pub(super) fn show_status_notice(
     display: &mut HeltecDisplay,
     fg_color: BinaryColor,
@@ -413,6 +476,11 @@ pub(super) fn layout_page(
     let mut page_has_content = false;
     let mut at_para_start = initial_para_start;
 
+    let use_justify = settings.justify && display.is_some();
+    let mut line_words: Vec<LineWord> = Vec::new();
+    let mut line_text: Vec<u8> = Vec::new();
+    let mut line_start_x = margin_x;
+
     for (byte_idx, c) in valid_str.char_indices() {
         if cursor_y > bottom_limit {
             break;
@@ -449,7 +517,25 @@ pub(super) fn layout_page(
                 let word_width = font.measure_word(draw_str, bionic);
 
                 if current_line_width + word_width > max_width && line_has_content {
+                    if use_justify {
+                        flush_line_words(
+                            &mut display,
+                            font,
+                            fg_color,
+                            bionic,
+                            &line_text.clone(),
+                            &mut line_words,
+                            &mut line_text,
+                            line_start_x,
+                            margin_x,
+                            max_width,
+                            space_width,
+                            cursor_y,
+                            true,
+                        );
+                    }
                     cursor_x = margin_x;
+                    line_start_x = margin_x;
                     cursor_y += line_height;
                     current_line_width = 0;
                     line_has_content = false;
@@ -458,7 +544,17 @@ pub(super) fn layout_page(
                     }
                 }
 
-                let advance = if let Some(disp) = display.as_deref_mut() {
+                let advance = if use_justify {
+                    let start = line_text.len();
+                    line_text.extend_from_slice(draw_str.as_bytes());
+                    line_words.push(LineWord {
+                        start,
+                        len: draw_str.len(),
+                        width: word_width,
+                        trailing_space: false,
+                    });
+                    word_width
+                } else if let Some(disp) = display.as_deref_mut() {
                     font.draw_word(
                         draw_str,
                         Point::new(cursor_x, cursor_y),
@@ -483,23 +579,45 @@ pub(super) fn layout_page(
             word_width_approx = 0;
 
             if mapped_c == '\n' {
+                if use_justify {
+                    flush_line_words(
+                        &mut display,
+                        font,
+                        fg_color,
+                        bionic,
+                        &line_text.clone(),
+                        &mut line_words,
+                        &mut line_text,
+                        line_start_x,
+                        margin_x,
+                        max_width,
+                        space_width,
+                        cursor_y,
+                        false,
+                    );
+                }
                 let step = if !line_has_content && settings.half_para_gaps {
                     half_para_step
                 } else {
                     line_height
                 };
                 cursor_x = margin_x;
+                line_start_x = margin_x;
                 cursor_y += step;
                 current_line_width = 0;
                 line_has_content = false;
                 at_para_start = true;
             } else if is_whitespace && line_has_content {
+                if use_justify && let Some(last) = line_words.last_mut() {
+                    last.trailing_space = true;
+                }
                 cursor_x += space_width;
                 current_line_width += space_width;
             }
         } else {
             if settings.para_indent && at_para_start && !line_has_content && word_len_bytes == 0 {
                 cursor_x = margin_x + PARA_INDENT_PX;
+                line_start_x = margin_x + PARA_INDENT_PX;
                 current_line_width = PARA_INDENT_PX;
                 at_para_start = false;
             }
@@ -522,7 +640,25 @@ pub(super) fn layout_page(
                     || word_len_bytes + encoded.len() > word_buf.len()
                 {
                     if line_has_content && current_line_width + current_str_width > max_width {
+                        if use_justify {
+                            flush_line_words(
+                                &mut display,
+                                font,
+                                fg_color,
+                                bionic,
+                                &line_text.clone(),
+                                &mut line_words,
+                                &mut line_text,
+                                line_start_x,
+                                margin_x,
+                                max_width,
+                                space_width,
+                                cursor_y,
+                                true,
+                            );
+                        }
                         cursor_x = margin_x;
+                        line_start_x = margin_x;
                         cursor_y += line_height;
                         current_line_width = 0;
                         line_has_content = false;
@@ -530,7 +666,31 @@ pub(super) fn layout_page(
                             break;
                         }
                     }
-                    if let Some(disp) = display.as_deref_mut() {
+                    if use_justify {
+                        let start = line_text.len();
+                        line_text.extend_from_slice(current_str.as_bytes());
+                        line_words.push(LineWord {
+                            start,
+                            len: current_str.len(),
+                            width: current_str_width,
+                            trailing_space: false,
+                        });
+                        flush_line_words(
+                            &mut display,
+                            font,
+                            fg_color,
+                            bionic,
+                            &line_text.clone(),
+                            &mut line_words,
+                            &mut line_text,
+                            line_start_x,
+                            margin_x,
+                            max_width,
+                            space_width,
+                            cursor_y,
+                            false,
+                        );
+                    } else if let Some(disp) = display.as_deref_mut() {
                         let _ = font.draw_word(
                             current_str,
                             Point::new(cursor_x, cursor_y),
@@ -542,6 +702,7 @@ pub(super) fn layout_page(
                     page_has_content = true;
                     bytes_consumed = byte_idx;
                     cursor_x = margin_x;
+                    line_start_x = margin_x;
                     cursor_y += line_height;
                     current_line_width = 0;
                     line_has_content = false;
@@ -571,15 +732,42 @@ pub(super) fn layout_page(
         let word_width = font.measure_word(draw_str, bionic);
         let mut fits = true;
         if current_line_width + word_width > max_width && line_has_content {
+            if use_justify {
+                flush_line_words(
+                    &mut display,
+                    font,
+                    fg_color,
+                    bionic,
+                    &line_text.clone(),
+                    &mut line_words,
+                    &mut line_text,
+                    line_start_x,
+                    margin_x,
+                    max_width,
+                    space_width,
+                    cursor_y,
+                    true,
+                );
+            }
             cursor_y += line_height;
             if cursor_y > bottom_limit {
                 fits = false;
             } else {
                 cursor_x = margin_x;
+                line_start_x = margin_x;
             }
         }
         if fits {
-            if let Some(disp) = display {
+            if use_justify {
+                let start = line_text.len();
+                line_text.extend_from_slice(draw_str.as_bytes());
+                line_words.push(LineWord {
+                    start,
+                    len: draw_str.len(),
+                    width: word_width,
+                    trailing_space: false,
+                });
+            } else if let Some(disp) = display.as_deref_mut() {
                 let _ = font.draw_word(
                     draw_str,
                     Point::new(cursor_x, cursor_y),
@@ -590,6 +778,24 @@ pub(super) fn layout_page(
             }
             bytes_consumed += orig_word_bytes;
         }
+    }
+
+    if use_justify && !line_words.is_empty() && cursor_y <= bottom_limit {
+        flush_line_words(
+            &mut display,
+            font,
+            fg_color,
+            bionic,
+            &line_text.clone(),
+            &mut line_words,
+            &mut line_text,
+            line_start_x,
+            margin_x,
+            max_width,
+            space_width,
+            cursor_y,
+            false,
+        );
     }
 
     // Consume trailing whitespace at EOF so books ending in blank lines don't show a blank final page

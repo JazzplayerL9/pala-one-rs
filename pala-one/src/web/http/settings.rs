@@ -7,7 +7,7 @@ use pala_core::http_util::{parse_query_bool, parse_query_u8};
 
 pub(super) fn format_settings_json(s: &DeviceSettings) -> String {
     format!(
-        "{{\"font_family\":{},\"font_size\":{},\"line_spacing\":{},\"margins\":{},\"status_bar_mode\":{},\"sleep_timeout\":{},\"full_refresh_every\":{},\"half_para_gaps\":{},\"bionic_reading\":{},\"dark_mode\":{},\"rotate_180\":{},\"keep_page_on_sleep\":{},\"para_indent\":{}}}",
+        "{{\"font_family\":{},\"font_size\":{},\"line_spacing\":{},\"margins\":{},\"status_bar_mode\":{},\"sleep_timeout\":{},\"full_refresh_every\":{},\"half_para_gaps\":{},\"bionic_reading\":{},\"dark_mode\":{},\"rotate_180\":{},\"keep_page_on_sleep\":{},\"para_indent\":{},\"justify\":{}}}",
         s.font_family,
         s.font_size,
         s.line_spacing,
@@ -20,7 +20,8 @@ pub(super) fn format_settings_json(s: &DeviceSettings) -> String {
         s.dark_mode,
         s.rotate_180,
         s.keep_page_on_sleep,
-        s.para_indent
+        s.para_indent,
+        s.justify
     )
 }
 
@@ -61,6 +62,7 @@ pub(super) fn apply_settings_query(req: &str, settings: &mut DeviceSettings) -> 
         ("rt", &mut settings.rotate_180),
         ("kp", &mut settings.keep_page_on_sleep),
         ("pi", &mut settings.para_indent),
+        ("jt", &mut settings.justify),
     ] {
         if let Some(v) = parse_query_bool(req, key) {
             *field = v;

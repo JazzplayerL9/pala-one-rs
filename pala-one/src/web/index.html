@@ -407,6 +407,7 @@
                 <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgRotate" type="checkbox"> Rotate 180&deg;</label>
                 <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgKeepPage" type="checkbox"> Keep Page on Sleep</label>
                 <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgParaIndent" type="checkbox"> Paragraph Indent</label>
+                <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgJustify" type="checkbox"> Justify Text</label>
             </div>
             <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
                 <button id="cfgSaveBtn" type="button" onclick="saveSettings()"
@@ -805,15 +806,92 @@
             return out.join('/');
         }
 
-        function htmlToChapterData(html, fallbackTitle) {
+        function resolvePathAndFrag(baseDir, rawHref) {
+            const hashIdx = rawHref.indexOf('#');
+            const pathPart = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+            let frag = '';
+            if (hashIdx >= 0) {
+                try { frag = decodeURIComponent(rawHref.slice(hashIdx + 1)); } catch (_) { frag = rawHref.slice(hashIdx + 1); }
+            }
+            return { path: resolvePath(baseDir, pathPart), frag };
+        }
+
+        function cleanChapterTitle(raw, fallbackTitle) {
+            const cleaned = (raw || '').replace(/\s+/g, ' ').trim();
+            return (cleaned || fallbackTitle).replace(/[\t\r\n]+/g, ' ').slice(0, 72);
+        }
+
+        async function parseEpubToc(zip, opfDoc, manifest, baseDir) {
+            const tocItems = [];
+            let navItem = null;
+            for (const item of manifest.values()) {
+                if (/\bnav\b/.test(item.props || '')) { navItem = item; break; }
+            }
+            if (navItem) {
+                const navPath = resolvePath(baseDir, navItem.href);
+                const navDir = navPath.includes('/') ? navPath.slice(0, navPath.lastIndexOf('/')) : '';
+                const navHtml = await zip.readText(navPath);
+                if (navHtml) {
+                    const navDoc = new DOMParser().parseFromString(navHtml, 'text/html');
+                    const navEl = navDoc.querySelector('nav[epub\\:type~="toc"], nav[role="doc-toc"]') || navDoc.querySelector('nav');
+                    if (navEl) {
+                        navEl.querySelectorAll('a[href]').forEach(a => {
+                            const href = a.getAttribute('href');
+                            const title = cleanChapterTitle(a.textContent, '');
+                            if (href && title) {
+                                const res = resolvePathAndFrag(navDir, href);
+                                tocItems.push({ path: res.path, frag: res.frag, title });
+                            }
+                        });
+                    }
+                }
+            }
+            if (tocItems.length >= 2) return tocItems;
+
+            const spineEl = opfDoc.getElementsByTagNameNS('*', 'spine')[0];
+            const spineTocId = spineEl ? spineEl.getAttribute('toc') : null;
+            let ncxItem = spineTocId ? manifest.get(spineTocId) : null;
+            if (!ncxItem) {
+                for (const item of manifest.values()) {
+                    if ((item.mediaType || '').toLowerCase() === 'application/x-dtbncx+xml') { ncxItem = item; break; }
+                }
+            }
+            if (ncxItem) {
+                const ncxPath = resolvePath(baseDir, ncxItem.href);
+                const ncxDir = ncxPath.includes('/') ? ncxPath.slice(0, ncxPath.lastIndexOf('/')) : '';
+                const ncxXml = await zip.readText(ncxPath);
+                if (ncxXml) {
+                    const ncxDoc = new DOMParser().parseFromString(ncxXml, 'application/xml');
+                    Array.from(ncxDoc.getElementsByTagNameNS('*', 'navPoint')).forEach(pt => {
+                        let label = '';
+                        const navLbl = pt.getElementsByTagNameNS('*', 'navLabel')[0];
+                        if (navLbl) {
+                            const txtEl = navLbl.getElementsByTagNameNS('*', 'text')[0];
+                            if (txtEl) label = txtEl.textContent || '';
+                        }
+                        const contentEl = pt.getElementsByTagNameNS('*', 'content')[0];
+                        const src = contentEl ? contentEl.getAttribute('src') : null;
+                        const title = cleanChapterTitle(label, '');
+                        if (src && title) {
+                            const res = resolvePathAndFrag(ncxDir, src);
+                            tocItems.push({ path: res.path, frag: res.frag, title });
+                        }
+                    });
+                }
+            }
+            return tocItems;
+        }
+
+        function htmlToChapterData(html, fallbackTitle, wantedIds) {
             const doc = new DOMParser().parseFromString(html, 'text/html');
             const headingEl = doc.querySelector('h1, h2, h3, title');
             const heading = headingEl ? headingEl.textContent.replace(/\s+/g, ' ').trim() : '';
-            const title = (heading || fallbackTitle).replace(/[\t\r\n]+/g, ' ').slice(0, 72);
+            const title = cleanChapterTitle(heading, fallbackTitle);
             doc.querySelectorAll('script, style').forEach(el => el.remove());
             const body = doc.body || doc.documentElement;
-            if (!body) return { title, text: '' };
+            if (!body) return { title, text: '', idOffsets: new Map() };
             const blocks = [];
+            const rawMarks = [];
             const walk = (node) => {
                 if (node.nodeType === 3) {
                     const t = node.textContent.replace(/\s+/g, ' ');
@@ -821,6 +899,9 @@
                     return;
                 }
                 if (node.nodeType !== 1) return;
+                if (wantedIds && wantedIds.size > 0 && node.id && wantedIds.has(node.id)) {
+                    rawMarks.push({ id: node.id, blockIdx: blocks.length });
+                }
                 const tag = node.tagName.toLowerCase();
                 if (tag === 'br') { blocks.push('\n'); return; }
                 const isBlock = /^(p|div|h[1-6]|li|blockquote|section|article|tr|hr)$/.test(tag);
@@ -829,8 +910,20 @@
                 if (isBlock) blocks.push('\n\n');
             };
             walk(body);
-            const text = blocks.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-            return { title, text };
+            const rawNorm = blocks.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+            const text = rawNorm.trim();
+            const leadTrim = rawNorm.length - rawNorm.trimStart().length;
+            const idOffsets = new Map();
+            if (rawMarks.length > 0 && text.length > 0) {
+                const enc = new TextEncoder();
+                for (const m of rawMarks) {
+                    if (idOffsets.has(m.id)) continue;
+                    const pre = blocks.slice(0, m.blockIdx).join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+                    const chPos = Math.max(0, Math.min(text.length, pre.length - leadTrim));
+                    idOffsets.set(m.id, enc.encode(text.slice(0, chPos)).length);
+                }
+            }
+            return { title, text, idOffsets };
         }
 
         async function convertEpubToTxt(file) {
@@ -854,7 +947,13 @@
             Array.from(opfDoc.getElementsByTagNameNS('*', 'item')).forEach(item => {
                 const id = item.getAttribute('id');
                 const href = item.getAttribute('href');
-                if (id && href) manifest.set(id, href);
+                if (id && href) {
+                    manifest.set(id, {
+                        href,
+                        props: item.getAttribute('properties') || '',
+                        mediaType: item.getAttribute('media-type') || ''
+                    });
+                }
             });
             const spineIds = [];
             Array.from(opfDoc.getElementsByTagNameNS('*', 'itemref')).forEach(ref => {
@@ -862,23 +961,51 @@
                 if (idref) spineIds.push(idref);
             });
             const baseDir = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/')) : '';
+            const rawToc = await parseEpubToc(zip, opfDoc, manifest, baseDir);
+            const wantedByPath = new Map();
+            for (const entry of rawToc) {
+                if (!entry.frag) continue;
+                if (!wantedByPath.has(entry.path)) wantedByPath.set(entry.path, new Set());
+                wantedByPath.get(entry.path).add(entry.frag);
+            }
+
             const enc = new TextEncoder();
             const chapters = [];
-            const tocLines = [];
+            const fallbackToc = [];
+            const spineInfo = new Map();
             let byteOff = 0;
             for (let i = 0; i < spineIds.length; i++) {
-                const href = manifest.get(spineIds[i]);
-                if (!href) continue;
-                const xhtml = await zip.readText(resolvePath(baseDir, href));
+                const item = manifest.get(spineIds[i]);
+                if (!item) continue;
+                const fullPath = resolvePath(baseDir, item.href);
+                const xhtml = await zip.readText(fullPath);
                 if (!xhtml) continue;
-                const { title, text } = htmlToChapterData(xhtml, `Section ${chapters.length + 1}`);
+                const wantedIds = wantedByPath.get(fullPath) || null;
+                const { title, text, idOffsets } = htmlToChapterData(xhtml, `Section ${chapters.length + 1}`, wantedIds);
                 if (!text) continue;
                 if (chapters.length > 0) byteOff += 2; // '\n\n' separator
-                if (tocLines.length < 256) tocLines.push(`${byteOff}\t${title}`);
+                spineInfo.set(fullPath, { baseOffset: byteOff, idOffsets });
+                if (fallbackToc.length < 256) fallbackToc.push(`${byteOff}\t${title}`);
                 chapters.push(text);
                 byteOff += enc.encode(text).length;
             }
             if (chapters.length === 0) throw new Error('No readable text found');
+
+            const resolvedToc = [];
+            const seenOffsets = new Set();
+            for (const entry of rawToc) {
+                if (resolvedToc.length >= 256) break;
+                const info = spineInfo.get(entry.path);
+                if (!info) continue;
+                let off = info.baseOffset;
+                if (entry.frag && info.idOffsets.has(entry.frag)) {
+                    off += info.idOffsets.get(entry.frag);
+                }
+                if (seenOffsets.has(off)) continue;
+                seenOffsets.add(off);
+                resolvedToc.push(`${off}\t${entry.title}`);
+            }
+            const tocLines = resolvedToc.length >= 2 ? resolvedToc : fallbackToc;
             const baseName = truncateUtf8Bytes(file.name.replace(/\.epub$/i, ''), 58);
             return {
                 file: new File([chapters.join('\n\n')], baseName + '.txt', { type: 'text/plain' }),
@@ -1594,6 +1721,7 @@
                 document.getElementById('cfgRotate').checked = Boolean(s.rotate_180);
                 document.getElementById('cfgKeepPage').checked = Boolean(s.keep_page_on_sleep);
                 document.getElementById('cfgParaIndent').checked = Boolean(s.para_indent);
+                document.getElementById('cfgJustify').checked = Boolean(s.justify);
                 initialLayoutKey = getLayoutKey(s);
             } catch (_) {
                 status.textContent = 'Could not load current settings.';
@@ -1616,7 +1744,8 @@
                 dark_mode: document.getElementById('cfgDark').checked,
                 rotate_180: document.getElementById('cfgRotate').checked,
                 keep_page_on_sleep: document.getElementById('cfgKeepPage').checked,
-                para_indent: document.getElementById('cfgParaIndent').checked
+                para_indent: document.getElementById('cfgParaIndent').checked,
+                justify: document.getElementById('cfgJustify').checked
             };
             const q = new URLSearchParams({
                 ff: String(payload.font_family),
@@ -1631,7 +1760,8 @@
                 dm: payload.dark_mode ? '1' : '0',
                 rt: payload.rotate_180 ? '1' : '0',
                 kp: payload.keep_page_on_sleep ? '1' : '0',
-                pi: payload.para_indent ? '1' : '0'
+                pi: payload.para_indent ? '1' : '0',
+                jt: payload.justify ? '1' : '0'
             });
             btn.disabled = true;
             status.textContent = 'Saving settings...';

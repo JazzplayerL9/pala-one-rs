@@ -15,6 +15,7 @@ pub struct DeviceSettings {
     pub keep_page_on_sleep: bool, // true=Keep current reading page instead of screensaver
     pub full_refresh_every: u8,   // 0=Off, 10, 20, 50 fast refreshes between full refreshes
     pub para_indent: bool,        // true=12px first-line paragraph indent
+    pub justify: bool,            // true=Full-justify wrapped prose lines
 }
 
 impl Default for DeviceSettings {
@@ -34,12 +35,13 @@ impl Default for DeviceSettings {
             keep_page_on_sleep: false,
             full_refresh_every: 20,
             para_indent: false,
+            justify: false,
         }
     }
 }
 
 impl DeviceSettings {
-    pub const SERIALIZED_LEN: usize = 14;
+    pub const SERIALIZED_LEN: usize = 15;
 
     #[must_use]
     pub fn from_bytes(buf: &[u8]) -> Self {
@@ -82,6 +84,9 @@ impl DeviceSettings {
             if buf.len() >= 14 {
                 settings.para_indent = buf[13] != 0;
             }
+            if buf.len() >= 15 {
+                settings.justify = buf[14] != 0;
+            }
         }
         settings
     }
@@ -103,6 +108,7 @@ impl DeviceSettings {
             u8::from(self.keep_page_on_sleep),
             self.full_refresh_every,
             u8::from(self.para_indent),
+            u8::from(self.justify),
         ]
     }
 }
@@ -129,6 +135,7 @@ mod tests {
         assert!(!parsed.keep_page_on_sleep);
         assert_eq!(parsed.full_refresh_every, 20);
         assert!(!parsed.para_indent);
+        assert!(!parsed.justify);
 
         let full = DeviceSettings {
             rotate_180: true,
@@ -140,6 +147,7 @@ mod tests {
             keep_page_on_sleep: true,
             full_refresh_every: 50,
             para_indent: true,
+            justify: true,
             ..parsed
         };
         assert_eq!(DeviceSettings::from_bytes(&full.to_bytes()), full);
