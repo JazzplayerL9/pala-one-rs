@@ -200,9 +200,34 @@ fn enter_deep_sleep(
         stats.save(fs);
     }
 
+    let release_delay = esp_hal::delay::Delay::new();
+    while board.button.is_low() {
+        release_delay.delay_millis(10);
+    }
+
     board.button.unlisten();
     board.button.clear_interrupt();
     board.prepare_for_sleep();
+
+    // Ensure no stale light-sleep timer or reject masks survive into deep sleep.
+    let rtc_cntl = esp_hal::peripherals::LPWR::regs();
+    unsafe {
+        rtc_cntl
+            .slp_timer1()
+            .modify(|_, w| w.main_timer_alarm_en().clear_bit());
+        rtc_cntl.slp_reject_conf().modify(|_, w| {
+            w.deep_slp_reject_en()
+                .clear_bit()
+                .light_slp_reject_en()
+                .clear_bit()
+                .sleep_reject_ena()
+                .bits(0)
+        });
+        rtc_cntl.int_clr().write(|w| w.bits(u32::MAX));
+        rtc_cntl
+            .state0()
+            .modify(|_, w| w.slp_wakeup().clear_bit().slp_reject().clear_bit());
+    }
 
     // Route GPIO0 to RTC domain and hold internal RTC pull-up so it won't float in deep sleep
     let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
@@ -215,7 +240,12 @@ fn enter_deep_sleep(
         esp_hal::rtc_cntl::sleep::WakeupLevel::Low,
     );
 
-    rtc.sleep_deep(&[&wakeup]);
+    let mut sleep_cfg = esp_hal::rtc_cntl::sleep::RtcSleepConfig::deep();
+    sleep_cfg.set_deep_slp_reject(false);
+    rtc.sleep(&sleep_cfg, &[&wakeup]);
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 #[allow(clippy::large_stack_frames, clippy::too_many_arguments)]
@@ -235,17 +265,17 @@ async fn prepare_and_sleep(
     if let ActiveScreen::Reader(ref reader) = *current_screen {
         pala_one::settings::save_wake_book(fs, reader.filename());
     }
-    if lock_device {
+    let keep_page = matches!(
+        current_screen,
+        ActiveScreen::Reader(r) if global_settings.keep_page_on_sleep && !r.is_overlay_open()
+    );
+    if lock_device || !keep_page {
         global_settings.is_locked = true;
         pala_one::settings::save_settings(global_settings, fs);
     }
     if let Some(wm) = web_manager.take() {
         wm.shutdown(fs).await;
     }
-    let keep_page = matches!(
-        current_screen,
-        ActiveScreen::Reader(r) if global_settings.keep_page_on_sleep && !r.is_overlay_open()
-    );
     let keep_arg = if keep_page {
         Some((current_screen, &*global_settings, last_battery))
     } else {
@@ -579,8 +609,13 @@ async fn main(_spawner: Spawner) -> ! {
             );
         }
         button_state.discard_wake_press(board.button.is_low());
+    } else if woke_from_deep_sleep && !global_settings.keep_page_on_sleep {
+        // Waking from a screensaver: discard the wake press and any boot-time bounce
+        // so the reader always resumes cleanly on the exact saved page.
+        button_state.discard_wake_press(board.button.is_low());
     } else if wake_held_early {
-        // Suppress only the wake press release without clearing any post-wake taps captured during init.
+        // Keep-Page wake (or cold boot while held): suppress only the initial wake release
+        // while keeping intentional post-wake taps captured during init.
         button_state.discard_wake_release_keep_queue(true);
     }
 

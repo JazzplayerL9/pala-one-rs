@@ -366,7 +366,7 @@ pub fn enter_light_sleep(
         unsafe {
             rtc_cntl.slp_reject_conf().modify(|_, w| {
                 w.deep_slp_reject_en()
-                    .set_bit()
+                    .clear_bit()
                     .light_slp_reject_en()
                     .set_bit()
                     .sleep_reject_ena()
@@ -395,6 +395,14 @@ pub fn enter_light_sleep(
                 rtc_cntl
                     .slp_timer1()
                     .modify(|_, w| w.main_timer_alarm_en().clear_bit());
+                rtc_cntl.slp_reject_conf().modify(|_, w| {
+                    w.deep_slp_reject_en()
+                        .clear_bit()
+                        .light_slp_reject_en()
+                        .clear_bit()
+                        .sleep_reject_ena()
+                        .bits(0)
+                });
                 rtc_cntl
                     .ext_wakeup1()
                     .modify(|_, w| w.ext_wakeup1_status_clr().set_bit());
@@ -419,6 +427,14 @@ pub fn enter_light_sleep(
             rtc_cntl
                 .slp_timer1()
                 .modify(|_, w| w.main_timer_alarm_en().clear_bit());
+            rtc_cntl.slp_reject_conf().modify(|_, w| {
+                w.deep_slp_reject_en()
+                    .clear_bit()
+                    .light_slp_reject_en()
+                    .clear_bit()
+                    .sleep_reject_ena()
+                    .bits(0)
+            });
             rtc_cntl.int_clr().write(|w| {
                 w.main_timer()
                     .clear_bit_by_one()
