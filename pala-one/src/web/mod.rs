@@ -230,7 +230,10 @@ fn init_wifi_radio(
     wifi: esp_hal::peripherals::WIFI<'_>,
     initial_config: WifiConfig,
 ) -> Result<(WifiController<'_>, esp_radio::wifi::Interfaces<'_>), WifiError> {
-    // Ensure the Wi-Fi power domain has settled out of force-PD before radio init.
+    // Ensure the Wi-Fi power domain is un-isolated and powered up before radio init.
+    esp_hal::peripherals::LPWR::regs()
+        .dig_iso()
+        .modify(|_, w| w.wifi_force_iso().clear_bit());
     esp_hal::peripherals::LPWR::regs()
         .dig_pwc()
         .modify(|_, w| w.wifi_force_pd().clear_bit());
@@ -275,6 +278,14 @@ async fn shutdown_wifi_radio(
     drop(controller);
     // Yield to esp-rtos so delete_marked_tasks() reclaims deleted Wi-Fi task stacks/TCBs.
     embassy_time::Timer::after(embassy_time::Duration::from_millis(50)).await;
+    // Re-isolate and force power-down the Wi-Fi domain once the radio task is torn down.
+    let rtc_cntl = esp_hal::peripherals::LPWR::regs();
+    rtc_cntl
+        .dig_iso()
+        .modify(|_, w| w.wifi_force_iso().set_bit());
+    rtc_cntl
+        .dig_pwc()
+        .modify(|_, w| w.wifi_force_pd().set_bit());
 }
 
 async fn scan_controller_networks(

@@ -97,6 +97,17 @@ pub fn re_enable_button_interrupt(button: &mut esp_hal::gpio::Input<'_>) {
     button.listen(esp_hal::gpio::Event::AnyEdge);
 }
 
+/// Enqueue the button press (or fast tap) that woke the CPU out of hardware light sleep.
+pub fn notify_light_sleep_button_wake(button_still_low: bool) {
+    let now_ms = Instant::now().duration_since_epoch().as_millis();
+    if button_still_low {
+        push_isr_edge(true, now_ms);
+    } else {
+        push_isr_edge(true, now_ms.saturating_sub(20));
+        push_isr_edge(false, now_ms);
+    }
+}
+
 /// Discard all buffered ISR edges and reset the overflow drop counter.
 fn clear_edge_queue() {
     critical_section::with(|cs| {
@@ -109,7 +120,7 @@ fn clear_edge_queue() {
 
 /// Returns `true` when at least one unconsumed edge is sitting in the ISR queue.
 #[must_use]
-fn has_queued_edges() -> bool {
+pub(crate) fn has_queued_edges() -> bool {
     critical_section::with(|cs| {
         let q = EDGE_QUEUE.borrow_ref(cs);
         q.head != q.tail

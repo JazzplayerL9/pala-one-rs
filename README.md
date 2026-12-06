@@ -36,8 +36,8 @@ The original C++ [`pala-one-firmware`](https://github.com/PaulLagier/pala-one-fi
   - Local **mDNS** (`http://pala-one.local/` + `_http._tcp.local` DNS-SD), captive-portal DNS + DHCP in `Pala-One` AP mode (`192.168.71.1`), button-cancellable Station connection, automatic 5-minute upload inactivity sleep timeout, plus global Improv Wi-Fi Serial provisioning over USB from any unlocked screen (with network scanning and verified-before-save credentials).
 - **Battery & Power Management**:
   - Calibrated ESP32-S3 ADC (`AdcCalCurve`) with post-Wi-Fi `ADC2` register restoration + bounded timeout, 11-sample trimmed-mean filtering, 60 s status-bar read cache, 20-point LiPo OCV gauge, EMA smoothing, and charging bolt / low-battery `!` indicators.
-  - Dynamic ESP32-S3 CPU scaling (`80 MHz` reading/idle and e-ink busy waits; `240 MHz` RAII bursts for page layout, `.pbt` prefetch, and active Wi-Fi/Upload).
-  - Active idle via `esp-rtos` `WAITI` timers (`15 ms` idle / `5 ms` active gesture), immediate Deep Sleep on Lock (`LongPress` > 850 ms) with a compact padlock badge, hold-to-unlock accidental-wake guard (~750–850 ms), single-shot `/.wake_book` resume, and zero-flash warm wake when **Keep Page on Sleep** is enabled.
+  - Dynamic ESP32-S3 CPU scaling (`80 MHz` active reading/idle, `240 MHz` RAII bursts for page layout, `.pbt` prefetch, and active Wi-Fi/Upload) and Wi-Fi power-domain isolation (`wifi_force_pd`) when idle.
+  - True ESP32-S3 **hardware Light Sleep** between page turns (`IRAM` `XTAL`/BBPLL-gating sequence waking on `GPIO0`, `RTC` timer, or `UART0` USB serial), immediate Deep Sleep on Lock (`LongPress` > 850 ms) with a compact padlock badge, hold-to-unlock accidental-wake guard (~750–850 ms), single-shot `/.wake_book` resume, and zero-flash warm wake when **Keep Page on Sleep** is enabled.
 - **Safe Storage Recovery**: If LittleFS fails to mount, boots into a two-step recovery menu (**Try Again** vs. confirmed **Erase Storage**) instead of silently formatting.
 
 ---
