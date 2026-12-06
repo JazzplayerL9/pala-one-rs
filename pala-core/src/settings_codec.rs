@@ -14,6 +14,7 @@ pub struct DeviceSettings {
     pub font_family: u8,       // 0=Helvetica, 1=OpenDyslexic
     pub keep_page_on_sleep: bool, // true=Keep current reading page instead of screensaver
     pub full_refresh_every: u8,   // 0=Off, 10, 20, 50 fast refreshes between full refreshes
+    pub para_indent: bool,        // true=12px first-line paragraph indent
 }
 
 impl Default for DeviceSettings {
@@ -32,12 +33,13 @@ impl Default for DeviceSettings {
             font_family: 0,
             keep_page_on_sleep: false,
             full_refresh_every: 20,
+            para_indent: false,
         }
     }
 }
 
 impl DeviceSettings {
-    pub const SERIALIZED_LEN: usize = 13;
+    pub const SERIALIZED_LEN: usize = 14;
 
     #[must_use]
     pub fn from_bytes(buf: &[u8]) -> Self {
@@ -77,6 +79,9 @@ impl DeviceSettings {
                     _ => 20,
                 };
             }
+            if buf.len() >= 14 {
+                settings.para_indent = buf[13] != 0;
+            }
         }
         settings
     }
@@ -97,6 +102,7 @@ impl DeviceSettings {
             self.font_family.min(1),
             u8::from(self.keep_page_on_sleep),
             self.full_refresh_every,
+            u8::from(self.para_indent),
         ]
     }
 }
@@ -122,6 +128,7 @@ mod tests {
         assert_eq!(parsed.font_family, 0);
         assert!(!parsed.keep_page_on_sleep);
         assert_eq!(parsed.full_refresh_every, 20);
+        assert!(!parsed.para_indent);
 
         let full = DeviceSettings {
             rotate_180: true,
@@ -132,6 +139,7 @@ mod tests {
             font_family: 1,
             keep_page_on_sleep: true,
             full_refresh_every: 50,
+            para_indent: true,
             ..parsed
         };
         assert_eq!(DeviceSettings::from_bytes(&full.to_bytes()), full);

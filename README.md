@@ -21,18 +21,18 @@ The original C++ [`pala-one-firmware`](https://github.com/PaulLagier/pala-one-fi
 
 - **Minimalist, Fast Reading**:
   - Smart punctuation normalization, word/hyphen wrapping, deterministic layout-stamped per-book page offset cache (`/.<book>.pc`, `PC01` + CRC-32) with exact 1-based page numbers, exact backward paging, full refreshes around Reader overlays/exit, and deferred post-redraw progress saves (`.p` every 5 page turns; `.pc` on 5 s idle, menu, exit, or sleep).
-  - **Quick Resume & Sorted Library**: `"Continue: <book>"` shortcut at the top of the home menu and alphabetically sorted book list showing per-book `%` progress.
+  - **Quick Resume & Sorted Library**: `"Continue: <book>"` shortcut at the top of the home menu and alphabetically sorted book list showing per-book `%` progress (marking the active book with `* `).
   - **Buffered Book Streams & Fast Display**: Two-slot LRU `BookStream` chunk cache (2 KiB `.txt` / 4 KiB `.pbt` with CRC-32 verification and idle next-page prefetch), direct `NorFlash` writes, 10 MHz SPI e-ink transfers, and no-op refresh suppression (`ButtonAction`).
 - **Typography & Display Settings**:
-  - 2 font families (**Helvetica** & **OpenDyslexic**), 4 font sizes (`8pt`–`14pt`), adjustable line spacing (`+0px` to `+3px`), **Half Paragraph Gaps**, **Bionic Reading**, 3 margin presets (`Narrow`, `Normal`, `Wide`), Dark Mode, 180° screen rotation, Full / Minimal / Hidden status bar modes, configurable **Auto Full-Refresh** (`10`/`20`/`50` pages or `Off`), Sleep Timer (`1`/`2`/`5`/`15`/`30` min or `Never`), and **Sleep View** (`Screensaver` vs. `Keep Page`).
-- **Bookmarks, Statistics & About**:
-  - Triple-press in a book to add/remove bookmarks, jump to saved bookmarks, skip **Jump ±10%**, or return to your book list.
-  - Persisted **Statistics** screen (lifetime pages read & total button presses) and **About** screen (firmware version + gesture cheat sheet).
+  - 2 font families (**Helvetica** & **OpenDyslexic**), 4 font sizes (`8pt`–`14pt`), adjustable line spacing (`+0px` to `+3px`), **Half Paragraph Gaps**, **Paragraph Indent**, **Bionic Reading**, 3 margin presets (`Narrow`, `Normal`, `Wide`), Dark Mode, 180° screen rotation, Full / Minimal / Hidden status bar modes, configurable **Auto Full-Refresh** (`10`/`20`/`50` pages or `Off`), Sleep Timer (`1`/`2`/`5`/`15`/`30` min or `Never`), and **Sleep View** (`Screensaver` vs. `Keep Page`).
+- **Bookmarks, Chapters, Statistics & About**:
+  - Triple-press in a book to add/remove bookmarks, jump to saved bookmarks or **Chapters** (`/.<book>.toc`), skip **Jump ±10%**, trigger full **Index Book** pagination, or return to your book list.
+  - Persisted **Statistics** screen (lifetime pages read, total button presses, sessions, library book count & free flash) and **About** screen (firmware version + gesture cheat sheet).
 - **Web Portal (AP & Station)**:
-  - Drag-and-drop `.txt`, `.pbt`, or `.epub` books (**`.epub` files are converted offline in the browser**, with optional one-click **`.pbt` compression** before upload).
-  - **In-Book Search, Jump, Rename & Export**: Stream any `.txt` or `.pbt` book in the browser, search for a phrase or chapter heading, jump directly to a **1-based page number** (`page=N`, resolving via the `PC01` cache) or percentage (`pct=P`), **Reset** reading progress, **Rename** books (migrating sidecars and `.last_book`/`.wake_book`), download books (`Save`), or export bookmarks (`BM`).
+  - Drag-and-drop **batch multi-file upload** for `.txt`, `.pbt`, or `.epub` books (**`.epub` files are converted offline in the browser with automatic chapter `.toc` extraction**, `.txt` auto-detects chapter headings, and optional one-click **`.pbt` compression**).
+  - **In-Book Search, Jump, Bookmarks, Chapters, Rename & Export**: Stream any `.txt` or `.pbt` book in the browser, search for a phrase or chapter heading, jump directly to a **1-based page number** (`page=N`), percentage (`pct=P`), or extracted **Chapter**, manage bookmarks interactively (`BM` modal: add, jump, delete, export), pre-**Index** books, **Clear Page Caches**, **Reset** reading progress, **Rename** books, or download books (`Save`).
   - **Lock Screen / Screensaver Utility**: Convert any PNG/JPG/WebP (or 3904-byte `sleep.bin`) into a 250×122 1-bit lock screen with Floyd-Steinberg dithering and live preview.
-  - Configure home Wi-Fi credentials (including live **2.4 GHz Wi-Fi Scan** via `/wifi/scan`), edit all 12 **Reader Settings** in the browser (`GET/POST /settings`), view live device version & reading stats (`GET /info`), live free LittleFS space, and cached per-book page/percent progress (`p.cur/total`), and guard against accidental overwrites or concurrent deletes/renames/progress updates during active uploads (`HTTP 409`).
+  - Configure home Wi-Fi credentials (including live **2.4 GHz Wi-Fi Scan** via `/wifi/scan` and one-click **Forget Wi-Fi** via `/wifi/clear`), edit all 13 **Reader Settings** in the browser (`GET/POST /settings`), view live battery %, device version & reading stats (`GET /info`), live free LittleFS space, and cached per-book page/percent progress (`p.cur/total`), with `HTTP 409` concurrency guards.
   - Local **mDNS** (`http://pala-one.local/` + `_http._tcp.local` DNS-SD), captive-portal DNS + DHCP in `Pala-One` AP mode (`192.168.71.1`), button-cancellable Station connection, automatic 5-minute upload inactivity sleep timeout, plus global Improv Wi-Fi Serial provisioning over USB from any unlocked screen (with network scanning and verified-before-save credentials).
 - **Battery & Power Management**:
   - Calibrated ESP32-S3 ADC (`AdcCalCurve`) with post-Wi-Fi `ADC2` register restoration + bounded timeout, 11-sample trimmed-mean filtering, 60 s status-bar read cache, 20-point LiPo OCV gauge, EMA smoothing, and charging bolt / low-battery `!` indicators.
@@ -57,7 +57,7 @@ Single-button gestures captured by the `GPIO0` `AnyEdge` ISR ring buffer (`64` s
 ## Workspace Layout
 
 - [`pala-one`](pala-one/README.md) — Main ESP32-S3 firmware binary (`esp-rtos` / Embassy async loop, dynamic `80/240 MHz` CPU scaling, UI, `BookStream`, LittleFS2, Wi-Fi/HTTP/mDNS/DNS/DHCP/Improv).
-- [`pala-core`](pala-core/Cargo.toml) — Hardware-independent (`no_std`) codecs (`DeviceSettings`, `PBT1` + CRC-32, `PC01` page cache), timestamped button classifier, mDNS/DNS-SD responder, Improv Wi-Fi Serial codec/parser, LiPo OCV battery monitor, URL/HTTP/JSON helpers, bookmarks, and page-history logic (`46` host unit tests).
+- [`pala-core`](pala-core/Cargo.toml) — Hardware-independent (`no_std`) codecs (`DeviceSettings`, `PBT1` + CRC-32, `PC01` page cache, `.toc` chapters), Unicode typography filter (`text_util`), timestamped button classifier, mDNS/DNS-SD responder, Improv Wi-Fi Serial codec/parser, LiPo OCV battery monitor, URL/HTTP/JSON helpers, bookmarks, and page-history logic (`54` host unit tests).
 - [`boards/heltec-wireless-paper`](boards/heltec-wireless-paper/Cargo.toml) — Board support and 250×122 e-ink display driver (`HeltecDisplay`).
 
 For a deep dive into how everything works, see [`ARCHITECTURE.md`](ARCHITECTURE.md).

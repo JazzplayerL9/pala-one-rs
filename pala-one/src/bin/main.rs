@@ -521,6 +521,8 @@ async fn main(_spawner: Spawner) -> ! {
     } else {
         ActiveScreen::Library(LibraryScreen::new())
     };
+    global_stats.total_sessions = global_stats.total_sessions.saturating_add(1);
+    global_stats.save(&fs);
     let mut needs_redraw = true;
     let mut force_full_refresh = true;
 

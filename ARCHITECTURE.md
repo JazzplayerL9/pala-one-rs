@@ -9,7 +9,7 @@ This document describes the architecture, hardware abstraction, storage layout, 
 | Crate | Purpose | Target |
 | :--- | :--- | :--- |
 | [`boards/heltec-wireless-paper`](boards/heltec-wireless-paper/Cargo.toml) | Board support & 250×122 e-ink display driver (`HeltecDisplay`) for Heltec Wireless Paper v1.1 / v1.2. | `xtensa-esp32s3-none-elf` |
-| [`pala-core`](pala-core/Cargo.toml) | Pure, hardware-independent (`no_std`) codecs (`DeviceSettings`, `PBT1` + CRC-32, `PC01` [`page_cache`](pala-core/src/page_cache.rs)), timestamped [`ButtonClassifier`](pala-core/src/input.rs), mDNS responder ([`mdns`](pala-core/src/mdns.rs)), Improv Wi-Fi Serial codec/parser (`improv`), `LiPo` OCV battery monitor (`battery`), URL/HTTP/JSON helpers, bookmarks, page history, `insertion_sort_by`, and `progress_percent` (`46` host tests). | Host (`x86_64`) & ESP32-S3 |
+| [`pala-core`](pala-core/Cargo.toml) | Pure, hardware-independent (`no_std`) codecs (`DeviceSettings`, `PBT1` + CRC-32, `PC01` [`page_cache`](pala-core/src/page_cache.rs), [`toc`](pala-core/src/toc.rs)), Unicode typography filter ([`text_util`](pala-core/src/text_util.rs)), timestamped [`ButtonClassifier`](pala-core/src/input.rs), mDNS responder ([`mdns`](pala-core/src/mdns.rs)), Improv Wi-Fi Serial codec/parser (`improv`), `LiPo` OCV battery monitor (`battery`), URL/HTTP/JSON helpers, bookmarks, page history, `insertion_sort_by`, and `progress_percent` (`54` host tests). | Host (`x86_64`) & ESP32-S3 |
 | [`pala-one`](pala-one/Cargo.toml) | Main e-reader firmware binary (`esp-rtos` / Embassy async main loop, dynamic `80/240 MHz` scaling in [`power.rs`](pala-one/src/power.rs), `LittleFS2`, `BookStream`, UI, Wi-Fi/HTTP/mDNS/DNS/DHCP/Improv). | `xtensa-esp32s3-none-elf` |
 
 Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'`, and `codegen-units = 1`, producing a **~780 KiB** (`~798,528`-byte) image (**53.0%** of the `1,507,328`-byte `factory` app partition in [`pala-one/partitions.csv`](pala-one/partitions.csv)).
@@ -51,8 +51,9 @@ Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'
   - `/<book>.txt` & `/<book>.pbt`: Uploaded plain-text and `PBT1`-compressed books.
   - `/.<book>.p`: Current reading byte offset (ASCII decimal).
   - `/.<book>.pc`: Layout-stamped, CRC-32 verified `PC01` per-book page offset table ([`pala_core::page_cache`](pala-core/src/page_cache.rs)) for deterministic page numbers and exact backward paging.
+  - `/.<book>.toc`: Table-of-contents chapter sidecar (`offset\ttitle\n` via [`pala_core::toc`](pala-core/src/toc.rs)).
   - `/.<book>.bm`: Bookmarks (`offset\tlabel\n` lines via [`pala_core::bookmarks`](pala-core/src/bookmarks.rs)).
-  - `/.settings`: **13-byte** binary [`DeviceSettings`](pala-core/src/settings_codec.rs) (`font_size`, `sleep_timeout`, `dark_mode`, `margins`, `is_locked`, `rotate_180`, `status_bar_mode`, `line_spacing`, `half_para_gaps`, `bionic_reading`, `font_family`, `keep_page_on_sleep`, `full_refresh_every`; backward-compatible with shorter 4..12-byte payloads).
+  - `/.settings`: **14-byte** binary [`DeviceSettings`](pala-core/src/settings_codec.rs) (`font_size`, `sleep_timeout`, `dark_mode`, `margins`, `is_locked`, `rotate_180`, `status_bar_mode`, `line_spacing`, `half_para_gaps`, `bionic_reading`, `font_family`, `keep_page_on_sleep`, `full_refresh_every`, `para_indent`; backward-compatible with shorter 4..13-byte payloads).
   - `/.statistics`: 32-byte binary [`Statistics`](pala-one/src/statistics.rs) (`pages_read`, `button_presses`, streaks, sessions).
   - `/.last_book`: Last opened book shown as `"Continue: <book>"` in the Library menu.
   - `/.wake_book`: Single-shot deep-sleep resume marker written only before intentional deep sleep and cleared immediately on boot restore (`take_wake_book()`).
@@ -61,22 +62,22 @@ Release builds in [`Cargo.toml`](Cargo.toml) use `opt-level = 'z'`, `lto = 'fat'
 
 ---
 
-## 4. Reading Engine, Typography, Bookmarks & Reader Menu (`ui/reader.rs`, `ui/fonts.rs`, `ui/statusbar.rs`)
+## 4. Reading Engine, Typography, Bookmarks & Reader Menu (`ui/reader/`, `ui/fonts.rs`, `ui/statusbar.rs`)
 
-[`ReaderScreen`](pala-one/src/ui/reader.rs) reads UTF-8 text from `BookStream` into a reusable **1024-byte** chunk buffer (`text_buf`) and shares a single `layout_page(...)` implementation for both measurement and drawing:
+[`ReaderScreen`](pala-one/src/ui/reader/mod.rs) and [`reader/layout.rs`](pala-one/src/ui/reader/layout.rs) read UTF-8 text from `BookStream` into a reusable **1024-byte** chunk buffer (`text_buf`) and share a single `layout_page(...)` implementation for both measurement and drawing:
 
 - **Typography & Deterministic Layout**:
-  - Smart punctuation normalization, incremental O(N) word/hyphen wrapping, Helvetica and bundled `OpenDyslexic` bitmap faces (`8pt`–`14pt`), configurable line spacing (`+0px`–`+3px`), **Half Paragraph Gaps**, single-pass **Bionic Reading** ([fonts.rs](pala-one/src/ui/fonts.rs)), and 3 margins (`Narrow` = 2 px, `Normal` = 8 px, `Wide` = 16 px).
-  - [`PageOffsetTable`](pala-core/src/page_cache.rs) maintains up to `4096` exact page offsets per window (sliding cleanly for arbitrary book lengths) and caches them in `/.<book>.pc` stamped with `PageCacheLayout` + `file_size` + CRC-32; layout changes or cold offset jumps re-index cleanly (showing `"Indexing pages..."` when scanning >200 pages).
+  - Zero-width/BOM filtering (`is_ignorable_char`), extended Unicode punctuation/whitespace normalization (`map_reader_char`), optional `12 px` **Paragraph Indent** (`para_indent`), incremental O(N) word/hyphen wrapping, Helvetica and bundled `OpenDyslexic` bitmap faces (`8pt`–`14pt`), configurable line spacing (`+0px`–`+3px`), **Half Paragraph Gaps**, single-pass **Bionic Reading** ([fonts.rs](pala-one/src/ui/fonts.rs)), and 3 margins (`Narrow` = 2 px, `Normal` = 8 px, `Wide` = 16 px).
+  - [`PageOffsetTable`](pala-core/src/page_cache.rs) maintains up to `4096` exact page offsets per window (sliding cleanly for arbitrary book lengths) and caches them in `/.<book>.pc` stamped with `PageCacheLayout` + `file_size` + CRC-32; layout changes or cold offset jumps re-index cleanly (showing `"Indexing pages..."` when scanning >200 pages), and **Index Book** / `index_entire_book()` supports on-demand full indexing.
 - **Status Bar & Progress**:
-  - Three status bar modes (`Full` bottom bar + exact 1-based page number, `Minimal` 1 px bottom progress line, or `Hidden`).
+  - Three status bar modes (`Full` bottom bar + exact `N` or `N/Total` 1-based page number, `Minimal` 2 px bottom progress bar, or `Hidden`).
   - Zero-allocation [`StatusBar::draw`](pala-one/src/ui/statusbar.rs) formats battery `%` on the stack and uses a fast path for non-truncated titles.
   - Top-right 6×10 bookmark ribbon indicator when `page_offset` matches a saved bookmark.
 - **Deferred Persistence & Controls**:
   - Fast `/.<book>.p` checkpoints flush post-redraw every **5 page turns**; full `/.<book>.pc` caches and progress flush after **5 s idle**, on opening the Reader Menu, on bookmark jumps, on exiting the book, or before deep sleep. `Statistics` flushes asynchronously after redraw rather than stalling page turns.
   - `ShortPress`: Next page (uses `PageOffsetTable` or appends next boundary, bumps `pages_read`).
   - `DoublePress`: Exact previous page via `PageOffsetTable` (even across >4096-page sliding windows or after Web/Bookmark jumps).
-  - `TriplePress`: Opens the 4-item **Reader Menu** overlay (`Resume`, `Bookmark Page` / `Remove Bookmark`, `Bookmarks (N)`, `Back to Books`, plus `Page N [/ Total] (P%)` footer) with `FullRedraw` anti-ghosting on open and close.
+  - `TriplePress`: Opens the scrolling **Reader Menu** overlay (`Resume`, `Bookmark Page` / `Remove Bookmark`, `Bookmarks (N)`, optional `Chapters (N)`, `Jump +10%`, `Jump -10%`, optional `Index Book`, `Back to Books`, plus `Page N [/ Total] (P%)` footer) with `FullRedraw` anti-ghosting on open and close.
 
 ---
 
@@ -90,17 +91,18 @@ Entering **Upload** raises the CPU to `240 MHz` and starts [`WebManager`](pala-o
    - **DHCP Server** ([dhcp.rs](pala-one/src/web/dhcp.rs)): UDP port 67, assigns `192.168.71.2`.
    - **Captive-Portal DNS** ([dns.rs](pala-one/src/web/dns.rs)): UDP port 53, resolves all queries to `192.168.71.1` (60s TTL).
    - **mDNS / DNS-SD Responder** ([`pala_core::mdns`](pala-core/src/mdns.rs), [mdns.rs](pala-one/src/web/mdns.rs)): UDP port 5353 (`224.0.0.251` via `smoltcp` multicast) advertises and answers `pala-one.local` and `_http._tcp.local` on both AP and Station interfaces.
-3. **Multi-Socket HTTP Server** ([http.rs](pala-one/src/web/http.rs)) & Portal ([index.html](pala-one/src/web/index.html)):
+3. **Multi-Socket HTTP Server** ([web/http/](pala-one/src/web/http/mod.rs), [books.rs](pala-one/src/web/http/books.rs), [settings.rs](pala-one/src/web/http/settings.rs)) & Portal ([index.html](pala-one/src/web/index.html)):
    - Manages a **3-socket TCP pool** (8 KiB RX / 4 KiB TX per socket, `10 s` idle/header and `30 s` transfer timeouts) so concurrent browser requests do not stall.
-   - `GET /`, `GET /info` & `GET/POST /settings`: `GET /` streams `index.html` with the sorted LittleFS book list, cached per-book page/percent progress (`p.cur/total`), and live free space; `GET /info` returns JSON firmware version, lifetime pages read, button presses, and free bytes for the portal footer; `GET/POST /settings` reads/updates all 12 `DeviceSettings` values in the browser and applies rotation/dark mode immediately. Client-side JS supports offline `.epub` -> `.txt` conversion, optional `.pbt` zlib compression, `Rename`, `Reset` progress, `Save` download, `BM` export, **Find & Jump**, a 250×122 Floyd-Steinberg Lock Screen / Screensaver utility, and **Scan** Wi-Fi picker.
+   - `GET /`, `GET /info` & `GET/POST /settings`: `GET /` streams `index.html` with the sorted LittleFS book list, cached per-book page/percent progress (`p.cur/total`), and live free space; `GET /info` returns JSON firmware version, lifetime pages read, button presses, sessions, free bytes, and live battery (`battery_pct`, `battery_charging`, `battery_mv`); `GET/POST /settings` reads/updates all 13 `DeviceSettings` values in the browser and applies rotation/dark mode immediately. Client-side JS supports **batch multi-file upload** with automatic EPUB/TXT chapter extraction (`POST /toc`), offline `.epub` -> `.txt` conversion, `.pbt` compression, **Index** / **Clear Page Caches**, interactive **BM** & **Ch** panels, `Rename`, `Reset`, `Save`, **Find & Jump**, Lock Screen utility, and **Scan** / **Forget** Wi-Fi.
    - `GET /favicon.ico`: Returns `204 No Content`.
    - `GET /book-text?file=...`: Streams decoded UTF-8 book text (`.txt` or `.pbt`) for in-browser search (or `&download=1`).
-   - `GET /bookmarks?file=...`: Exports saved bookmarks (`offset`, `percent`, `label`) as JSON.
+   - `GET /bookmarks?file=...`, `POST /bookmarks/add`, `POST /bookmarks/del`: Manage saved bookmarks (JSON with `&format=json` or `.txt` download attachment).
+   - `GET/POST /toc?file=...`, `POST /index?file=...`, `POST /clear-caches`: Manage per-book chapter indices (`/.<book>.toc` up to 16 KiB), trigger full `PC01` indexing, or wipe all `.pc` files.
    - `POST /upload?file=...`: Sanitizes flat filenames, rejects existing files unless `&overwrite=1` (`409 Conflict`), checks free space (`507 Insufficient Storage`), streams through an **8 KiB** RAM buffer, and validates `.pbt` headers + block CRC-32s incrementally (4 blocks per poll via a reusable [`PbtDecoder`](pala-core/src/pbt.rs); `400 Bad Request` on invalid `.pbt`).
    - `POST /progress?file=...&page=...` (or `&pct=...`, `&offset=...`, `&reset=1`): Rejects while that file is actively uploading (`409 Conflict`). `page=N` resolves 1-based pages via [`PC01`](pala-core/src/page_cache.rs) (extending `.pc` if needed), `reset=1` clears `.p`/`.h`, and `pct`/`offset` snap to a UTF-8/word boundary.
-   - `POST /rename?from=...&to=...`: Rejects if either file is actively uploading (`409 Conflict`), enforces matching `.txt`/`.pbt` extensions, renames the book plus `.p`/`.h`/`.bm`/`.pc` sidecars, and updates `.last_book`/`.wake_book`.
-   - `POST /del?file=...`: Rejects while that file is actively uploading (`409 Conflict`), deletes the file plus sidecars (`.p`, `.h`, `.bm`, `.pc`), and clears matching `.last_book`/`.wake_book` markers.
-   - `GET /wifi/scan` & `POST /wifi?ssid=...&pass=...`: Scans nearby 2.4 GHz networks (`format_wifi_scan_json`, `409` if uploading) and saves Station Wi-Fi credentials to LittleFS.
+   - `POST /rename?from=...&to=...`: Rejects if either file is actively uploading (`409 Conflict`), validates names via [`validate_rename_names`](pala-core/src/http_util.rs), renames the book plus `.p`/`.h`/`.bm`/`.pc`/`.toc` sidecars, and updates `.last_book`/`.wake_book`.
+   - `POST /del?file=...`: Rejects while that file is actively uploading (`409 Conflict`), deletes the file plus sidecars (`.p`, `.h`, `.bm`, `.pc`, `.toc`), and clears matching `.last_book`/`.wake_book` markers.
+   - `GET /wifi/scan`, `POST /wifi/clear` & `POST /wifi?ssid=...&pass=...`: Scans nearby 2.4 GHz networks (`format_wifi_scan_json`, `409` if uploading), clears saved credentials, and saves Station Wi-Fi credentials to LittleFS.
 4. **Improv Wi-Fi Serial** ([`pala_core::improv`](pala-core/src/improv.rs), [web/mod.rs](pala-one/src/web/mod.rs)):
    - Services `UART0` both inside Upload mode (`WebManager::poll_improv`) and globally on any unlocked screen (`poll_idle_improv` with on-demand `240 MHz` `CpuBurst` and clean radio teardown) using newline-framed (`0x0A`) packets for USB-serial provisioning (`CMD_GET_CURRENT_STATE`, `CMD_GET_DEVICE_INFO`, Station/AP scanning via `CMD_GET_WIFI_NETWORKS`, and verified-before-save `CMD_WIFI_SETTINGS` that writes credentials to flash only after DHCP succeeds).
 

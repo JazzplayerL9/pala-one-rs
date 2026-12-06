@@ -30,6 +30,7 @@ pub struct PageCacheLayout {
     pub status_bar_mode: u8,
     pub half_para_gaps: bool,
     pub bionic_reading: bool,
+    pub para_indent: bool,
 }
 
 impl PageCacheLayout {
@@ -44,6 +45,7 @@ impl PageCacheLayout {
             status_bar_mode: s.status_bar_mode,
             half_para_gaps: s.half_para_gaps,
             bionic_reading: s.bionic_reading,
+            para_indent: s.para_indent,
         }
     }
 
@@ -58,7 +60,7 @@ impl PageCacheLayout {
             self.status_bar_mode,
             self.half_para_gaps as u8,
             self.bionic_reading as u8,
-            0,
+            self.para_indent as u8,
         ]
     }
 }
@@ -320,6 +322,10 @@ mod tests {
 
         other_layout = layout;
         other_layout.bionic_reading = true;
+        assert_eq!(decode_page_cache(&encoded, 2000, other_layout), None);
+
+        other_layout = layout;
+        other_layout.para_indent = true;
         assert_eq!(decode_page_cache(&encoded, 2000, other_layout), None);
     }
 

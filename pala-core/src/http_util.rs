@@ -44,6 +44,71 @@ pub fn extract_query_param(req: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Parse an integer `u8` query parameter from the first HTTP request line.
+#[must_use]
+pub fn parse_query_u8(req: &str, key: &str) -> Option<u8> {
+    extract_query_param(req, key)?.parse::<u8>().ok()
+}
+
+/// Parse a boolean query parameter (`1`/`true` or `0`/`false`) from the HTTP request line.
+#[must_use]
+pub fn parse_query_bool(req: &str, key: &str) -> Option<bool> {
+    match extract_query_param(req, key)?.as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Validate a book rename request, returning sanitized `(old_name, new_name)` or an HTTP error pair.
+///
+/// Rejects path traversal, `sleep.bin`, invalid lengths, and cross-format `.txt`/`.pbt` renames.
+///
+/// # Errors
+/// Returns `(http_status, message)` when either filename is invalid, targets `sleep.bin`,
+/// or attempts to change between `.txt` and `.pbt`.
+pub fn validate_rename_names<'a>(
+    old_name: &'a str,
+    new_name: &'a str,
+) -> Result<(&'a str, &'a str), (&'static str, &'static str)> {
+    if old_name.contains(['/', '\\']) || new_name.contains(['/', '\\']) {
+        return Err(("400 Bad Request", "Filenames cannot include directories."));
+    }
+    let Some(old_clean) = sanitize_flat_filename(old_name) else {
+        return Err(("400 Bad Request", "Invalid source filename."));
+    };
+    let Some(new_clean) = sanitize_flat_filename(new_name) else {
+        return Err(("400 Bad Request", "Invalid target filename."));
+    };
+    if old_clean == "sleep.bin" || new_clean == "sleep.bin" {
+        return Err(("400 Bad Request", "Cannot rename sleep.bin."));
+    }
+    if crate::pbt::is_pbt_filename(old_clean) != crate::pbt::is_pbt_filename(new_clean) {
+        return Err((
+            "400 Bad Request",
+            "Keep the same file extension (.txt or .pbt).",
+        ));
+    }
+    Ok((old_clean, new_clean))
+}
+
+/// Escape a string for embedding inside a JSON string literal (without outer quotes).
+#[must_use]
+pub fn escape_json_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Parse `Content-Length` case-insensitively from raw HTTP headers.
 #[must_use]
 pub fn parse_content_length(headers: &str) -> Option<usize> {
@@ -147,16 +212,7 @@ pub fn format_wifi_scan_json(networks: &[(String, i8, bool)]) -> String {
             out.push(',');
         }
         out.push_str("{\"ssid\":\"");
-        for ch in ssid.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c if (c as u32) < 0x20 => {
-                    let _ = write!(out, "\\u{:04x}", c as u32);
-                }
-                c => out.push(c),
-            }
-        }
+        out.push_str(&escape_json_str(ssid));
         let _ = write!(out, "\",\"rssi\":{rssi},\"secure\":{secure}}}");
     }
     out.push(']');
@@ -244,5 +300,35 @@ mod tests {
             "[{\"ssid\":\"Home\\\"Net\\\\1\\u000a\",\"rssi\":-52,\"secure\":true},{\"ssid\":\"CafeGuest\",\"rssi\":-74,\"secure\":false}]"
         );
         assert_eq!(format_wifi_scan_json(&[]), "[]");
+    }
+
+    #[test]
+    fn parses_query_u8_and_bool() {
+        let req = "POST /settings?ff=1&fs=3&dm=true&hp=0&rt=false&bad=xyz HTTP/1.1\r\n";
+        assert_eq!(parse_query_u8(req, "ff"), Some(1));
+        assert_eq!(parse_query_u8(req, "fs"), Some(3));
+        assert_eq!(parse_query_u8(req, "bad"), None);
+        assert_eq!(parse_query_u8(req, "missing"), None);
+        assert_eq!(parse_query_bool(req, "dm"), Some(true));
+        assert_eq!(parse_query_bool(req, "hp"), Some(false));
+        assert_eq!(parse_query_bool(req, "rt"), Some(false));
+        assert_eq!(parse_query_bool(req, "bad"), None);
+    }
+
+    #[test]
+    fn validates_rename_names_and_escapes_json() {
+        assert_eq!(
+            validate_rename_names("Dune.txt", "Dune 1.txt"),
+            Ok(("Dune.txt", "Dune 1.txt"))
+        );
+        assert_eq!(
+            validate_rename_names("Dune.pbt", "Dune 1.PBT"),
+            Ok(("Dune.pbt", "Dune 1.PBT"))
+        );
+        assert!(validate_rename_names("Dune.pbt", "Dune.txt").is_err());
+        assert!(validate_rename_names("sleep.bin", "other.bin").is_err());
+        assert!(validate_rename_names("a.txt", "sleep.bin").is_err());
+        assert!(validate_rename_names("../bad.txt", "good.txt").is_err());
+        assert_eq!(escape_json_str("Ch 1: \"Intro\"\\1\t"), "Ch 1: \\\"Intro\\\"\\\\1\\u0009");
     }
 }

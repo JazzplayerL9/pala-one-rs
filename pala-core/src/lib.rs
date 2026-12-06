@@ -19,6 +19,8 @@ pub mod page_cache;
 pub mod page_history;
 pub mod pbt;
 pub mod settings_codec;
+pub mod text_util;
+pub mod toc;
 
 /// Compact in-place insertion sort for small UI/HTTP lists (avoids quicksort binary bloat).
 pub fn insertion_sort_by<T, F>(slice: &mut [T], mut compare: F)

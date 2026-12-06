@@ -1,3 +1,15 @@
+mod layout;
+
+pub use layout::{
+    index_entire_book, read_cached_page_info, resolve_page_offset_for_page, scan_book_toc,
+};
+
+use layout::{
+    format_usize_stack, layout_page, load_page_cache_for_file, measure_page_at,
+    read_aligned_utf8_slice, read_all_into, save_page_cache_for_file, show_indexing_notice,
+    show_status_notice, starts_at_paragraph,
+};
+
 use crate::book_stream::BookStream;
 use crate::input::ButtonEvent;
 use crate::settings::DeviceSettings;
@@ -14,9 +26,8 @@ use embedded_graphics::{
 use heltec_wireless_paper::HeltecDisplay;
 use littlefs2::io::Write as _;
 use pala_core::bookmarks::{Bookmark, decode_bookmarks, encode_bookmarks, toggle_bookmark};
-use pala_core::page_cache::{
-    MAX_CACHED_PAGES, PageCacheLayout, PageOffsetTable, decode_page_cache, encode_page_cache,
-};
+use pala_core::page_cache::{PageCacheLayout, PageOffsetTable};
+use pala_core::toc::{TocEntry, current_chapter_index, decode_toc};
 use u8g2_fonts::{U8g2TextStyle, fonts};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,6 +35,20 @@ enum ReaderOverlay {
     None,
     Menu,
     Bookmarks,
+    Chapters,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    Resume,
+    ToggleBookmark,
+    Bookmarks,
+    Chapters,
+    JumpForward,
+    JumpBack,
+    IndexBook,
+    ScanChapters,
+    BackToBooks,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -44,11 +69,16 @@ pub struct ReaderScreen {
     current_page_bytes: usize,
     file_size: usize,
     bookmarks: Vec<Bookmark>,
+    chapters: Vec<TocEntry>,
     overlay: ReaderOverlay,
     menu_cursor: usize,
     bookmark_cursor: usize,
+    chapter_cursor: usize,
     prefetch_pending: bool,
     stats_dirty: bool,
+    pending_index_book: bool,
+    toc_scanned: bool,
+    pending_scan_toc: bool,
 }
 
 impl ReaderScreen {
@@ -71,11 +101,16 @@ impl ReaderScreen {
             current_page_bytes: 0,
             file_size: 0,
             bookmarks: Vec::new(),
+            chapters: Vec::new(),
             overlay: ReaderOverlay::None,
             menu_cursor: 0,
             bookmark_cursor: 0,
+            chapter_cursor: 0,
             prefetch_pending: false,
             stats_dirty: false,
+            pending_index_book: false,
+            toc_scanned: false,
+            pending_scan_toc: false,
         }
     }
 
@@ -130,7 +165,7 @@ impl ReaderScreen {
         &self.filename
     }
 
-    /// Returns `true` when the reader menu or bookmark picker overlay is active.
+    /// Returns `true` when any reader overlay (menu, bookmarks, or chapters) is open.
     #[must_use]
     pub const fn is_overlay_open(&self) -> bool {
         !matches!(self.overlay, ReaderOverlay::None)
@@ -142,6 +177,37 @@ impl ReaderScreen {
 
     fn is_bookmarked(&self) -> bool {
         self.bookmarks.iter().any(|b| b.offset == self.page_offset)
+    }
+
+    fn menu_entries(&self) -> Vec<(MenuAction, String)> {
+        let bm_action = if self.is_bookmarked() {
+            String::from("Remove Bookmark")
+        } else {
+            String::from("Bookmark Page")
+        };
+        let mut items = alloc::vec![
+            (MenuAction::Resume, String::from("Resume")),
+            (MenuAction::ToggleBookmark, bm_action),
+            (
+                MenuAction::Bookmarks,
+                format!("Bookmarks ({})", self.bookmarks.len()),
+            ),
+        ];
+        if !self.chapters.is_empty() {
+            items.push((
+                MenuAction::Chapters,
+                format!("Chapters ({})", self.chapters.len()),
+            ));
+        } else if !self.toc_scanned && self.page_table.eof_reached() {
+            items.push((MenuAction::ScanChapters, String::from("Scan Chapters")));
+        }
+        items.push((MenuAction::JumpForward, String::from("Jump +10%")));
+        items.push((MenuAction::JumpBack, String::from("Jump -10%")));
+        if !self.page_table.eof_reached() {
+            items.push((MenuAction::IndexBook, String::from("Index Book")));
+        }
+        items.push((MenuAction::BackToBooks, String::from("Back to Books")));
+        items
     }
 
     /// Persist only the byte-offset checkpoint (`/.<book>.p`) for fast periodic saves.
@@ -180,7 +246,10 @@ impl ReaderScreen {
         load_page_cache_for_file(&self.filename, fs, file_size, layout)
     }
 
-    fn save_page_cache(&mut self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
+    fn save_page_cache(
+        &mut self,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    ) {
         if !self.cache_dirty {
             return;
         }
@@ -288,9 +357,7 @@ impl ReaderScreen {
             return;
         }
 
-        let offset_matches = self
-            .page_table
-            .contains(self.current_page)
+        let offset_matches = self.page_table.contains(self.current_page)
             && self.page_table.offset_at(self.current_page) == Some(self.page_offset);
         if !self.bookmark_jump_pending && offset_matches {
             return;
@@ -342,204 +409,60 @@ impl ReaderScreen {
         self.page_offset = self.page_table.offset_at(resolved_page).unwrap_or(0);
         self.bookmark_jump_pending = false;
     }
-}
 
-fn show_indexing_notice(display: &mut HeltecDisplay, fg_color: BinaryColor, bg_color: BinaryColor) {
-    display.clear_buffer(bg_color);
-    let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
-    let _ = Text::new("Indexing pages...", Point::new(56, 66), style).draw(display);
-    let _ = display.refresh_fast();
-}
-
-fn read_aligned_utf8_slice<'a>(
-    stream: &mut BookStream,
-    fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
-    text_buf: &'a mut Vec<u8>,
-    offset: usize,
-) -> (usize, &'a str, usize) {
-    if text_buf.len() != 1024 {
-        text_buf.resize(1024, 0);
-    }
-    let read_len = stream.read_at(fs, offset, text_buf);
-    let mut skip = 0;
-    while skip < read_len && skip < 3 && (text_buf[skip] & 0xC0) == 0x80 {
-        skip += 1;
-    }
-    let slice = &text_buf[skip..read_len];
-    let valid_str = match core::str::from_utf8(slice) {
-        Ok(s) => s,
-        Err(e) => core::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or(""),
-    };
-    (skip, valid_str, read_len)
-}
-
-fn measure_page_at(
-    stream: &mut BookStream,
-    fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
-    text_buf: &mut Vec<u8>,
-    offset: usize,
-    file_size: usize,
-    font: &ReaderFont,
-    settings: &DeviceSettings,
-) -> usize {
-    let (skip, valid_str, read_len) = read_aligned_utf8_slice(stream, fs, text_buf, offset);
-    let at_eof = offset + read_len >= file_size;
-    let mut bytes_consumed = skip + layout_page(None, font, BinaryColor::On, valid_str, settings, at_eof);
-    if bytes_consumed == skip && !valid_str.is_empty() {
-        bytes_consumed = skip + valid_str.len();
-    }
-    offset + bytes_consumed
-}
-
-fn load_page_cache_for_file(
-    filename: &str,
-    fs: &littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
-    file_size: usize,
-    layout: PageCacheLayout,
-) -> Option<PageOffsetTable> {
-    if file_size == 0 {
-        return None;
-    }
-    let mut buf = [0u8; 64];
-    let path_str = pala_core::http_util::format_meta_path_nul(filename, b"pc", &mut buf)?;
-    let path = littlefs2::path::Path::from_str_with_nul(path_str).ok()?;
-    let max_bytes = 28 + MAX_CACHED_PAGES * 4 + 4;
-    let mut decoded = None;
-    let _ = fs.open_file_and_then(path, |file| {
-        let cap = file.len().unwrap_or(0);
-        if cap >= 36 && cap <= max_bytes {
-            let mut raw = alloc::vec![0u8; cap];
-            let len = read_all_into(file, &mut raw);
-            decoded = decode_page_cache(&raw[..len], file_size as u32, layout);
+    fn index_current_book(
+        &mut self,
+        display: &mut HeltecDisplay,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        settings: &DeviceSettings,
+        fg_color: BinaryColor,
+        bg_color: BinaryColor,
+    ) {
+        if self.stream.is_none() {
+            self.stream = BookStream::open(&self.filename, fs);
         }
-        Ok(())
-    });
-    decoded
-}
-
-fn save_page_cache_for_file(
-    filename: &str,
-    fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
-    file_size: usize,
-    layout: PageCacheLayout,
-    table: &PageOffsetTable,
-) -> bool {
-    if table.len() <= 1 || file_size == 0 {
-        return false;
-    }
-    let mut buf = [0u8; 64];
-    if let Some(path_str) = pala_core::http_util::format_meta_path_nul(filename, b"pc", &mut buf)
-        && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
-    {
-        let encoded = encode_page_cache(file_size as u32, layout, table);
-        return fs
-            .open_file_with_options_and_then(
-                |opts| opts.write(true).create(true).truncate(true),
-                path,
-                |file| {
-                    file.write_all(&encoded)?;
-                    Ok(())
-                },
-            )
-            .is_ok();
-    }
-    false
-}
-
-/// Return `(current_page_1based, known_pages, eof_reached)` from `/.<book>.pc` if present.
-#[must_use]
-pub fn read_cached_page_info(
-    filename: &str,
-    logical_size: usize,
-    current_offset: usize,
-    fs: &littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
-    settings: &DeviceSettings,
-) -> Option<(usize, usize, bool)> {
-    let layout = PageCacheLayout::from_settings(settings);
-    let table = load_page_cache_for_file(filename, fs, logical_size, layout)?;
-    let clamped = current_offset.min(logical_size.saturating_sub(1));
-    if !table.eof_reached() && clamped > table.last_offset().saturating_add(1024) {
-        return None;
-    }
-    let cur_page = table.page_for_offset(clamped)?;
-    Some((cur_page + 1, table.end_page(), table.eof_reached()))
-}
-
-/// Resolve a 0-based `target_page` to `(byte_offset, clamped_0based_page)`, extending `.pc` if needed.
-pub fn resolve_page_offset_for_page(
-    filename: &str,
-    target_page: usize,
-    fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
-    settings: &DeviceSettings,
-) -> Option<(usize, usize)> {
-    let mut stream = BookStream::open(filename, fs)?;
-    let file_size = stream.logical_size();
-    if file_size == 0 {
-        return None;
-    }
-
-    let layout = PageCacheLayout::from_settings(settings);
-    let mut table = load_page_cache_for_file(filename, fs, file_size, layout).unwrap_or_default();
-    if target_page < table.first_page() {
-        table.reset();
-    }
-
-    let font = ReaderFont::new(settings.font_family, settings.font_size);
-    let mut text_buf = Vec::new();
-    let mut cache_updated = false;
-    while !table.eof_reached() && table.end_page() <= target_page {
-        let last_off = table.last_offset();
-        let next_off = measure_page_at(
-            &mut stream,
-            fs,
-            &mut text_buf,
-            last_off,
-            file_size,
-            &font,
-            settings,
-        );
-        if !table.append(next_off, file_size) {
-            cache_updated = true;
-            break;
+        let Some(file_size) = self.stream.as_ref().map(BookStream::logical_size) else {
+            return;
+        };
+        if file_size == 0 {
+            return;
         }
-        cache_updated = true;
-    }
-
-    if cache_updated {
-        save_page_cache_for_file(filename, fs, file_size, layout, &table);
-    }
-
-    let resolved_page = target_page.min(table.end_page().saturating_sub(1));
-    let offset = table.offset_at(resolved_page)?;
-    Some((offset, resolved_page))
-}
-
-fn format_usize_stack(mut val: usize, buf: &mut [u8; 20]) -> &[u8] {
-    if val == 0 {
-        buf[19] = b'0';
-        return &buf[19..];
-    }
-    let mut idx = buf.len();
-    while val > 0 {
-        idx -= 1;
-        buf[idx] = b'0' + (val % 10) as u8;
-        val /= 10;
-    }
-    &buf[idx..]
-}
-
-fn read_all_into(
-    file: &littlefs2::fs::File<'_, '_, crate::storage::PalaStorage>,
-    buf: &mut [u8],
-) -> usize {
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => total += n,
+        self.file_size = file_size;
+        let layout = PageCacheLayout::from_settings(settings);
+        if self.cached_layout != Some(layout) {
+            self.page_table = self
+                .load_page_cache(fs, file_size, layout)
+                .unwrap_or_default();
+            self.cached_layout = Some(layout);
         }
+        let font = ReaderFont::new(settings.font_family, settings.font_size);
+        show_indexing_notice(display, fg_color, bg_color);
+        if let Some(ref mut stream) = self.stream {
+            while !self.page_table.eof_reached() {
+                let last_off = self.page_table.last_offset();
+                let next_off = measure_page_at(
+                    stream,
+                    fs,
+                    &mut self.text_buf,
+                    last_off,
+                    file_size,
+                    &font,
+                    settings,
+                );
+                if !self.page_table.append(next_off, file_size) {
+                    self.cache_dirty = true;
+                    break;
+                }
+                self.cache_dirty = true;
+            }
+        }
+        self.save_page_cache(fs);
+        if self.chapters.is_empty() && !self.toc_scanned {
+            self.chapters = scan_book_toc(&self.filename, fs);
+            self.toc_scanned = true;
+        }
+        display.clear_buffer(bg_color);
     }
-    total
 }
 
 impl Screen for ReaderScreen {
@@ -595,6 +518,18 @@ impl Screen for ReaderScreen {
                     Ok(())
                 });
             }
+            let mut toc_buf = [0u8; 64];
+            if let Some(path_str) = self.get_meta_path(b"toc", &mut toc_buf)
+                && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
+            {
+                let _ = fs.open_file_and_then(path, |file| {
+                    let cap = file.len().unwrap_or(0).clamp(1, 16_384);
+                    let mut raw = alloc::vec![0u8; cap];
+                    let len = read_all_into(file, &mut raw);
+                    self.chapters = decode_toc(&raw[..len]);
+                    Ok(())
+                });
+            }
             self.bookmark_jump_pending = true;
         }
 
@@ -604,7 +539,8 @@ impl Screen for ReaderScreen {
             if self.bookmarks.is_empty() {
                 let _ = Text::new("No bookmarks yet.", Point::new(10, 40), style).draw(display);
                 let hint_style = U8g2TextStyle::new(fonts::u8g2_font_helvR08_te, fg_color);
-                let _ = Text::new("Press to go back", Point::new(10, 62), hint_style).draw(display);
+                let _ =
+                    Text::new("Press to go back", Point::new(10, 62), hint_style).draw(display);
             } else {
                 if self.bookmark_cursor >= self.bookmarks.len() {
                     self.bookmark_cursor = self.bookmarks.len() - 1;
@@ -626,31 +562,48 @@ impl Screen for ReaderScreen {
             return Ok(());
         }
 
-        if self.overlay == ReaderOverlay::Menu {
+        if self.overlay == ReaderOverlay::Chapters {
             let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
             let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
-            let bm_action = if self.is_bookmarked() {
-                "Remove Bookmark"
+            if self.chapters.is_empty() {
+                let _ = Text::new("No chapters found.", Point::new(10, 40), style).draw(display);
             } else {
-                "Bookmark Page"
-            };
-            let bm_list = format!("Bookmarks ({})", self.bookmarks.len());
-            let items: [&str; 6] = [
-                "Resume",
-                bm_action,
-                &bm_list,
-                "Jump +10%",
-                "Jump -10%",
-                "Back to Books",
-            ];
+                if self.chapter_cursor >= self.chapters.len() {
+                    self.chapter_cursor = self.chapters.len() - 1;
+                }
+                let offset = self.chapter_cursor.saturating_sub(4);
+                for (i, ch) in self.chapters.iter().enumerate().skip(offset).take(5) {
+                    let y = 34 + ((i - offset) as i32 * 17);
+                    let label = crate::ui::fonts::truncate_menu_label(&ch.title, 228);
+                    if i == self.chapter_cursor {
+                        let _ =
+                            Text::new(">", Point::new(4, y), selected_style.clone()).draw(display);
+                        let _ = Text::new(&label, Point::new(14, y), selected_style.clone())
+                            .draw(display);
+                    } else {
+                        let _ = Text::new(&label, Point::new(14, y), style.clone()).draw(display);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if self.overlay == ReaderOverlay::Menu {
+            let items = self.menu_entries();
+            if self.menu_cursor >= items.len() {
+                self.menu_cursor = items.len().saturating_sub(1);
+            }
+            let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
+            let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
             let offset = self.menu_cursor.saturating_sub(4);
-            for (i, item) in items.iter().enumerate().skip(offset).take(5) {
+            for (i, (_, label)) in items.iter().enumerate().skip(offset).take(5) {
                 let y = 32 + ((i - offset) as i32 * 16);
                 if i == self.menu_cursor {
                     let _ = Text::new(">", Point::new(4, y), selected_style.clone()).draw(display);
-                    let _ = Text::new(item, Point::new(14, y), selected_style.clone()).draw(display);
+                    let _ =
+                        Text::new(label, Point::new(14, y), selected_style.clone()).draw(display);
                 } else {
-                    let _ = Text::new(item, Point::new(14, y), style.clone()).draw(display);
+                    let _ = Text::new(label, Point::new(14, y), style.clone()).draw(display);
                 }
             }
             let pct = pala_core::progress_percent(self.page_offset, self.file_size);
@@ -690,6 +643,38 @@ impl Screen for ReaderScreen {
         }
 
         let font = ReaderFont::new(settings.font_family, settings.font_size);
+        if self.pending_scan_toc {
+            self.pending_scan_toc = false;
+            show_status_notice(display, fg_color, bg_color, "Scanning chapters...");
+            self.chapters = scan_book_toc(&self.filename, fs);
+            self.toc_scanned = true;
+            display.clear_buffer(bg_color);
+            if !self.chapters.is_empty() {
+                self.chapter_cursor =
+                    current_chapter_index(&self.chapters, self.page_offset).unwrap_or(0);
+                self.overlay = ReaderOverlay::Chapters;
+                let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
+                let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
+                let offset = self.chapter_cursor.saturating_sub(4);
+                for (i, ch) in self.chapters.iter().enumerate().skip(offset).take(5) {
+                    let y = 34 + ((i - offset) as i32 * 17);
+                    let label = crate::ui::fonts::truncate_menu_label(&ch.title, 228);
+                    if i == self.chapter_cursor {
+                        let _ =
+                            Text::new(">", Point::new(4, y), selected_style.clone()).draw(display);
+                        let _ = Text::new(&label, Point::new(14, y), selected_style.clone())
+                            .draw(display);
+                    } else {
+                        let _ = Text::new(&label, Point::new(14, y), style.clone()).draw(display);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if self.pending_index_book {
+            self.pending_index_book = false;
+            self.index_current_book(display, fs, settings, fg_color, bg_color);
+        }
         self.sync_pagination(display, fs, settings, &font, fg_color, bg_color);
 
         if self.page_offset >= self.file_size {
@@ -702,6 +687,7 @@ impl Screen for ReaderScreen {
         let Some(ref mut stream) = self.stream else {
             return Ok(());
         };
+        let at_para_start = starts_at_paragraph(stream, fs, self.page_offset);
         let (skip, valid_str, read_len) =
             read_aligned_utf8_slice(stream, fs, &mut self.text_buf, self.page_offset);
         let at_eof = self.page_offset + read_len >= self.file_size;
@@ -712,6 +698,7 @@ impl Screen for ReaderScreen {
                 fg_color,
                 valid_str,
                 settings,
+                at_para_start,
                 at_eof,
             );
 
@@ -741,7 +728,11 @@ impl Screen for ReaderScreen {
             };
             match settings.status_bar_mode {
                 0 => {
-                    let page_label = format!("{}", self.current_page + 1);
+                    let page_label = if self.page_table.eof_reached() {
+                        format!("{}/{}", self.current_page + 1, self.page_table.end_page())
+                    } else {
+                        format!("{}", self.current_page + 1)
+                    };
                     let page_style = U8g2TextStyle::new(fonts::u8g2_font_helvR08_te, fg_color);
                     let page_w = {
                         use embedded_graphics::text::renderer::TextRenderer as _;
@@ -754,7 +745,7 @@ impl Screen for ReaderScreen {
                             .next_position
                             .x
                     };
-                    let page_x = (248 - page_w).max(180);
+                    let page_x = (248 - page_w).max(165);
                     let _ = Text::new(&page_label, Point::new(page_x, 121), page_style).draw(display);
 
                     let track_w = u32::try_from((page_x - 8).max(40)).unwrap_or(40);
@@ -776,7 +767,7 @@ impl Screen for ReaderScreen {
                         / (self.file_size as u64)) as u32;
                     let filled = core::cmp::min(filled, track_w);
                     if filled > 0 {
-                        let _ = Rectangle::new(Point::new(margin_x, 121), Size::new(filled, 1))
+                        let _ = Rectangle::new(Point::new(margin_x, 120), Size::new(filled, 2))
                             .into_styled(PrimitiveStyle::with_fill(fg_color))
                             .draw(display);
                     }
@@ -843,57 +834,121 @@ impl Screen for ReaderScreen {
             return ButtonAction::None;
         }
 
-        if self.overlay == ReaderOverlay::Menu {
+        if self.overlay == ReaderOverlay::Chapters {
             match event {
-                ButtonEvent::ShortPress => {
-                    self.menu_cursor = (self.menu_cursor + 1) % 6;
+                ButtonEvent::ShortPress | ButtonEvent::DoublePress | ButtonEvent::TriplePress
+                    if self.chapters.is_empty() =>
+                {
+                    self.overlay = ReaderOverlay::Menu;
                     return ButtonAction::Redraw;
                 }
-                ButtonEvent::DoublePress => match self.menu_cursor {
-                    0 => {
+                ButtonEvent::ShortPress if self.chapters.len() > 1 => {
+                    self.chapter_cursor = (self.chapter_cursor + 1) % self.chapters.len();
+                    return ButtonAction::Redraw;
+                }
+                ButtonEvent::DoublePress => {
+                    if let Some(ch_offset) =
+                        self.chapters.get(self.chapter_cursor).map(|ch| ch.offset)
+                    {
+                        self.page_offset = if self.file_size > 0 {
+                            ch_offset.min(self.file_size - 1)
+                        } else {
+                            0
+                        };
+                        self.bookmark_jump_pending = true;
+                        self.pending_target_page = None;
                         self.overlay = ReaderOverlay::None;
+                        self.progress_dirty = true;
+                        self.flush_offset_only(fs);
                         return ButtonAction::FullRedraw;
                     }
-                    1 => {
-                        if self.file_size > 0 && self.page_offset < self.file_size {
-                            let pct = pala_core::progress_percent(self.page_offset, self.file_size);
-                            let label = format!("p.{} ({}%)", self.current_page + 1, pct);
-                            toggle_bookmark(&mut self.bookmarks, self.page_offset, label);
-                            self.save_bookmarks(fs);
+                }
+                ButtonEvent::TriplePress => {
+                    self.overlay = ReaderOverlay::Menu;
+                    return ButtonAction::Redraw;
+                }
+                _ => {}
+            }
+            return ButtonAction::None;
+        }
+
+        if self.overlay == ReaderOverlay::Menu {
+            let entries = self.menu_entries();
+            let count = entries.len();
+            match event {
+                ButtonEvent::ShortPress => {
+                    self.menu_cursor = (self.menu_cursor + 1) % count;
+                    return ButtonAction::Redraw;
+                }
+                ButtonEvent::DoublePress => {
+                    let Some((action, _)) = entries.get(self.menu_cursor) else {
+                        return ButtonAction::None;
+                    };
+                    match action {
+                        MenuAction::Resume => {
+                            self.overlay = ReaderOverlay::None;
+                            return ButtonAction::FullRedraw;
                         }
-                        self.overlay = ReaderOverlay::None;
-                        return ButtonAction::FullRedraw;
-                    }
-                    2 => {
-                        self.bookmark_cursor = 0;
-                        self.overlay = ReaderOverlay::Bookmarks;
-                        return ButtonAction::Redraw;
-                    }
-                    3 | 4 => {
-                        if self.file_size > 0 {
-                            let step = (self.file_size / 10).max(1);
-                            self.page_offset = if self.menu_cursor == 3 {
-                                self.page_offset.saturating_add(step).min(self.file_size - 1)
-                            } else {
-                                self.page_offset.saturating_sub(step)
-                            };
-                            self.bookmark_jump_pending = true;
-                            self.pending_target_page = None;
-                            self.progress_dirty = true;
-                            self.flush_offset_only(fs);
+                        MenuAction::ToggleBookmark => {
+                            if self.file_size > 0 && self.page_offset < self.file_size {
+                                let pct =
+                                    pala_core::progress_percent(self.page_offset, self.file_size);
+                                let label = format!("p.{} ({}%)", self.current_page + 1, pct);
+                                toggle_bookmark(&mut self.bookmarks, self.page_offset, label);
+                                self.save_bookmarks(fs);
+                            }
+                            self.overlay = ReaderOverlay::None;
+                            return ButtonAction::FullRedraw;
                         }
-                        self.overlay = ReaderOverlay::None;
-                        return ButtonAction::FullRedraw;
-                    }
-                    _ => {
-                        self.flush_progress(fs);
-                        if self.stats_dirty {
-                            stats.save(fs);
-                            self.stats_dirty = false;
+                        MenuAction::Bookmarks => {
+                            self.bookmark_cursor = 0;
+                            self.overlay = ReaderOverlay::Bookmarks;
+                            return ButtonAction::Redraw;
                         }
-                        return ButtonAction::Switch(ScreenType::BookList);
+                        MenuAction::Chapters => {
+                            self.chapter_cursor =
+                                current_chapter_index(&self.chapters, self.page_offset).unwrap_or(0);
+                            self.overlay = ReaderOverlay::Chapters;
+                            return ButtonAction::Redraw;
+                        }
+                        MenuAction::JumpForward | MenuAction::JumpBack => {
+                            if self.file_size > 0 {
+                                let step = (self.file_size / 10).max(1);
+                                self.page_offset = if matches!(action, MenuAction::JumpForward) {
+                                    self.page_offset
+                                        .saturating_add(step)
+                                        .min(self.file_size - 1)
+                                } else {
+                                    self.page_offset.saturating_sub(step)
+                                };
+                                self.bookmark_jump_pending = true;
+                                self.pending_target_page = None;
+                                self.progress_dirty = true;
+                                self.flush_offset_only(fs);
+                            }
+                            self.overlay = ReaderOverlay::None;
+                            return ButtonAction::FullRedraw;
+                        }
+                        MenuAction::IndexBook => {
+                            self.pending_index_book = true;
+                            self.overlay = ReaderOverlay::None;
+                            return ButtonAction::FullRedraw;
+                        }
+                        MenuAction::ScanChapters => {
+                            self.pending_scan_toc = true;
+                            self.overlay = ReaderOverlay::None;
+                            return ButtonAction::FullRedraw;
+                        }
+                        MenuAction::BackToBooks => {
+                            self.flush_progress(fs);
+                            if self.stats_dirty {
+                                stats.save(fs);
+                                self.stats_dirty = false;
+                            }
+                            return ButtonAction::Switch(ScreenType::BookList);
+                        }
                     }
-                },
+                }
                 ButtonEvent::TriplePress => {
                     self.overlay = ReaderOverlay::None;
                     return ButtonAction::FullRedraw;
@@ -960,219 +1015,4 @@ impl Screen for ReaderScreen {
         }
         ButtonAction::None
     }
-}
-
-fn layout_page(
-    mut display: Option<&mut HeltecDisplay>,
-    font: &ReaderFont,
-    fg_color: BinaryColor,
-    valid_str: &str,
-    settings: &DeviceSettings,
-    at_eof: bool,
-) -> usize {
-    let margin_x = match settings.margins {
-        0 => 2,
-        1 => 8,
-        _ => 16,
-    };
-    let line_height = font.base_line_height() + i32::from(settings.line_spacing);
-    let half_para_step = (line_height / 2).max(4);
-    let (top_y, bottom_limit) = match settings.status_bar_mode {
-        0 => (18, 115),
-        1 => (3, 118),
-        _ => (3, 120),
-    };
-    let max_width = 250 - (margin_x * 2);
-    let space_width = font.measure_str(" ", false).max(3);
-    let bionic = settings.bionic_reading;
-
-    let mut bytes_consumed = 0;
-    let mut cursor_y = top_y + font.base_line_height() - 1;
-    let mut cursor_x = margin_x;
-
-    let mut word_buf = [0u8; 128];
-    let mut word_len_bytes = 0;
-    let mut orig_word_bytes = 0;
-    let mut word_width_approx = 0;
-    let mut current_line_width = 0;
-    let mut line_has_content = false;
-    let mut page_has_content = false;
-
-    for (byte_idx, c) in valid_str.char_indices() {
-        if cursor_y > bottom_limit {
-            break;
-        }
-        // Skip leading blank newlines/CR at the very top of a page (e.g. after a paragraph break straddling pages)
-        if !page_has_content && word_len_bytes == 0 && matches!(c, '\n' | '\r') {
-            bytes_consumed = byte_idx + c.len_utf8();
-            continue;
-        }
-        let mapped_c = match c {
-            '‘' | '’' | '`' => '\'',
-            '“' | '”' | '«' | '»' => '"',
-            '—' | '–' => '-',
-            '…' => '.',
-            '\r' => ' ',
-            _ => c,
-        };
-
-        let is_whitespace = mapped_c.is_whitespace();
-        let is_hyphen = mapped_c == '-';
-
-        if is_whitespace || is_hyphen {
-            if is_hyphen && word_len_bytes < word_buf.len() {
-                word_buf[word_len_bytes] = b'-';
-                word_len_bytes += 1;
-            }
-
-            if word_len_bytes > 0 {
-                let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                let word_width = font.measure_word(draw_str, bionic);
-
-                if current_line_width + word_width > max_width && line_has_content {
-                    cursor_x = margin_x;
-                    cursor_y += line_height;
-                    current_line_width = 0;
-                    line_has_content = false;
-                    if cursor_y > bottom_limit {
-                        break;
-                    }
-                }
-
-                let advance = if let Some(disp) = display.as_deref_mut() {
-                    font.draw_word(
-                        draw_str,
-                        Point::new(cursor_x, cursor_y),
-                        fg_color,
-                        bionic,
-                        disp,
-                    )
-                    .max(word_width)
-                } else {
-                    word_width
-                };
-                cursor_x += advance;
-                current_line_width += advance;
-                line_has_content = true;
-                page_has_content = true;
-            }
-
-            bytes_consumed = byte_idx + c.len_utf8();
-            word_len_bytes = 0;
-            orig_word_bytes = 0;
-            word_width_approx = 0;
-
-            if mapped_c == '\n' {
-                let step = if !line_has_content && settings.half_para_gaps {
-                    half_para_step
-                } else {
-                    line_height
-                };
-                cursor_x = margin_x;
-                cursor_y += step;
-                current_line_width = 0;
-                line_has_content = false;
-            } else if is_whitespace && line_has_content {
-                cursor_x += space_width;
-                current_line_width += space_width;
-            }
-        } else {
-            let mut encode_buf = [0u8; 4];
-            let encoded = mapped_c.encode_utf8(&mut encode_buf);
-            let char_width = font.measure_str(encoded, bionic);
-
-            if (word_width_approx + char_width + 4 > max_width
-                || word_len_bytes + encoded.len() > word_buf.len())
-                && word_len_bytes > 0
-            {
-                let current_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-                let current_str_width = font.measure_word(current_str, bionic);
-                let exact_char_width = if bionic {
-                    font.measure_str(encoded, false)
-                } else {
-                    char_width
-                };
-                if current_str_width + exact_char_width > max_width
-                    || word_len_bytes + encoded.len() > word_buf.len()
-                {
-                    if line_has_content && current_line_width + current_str_width > max_width {
-                        cursor_x = margin_x;
-                        cursor_y += line_height;
-                        current_line_width = 0;
-                        line_has_content = false;
-                        if cursor_y > bottom_limit {
-                            break;
-                        }
-                    }
-                    if let Some(disp) = display.as_deref_mut() {
-                        let _ = font.draw_word(
-                            current_str,
-                            Point::new(cursor_x, cursor_y),
-                            fg_color,
-                            bionic,
-                            disp,
-                        );
-                    }
-                    page_has_content = true;
-                    bytes_consumed = byte_idx;
-                    cursor_x = margin_x;
-                    cursor_y += line_height;
-                    current_line_width = 0;
-                    line_has_content = false;
-                    word_len_bytes = 0;
-                    orig_word_bytes = 0;
-                    word_width_approx = 0;
-                    if cursor_y > bottom_limit {
-                        break;
-                    }
-                } else {
-                    word_width_approx = current_str_width;
-                }
-            }
-
-            if word_len_bytes + encoded.len() <= word_buf.len() {
-                word_buf[word_len_bytes..word_len_bytes + encoded.len()]
-                    .copy_from_slice(encoded.as_bytes());
-                word_len_bytes += encoded.len();
-                word_width_approx += char_width;
-            }
-            orig_word_bytes += c.len_utf8();
-        }
-    }
-
-    if word_len_bytes > 0 && cursor_y <= bottom_limit && (at_eof || bytes_consumed == 0) {
-        let draw_str = core::str::from_utf8(&word_buf[..word_len_bytes]).unwrap_or("");
-        let word_width = font.measure_word(draw_str, bionic);
-        let mut fits = true;
-        if current_line_width + word_width > max_width && line_has_content {
-            cursor_y += line_height;
-            if cursor_y > bottom_limit {
-                fits = false;
-            } else {
-                cursor_x = margin_x;
-            }
-        }
-        if fits {
-            if let Some(disp) = display {
-                let _ = font.draw_word(
-                    draw_str,
-                    Point::new(cursor_x, cursor_y),
-                    fg_color,
-                    bionic,
-                    disp,
-                );
-            }
-            bytes_consumed += orig_word_bytes;
-        }
-    }
-
-    // Consume trailing whitespace at EOF so books ending in blank lines don't show a blank final page
-    if at_eof
-        && bytes_consumed < valid_str.len()
-        && valid_str[bytes_consumed..].trim().is_empty()
-    {
-        bytes_consumed = valid_str.len();
-    }
-
-    bytes_consumed
 }

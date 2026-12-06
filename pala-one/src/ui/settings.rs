@@ -12,7 +12,7 @@ use u8g2_fonts::{U8g2TextStyle, fonts};
 
 use super::{ButtonAction, Screen, ScreenType};
 
-const SETTINGS_COUNT: usize = 12;
+const SETTINGS_COUNT: usize = 13;
 const VISIBLE_ROWS: usize = 5;
 
 pub struct SettingsScreen {
@@ -85,6 +85,9 @@ impl SettingsScreen {
             }
             11 => {
                 self.settings.rotate_180 = !self.settings.rotate_180;
+            }
+            12 => {
+                self.settings.para_indent = !self.settings.para_indent;
             }
             _ => {}
         }
@@ -183,6 +186,10 @@ impl Screen for SettingsScreen {
                 } else {
                     "Normal"
                 }
+            ),
+            format!(
+                "Para Indent: {}",
+                if self.settings.para_indent { "On" } else { "Off" }
             ),
         ];
 

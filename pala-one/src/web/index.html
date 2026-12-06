@@ -263,9 +263,9 @@
             <form id="uploadForm" action="/upload" method="POST" enctype="multipart/form-data">
                 <div class="upload-zone" id="dropZone">
                     <div class="upload-icon">📚</div>
-                    <div class="upload-text">Choose a file or drag it here</div>
-                    <div class="upload-subtext">Supports .txt, .pbt, .epub (auto-converted), and .bin screensavers</div>
-                    <input type="file" name="file" id="fileInput" accept=".txt,.pbt,.epub,.bin">
+                    <div class="upload-text">Choose files or drag them here</div>
+                    <div class="upload-subtext">Supports batch .txt, .pbt, .epub (auto-converted with TOC), and .bin screensavers</div>
+                    <input type="file" name="file" id="fileInput" accept=".txt,.pbt,.epub,.bin" multiple>
                 </div>
             </form>
             <label style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.85rem; font-size: 0.9rem; color: var(--text-muted); cursor: pointer;">
@@ -286,11 +286,39 @@
 
         <!-- Library Card -->
         <div class="card">
-            <h2>Your Books</h2>
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap;">
+                <h2 style="margin: 0;">Your Books</h2>
+                <button type="button" onclick="clearCaches()" class="btn-delete" style="color: var(--text-muted); border-color: var(--surface-border);">Clear Page Caches</button>
+            </div>
             <ul class="library-list">
                 <!-- Template replaced by backend -->
                 {BOOK_LIST}
             </ul>
+
+            <div id="bookmarksPanel" style="display: none; margin-top: 1.25rem; padding-top: 1.25rem; border-top: 1px solid var(--surface-border);">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem; gap: 0.5rem; flex-wrap: wrap;">
+                    <strong id="bmBookTitle" style="font-size: 1rem;">Bookmarks</strong>
+                    <div style="display: flex; gap: 0.4rem;">
+                        <button type="button" onclick="addCurrentBookmark()" class="btn-delete" style="color: #fbbf24; border-color: rgba(251,191,36,0.4);">+ Add Here</button>
+                        <button type="button" onclick="exportActiveBookmarks()" class="btn-delete" style="color: #34d399; border-color: rgba(52,211,153,0.4);">Export</button>
+                        <button type="button" onclick="closeBookmarks()" class="btn-delete">Close</button>
+                    </div>
+                </div>
+                <div id="bmStatus" style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;"></div>
+                <div id="bmList" style="display: flex; flex-direction: column; gap: 0.45rem; max-height: 260px; overflow-y: auto;"></div>
+            </div>
+
+            <div id="chaptersPanel" style="display: none; margin-top: 1.25rem; padding-top: 1.25rem; border-top: 1px solid var(--surface-border);">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem; gap: 0.4rem; flex-wrap: wrap;">
+                    <strong id="chBookTitle" style="font-size: 1rem;">Chapters</strong>
+                    <div style="display: flex; gap: 0.4rem;">
+                        <button id="chScanBtn" type="button" onclick="scanActiveChapters()" class="btn-delete" style="color: #f472b6; border-color: rgba(244,114,182,0.4);">Scan Book</button>
+                        <button type="button" onclick="closeChapters()" class="btn-delete">Close</button>
+                    </div>
+                </div>
+                <div id="chStatus" style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.5rem;"></div>
+                <div id="chList" style="display: flex; flex-direction: column; gap: 0.45rem; max-height: 280px; overflow-y: auto;"></div>
+            </div>
 
             <div id="searchPanel" style="display: none; margin-top: 1.25rem; padding-top: 1.25rem; border-top: 1px solid var(--surface-border);">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
@@ -378,6 +406,7 @@
                 <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgDark" type="checkbox"> Dark Mode</label>
                 <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgRotate" type="checkbox"> Rotate 180&deg;</label>
                 <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgKeepPage" type="checkbox"> Keep Page on Sleep</label>
+                <label style="display: flex; align-items: center; gap: 0.4rem;"><input id="cfgParaIndent" type="checkbox"> Paragraph Indent</label>
             </div>
             <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
                 <button id="cfgSaveBtn" type="button" onclick="saveSettings()"
@@ -626,50 +655,92 @@
             return new File([out], safeBase + '.pbt', { type: 'application/octet-stream' });
         }
 
+        function extractTxtToc(text) {
+            const enc = new TextEncoder();
+            const toc = [];
+            let byteOff = 0;
+            const lines = text.split('\n');
+            for (const rawLine of lines) {
+                const line = rawLine.replace(/\r$/, '');
+                const trimmed = line.trim();
+                if (trimmed.length > 0 && trimmed.length <= 64 && toc.length < 256) {
+                    if (/^(chapter|part|book)\s+/i.test(trimmed) || /^(prologue|epilogue|introduction|preface|afterword)(:|$)/i.test(trimmed)) {
+                        const cleanTitle = trimmed.replace(/[\t\r\n]+/g, ' ').slice(0, 72);
+                        toc.push(`${byteOff}\t${cleanTitle}`);
+                    }
+                }
+                byteOff += enc.encode(line).length + 1;
+            }
+            return toc.length >= 2 ? toc.join('\n') : '';
+        }
+
         async function handleFiles() {
-            if (fileInput.files.length === 0) return;
+            const selected = Array.from(fileInput.files || []);
+            if (selected.length === 0) return;
             if (uploadResetTimer) {
                 clearTimeout(uploadResetTimer);
                 uploadResetTimer = null;
             }
-            const file = fileInput.files[0];
-            const lower = file.name.toLowerCase();
             const wantPbt = compressPbtCheckbox.checked && typeof CompressionStream !== 'undefined';
+            progressContainer.style.display = 'block';
+            dropZone.style.display = 'none';
 
-            if (lower.endsWith('.epub') || (lower.endsWith('.txt') && wantPbt)) {
-                progressContainer.style.display = 'block';
-                dropZone.style.display = 'none';
-                progressBar.style.width = '0%';
-                progressBar.style.background = '';
-                progressPercent.textContent = '';
-                try {
+            try {
+                for (let idx = 0; idx < selected.length; idx++) {
+                    const file = selected[idx];
+                    const lower = file.name.toLowerCase();
+                    const prefix = selected.length > 1 ? `[${idx + 1}/${selected.length}] ` : '';
+                    progressBar.style.width = '0%';
+                    progressBar.style.background = '';
+                    progressPercent.textContent = '';
+
                     let targetFile = file;
+                    let tocText = '';
                     if (lower.endsWith('.epub')) {
-                        progressStatus.textContent = 'Converting EPUB...';
-                        targetFile = await convertEpubToTxt(file);
+                        progressStatus.textContent = `${prefix}Converting EPUB...`;
+                        const conv = await convertEpubToTxt(file);
+                        targetFile = conv.file;
+                        tocText = conv.tocText;
                     }
-                    let statusLabel = 'Uploading...';
-                    if (wantPbt) {
+
+                    let statusLabel = `${prefix}Uploading...`;
+                    if ((lower.endsWith('.epub') || lower.endsWith('.txt')) && wantPbt) {
                         const rawBytes = new Uint8Array(await targetFile.arrayBuffer());
+                        if (!lower.endsWith('.epub') && rawBytes.length > 0) {
+                            tocText = extractTxtToc(new TextDecoder('utf-8', { fatal: false }).decode(rawBytes));
+                        }
                         if (rawBytes.length > 0 && rawBytes.length <= 2097152) {
-                            progressStatus.textContent = 'Compressing to .pbt...';
+                            progressStatus.textContent = `${prefix}Compressing to .pbt...`;
                             const baseName = targetFile.name.replace(/\.(txt|epub)$/i, '');
                             const pbtFile = await packToPbt(rawBytes, baseName);
                             const ratio = Math.round((pbtFile.size / Math.max(1, rawBytes.length)) * 100);
-                            statusLabel = `Uploading .pbt (${ratio}% of original)...`;
+                            statusLabel = `${prefix}Uploading .pbt (${ratio}%)...`;
                             targetFile = pbtFile;
                         } else if (rawBytes.length > 2097152) {
-                            statusLabel = 'Book > 2 MB, uploading as plain .txt...';
+                            statusLabel = `${prefix}Uploading .txt (>2 MB)...`;
                         }
+                    } else if (lower.endsWith('.txt')) {
+                        tocText = extractTxtToc(await targetFile.text());
                     }
-                    uploadFile(ensureSafeUploadName(targetFile), false, statusLabel);
-                } catch (err) {
-                    progressStatus.textContent = 'Error: ' + (err.message || err);
-                    progressBar.style.background = '#ef4444';
-                    scheduleUploadReset(3500);
+
+                    const safeFile = ensureSafeUploadName(targetFile);
+                    await uploadFileAsync(safeFile, false, statusLabel);
+                    if (tocText) {
+                        progressStatus.textContent = `${prefix}Saving chapters...`;
+                        await fetch('/toc?file=' + encodeURIComponent(safeFile.name), {
+                            method: 'POST',
+                            body: tocText
+                        }).catch(() => {});
+                    }
                 }
-            } else {
-                uploadFile(ensureSafeUploadName(file));
+                progressStatus.textContent = 'Complete!';
+                toast.textContent = selected.length > 1 ? `Uploaded ${selected.length} files!` : 'Upload Complete!';
+                toast.classList.add('show');
+                setTimeout(() => window.location.reload(), 1200);
+            } catch (err) {
+                progressStatus.textContent = 'Error: ' + ((err && err.message) || err);
+                progressBar.style.background = '#ef4444';
+                scheduleUploadReset(3500);
             }
         }
 
@@ -734,11 +805,14 @@
             return out.join('/');
         }
 
-        function htmlToPlainText(html) {
+        function htmlToChapterData(html, fallbackTitle) {
             const doc = new DOMParser().parseFromString(html, 'text/html');
+            const headingEl = doc.querySelector('h1, h2, h3, title');
+            const heading = headingEl ? headingEl.textContent.replace(/\s+/g, ' ').trim() : '';
+            const title = (heading || fallbackTitle).replace(/[\t\r\n]+/g, ' ').slice(0, 72);
             doc.querySelectorAll('script, style').forEach(el => el.remove());
             const body = doc.body || doc.documentElement;
-            if (!body) return '';
+            if (!body) return { title, text: '' };
             const blocks = [];
             const walk = (node) => {
                 if (node.nodeType === 3) {
@@ -755,7 +829,8 @@
                 if (isBlock) blocks.push('\n\n');
             };
             walk(body);
-            return blocks.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+            const text = blocks.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+            return { title, text };
         }
 
         async function convertEpubToTxt(file) {
@@ -787,70 +862,62 @@
                 if (idref) spineIds.push(idref);
             });
             const baseDir = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/')) : '';
+            const enc = new TextEncoder();
             const chapters = [];
-            for (const id of spineIds) {
-                const href = manifest.get(id);
+            const tocLines = [];
+            let byteOff = 0;
+            for (let i = 0; i < spineIds.length; i++) {
+                const href = manifest.get(spineIds[i]);
                 if (!href) continue;
                 const xhtml = await zip.readText(resolvePath(baseDir, href));
                 if (!xhtml) continue;
-                const txt = htmlToPlainText(xhtml);
-                if (txt) chapters.push(txt);
+                const { title, text } = htmlToChapterData(xhtml, `Section ${chapters.length + 1}`);
+                if (!text) continue;
+                if (chapters.length > 0) byteOff += 2; // '\n\n' separator
+                if (tocLines.length < 256) tocLines.push(`${byteOff}\t${title}`);
+                chapters.push(text);
+                byteOff += enc.encode(text).length;
             }
             if (chapters.length === 0) throw new Error('No readable text found');
             const baseName = truncateUtf8Bytes(file.name.replace(/\.epub$/i, ''), 58);
-            return new File([chapters.join('\n\n')], baseName + '.txt', { type: 'text/plain' });
+            return {
+                file: new File([chapters.join('\n\n')], baseName + '.txt', { type: 'text/plain' }),
+                tocText: tocLines.length >= 2 ? tocLines.join('\n') : ''
+            };
         }
 
-        function uploadFile(file, overwrite = false, initialStatus = 'Uploading...') {
-            if (uploadResetTimer) {
-                clearTimeout(uploadResetTimer);
-                uploadResetTimer = null;
-            }
-            progressContainer.style.display = 'block';
-            dropZone.style.display = 'none';
-            progressBar.style.width = '0%';
-            progressBar.style.background = '';
-            progressPercent.textContent = '0%';
-            progressStatus.textContent = initialStatus;
+        function uploadFileAsync(file, overwrite = false, initialStatus = 'Uploading...') {
+            return new Promise((resolve, reject) => {
+                progressContainer.style.display = 'block';
+                dropZone.style.display = 'none';
+                progressBar.style.width = '0%';
+                progressBar.style.background = '';
+                progressPercent.textContent = '0%';
+                progressStatus.textContent = initialStatus;
 
-            const xhr = new XMLHttpRequest();
-
-            xhr.upload.addEventListener('progress', (e) => {
-                if (e.lengthComputable) {
-                    const percent = Math.round((e.loaded / e.total) * 100);
-                    progressBar.style.width = percent + '%';
-                    progressPercent.textContent = percent + '%';
-                    if (percent === 100) {
-                        progressStatus.textContent = 'Saving to device...';
+                const xhr = new XMLHttpRequest();
+                xhr.upload.addEventListener('progress', (e) => {
+                    if (e.lengthComputable) {
+                        const percent = Math.round((e.loaded / e.total) * 100);
+                        progressBar.style.width = percent + '%';
+                        progressPercent.textContent = percent + '%';
+                        if (percent === 100) {
+                            progressStatus.textContent = 'Saving to device...';
+                        }
                     }
-                }
+                });
+                xhr.addEventListener('load', () => {
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        resolve();
+                    } else {
+                        reject(new Error(xhr.responseText || ('Error: ' + xhr.statusText)));
+                    }
+                });
+                xhr.addEventListener('error', () => reject(new Error('Network Error')));
+                xhr.open('POST', '/upload?file=' + encodeURIComponent(file.name) + (overwrite ? '&overwrite=1' : ''), true);
+                xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+                xhr.send(file);
             });
-
-            xhr.addEventListener('load', () => {
-                if (xhr.status >= 200 && xhr.status < 300) {
-                    progressStatus.textContent = 'Complete!';
-                    toast.textContent = 'Upload Complete!';
-                    toast.classList.add('show');
-                    setTimeout(() => {
-                        window.location.reload();
-                    }, 1500);
-                } else {
-                    progressStatus.textContent = xhr.responseText || ('Error: ' + xhr.statusText);
-                    progressPercent.textContent = '';
-                    progressBar.style.background = '#ef4444';
-                    scheduleUploadReset(3000);
-                }
-            });
-
-            xhr.addEventListener('error', () => {
-                progressStatus.textContent = 'Network Error';
-                progressBar.style.background = '#ef4444';
-                scheduleUploadReset(3000);
-            });
-
-            xhr.open('POST', '/upload?file=' + encodeURIComponent(file.name) + (overwrite ? '&overwrite=1' : ''), true);
-            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-            xhr.send(file);
         }
 
         function resetUploadUI() {
@@ -919,6 +986,179 @@
 
         function downloadBook(filename) {
             window.location.href = '/book-text?file=' + encodeURIComponent(filename) + '&download=1';
+        }
+
+        let bmBookName = '';
+        let bmBookOffset = 0;
+        let bmBookPct = 0;
+
+        async function openBookmarks(filename, offset, pct) {
+            bmBookName = filename;
+            bmBookOffset = offset;
+            bmBookPct = pct;
+            const panel = document.getElementById('bookmarksPanel');
+            const list = document.getElementById('bmList');
+            const status = document.getElementById('bmStatus');
+            document.getElementById('bmBookTitle').textContent = `Bookmarks: "${filename}"`;
+            panel.style.display = 'block';
+            list.innerHTML = '';
+            status.textContent = 'Loading bookmarks...';
+            panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            try {
+                const res = await fetch('/bookmarks?format=json&file=' + encodeURIComponent(filename));
+                if (!res.ok) throw new Error(await res.text());
+                const marks = await res.json();
+                if (!Array.isArray(marks) || marks.length === 0) {
+                    status.textContent = 'No bookmarks yet. Use "+ Add Here" to bookmark your current position.';
+                    return;
+                }
+                status.textContent = `${marks.length} bookmark${marks.length === 1 ? '' : 's'}:`;
+                for (const bm of marks) {
+                    const row = document.createElement('div');
+                    row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:0.5rem;padding:0.5rem 0.75rem;border-radius:10px;border:1px solid var(--surface-border);background:rgba(255,255,255,0.03);';
+                    const jumpBtn = document.createElement('button');
+                    jumpBtn.type = 'button';
+                    jumpBtn.style.cssText = 'flex:1;text-align:left;background:none;border:none;color:var(--text-main);cursor:pointer;font-size:0.9rem;padding:0;';
+                    jumpBtn.textContent = `[${bm.pct}%] ${bm.label}`;
+                    jumpBtn.onclick = () => jumpToOffset(filename, bm.offset, bm.pct);
+                    const delBtn = document.createElement('button');
+                    delBtn.type = 'button';
+                    delBtn.className = 'btn-delete';
+                    delBtn.textContent = 'Del';
+                    delBtn.onclick = async () => {
+                        const r = await fetch(`/bookmarks/del?file=${encodeURIComponent(filename)}&offset=${bm.offset}`, { method: 'POST' });
+                        if (r.ok) openBookmarks(filename, bmBookOffset, bmBookPct);
+                        else alert(await r.text() || 'Failed to delete bookmark.');
+                    };
+                    row.appendChild(jumpBtn);
+                    row.appendChild(delBtn);
+                    list.appendChild(row);
+                }
+            } catch (err) {
+                status.textContent = 'Failed to load bookmarks: ' + ((err && err.message) || err);
+            }
+        }
+
+        async function addCurrentBookmark() {
+            if (!bmBookName) return;
+            const label = prompt(`Bookmark label at ${bmBookPct}%:`, `Saved (${bmBookPct}%)`);
+            if (label === null) return;
+            const res = await fetch(`/bookmarks/add?file=${encodeURIComponent(bmBookName)}&offset=${bmBookOffset}&label=${encodeURIComponent(label.trim())}`, { method: 'POST' });
+            if (res.ok) openBookmarks(bmBookName, bmBookOffset, bmBookPct);
+            else alert(await res.text() || 'Failed to add bookmark.');
+        }
+
+        function exportActiveBookmarks() {
+            if (bmBookName) downloadBookmarks(bmBookName);
+        }
+
+        function closeBookmarks() {
+            document.getElementById('bookmarksPanel').style.display = 'none';
+        }
+
+        let chBookName = '';
+        function renderChaptersList(filename, chapters) {
+            const list = document.getElementById('chList');
+            const status = document.getElementById('chStatus');
+            list.innerHTML = '';
+            if (!Array.isArray(chapters) || chapters.length === 0) {
+                status.textContent = 'No chapters stored yet. Click "Scan Book" to detect headings.';
+                return;
+            }
+            status.textContent = `${chapters.length} chapter${chapters.length === 1 ? '' : 's'} (click to jump):`;
+            for (const ch of chapters) {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.style.cssText = 'text-align:left;padding:0.55rem 0.8rem;border-radius:10px;border:1px solid var(--surface-border);background:rgba(255,255,255,0.03);color:var(--text-main);cursor:pointer;font-size:0.9rem;';
+                btn.textContent = `[${ch.pct}%] ${ch.title}`;
+                btn.onclick = () => jumpToOffset(filename, ch.offset, ch.pct);
+                list.appendChild(btn);
+            }
+        }
+
+        async function openChapters(filename) {
+            chBookName = filename;
+            const panel = document.getElementById('chaptersPanel');
+            const list = document.getElementById('chList');
+            const status = document.getElementById('chStatus');
+            document.getElementById('chBookTitle').textContent = `Chapters: "${filename}"`;
+            panel.style.display = 'block';
+            list.innerHTML = '';
+            status.textContent = 'Loading chapters...';
+            panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            try {
+                const res = await fetch('/toc?file=' + encodeURIComponent(filename));
+                if (!res.ok) throw new Error(await res.text());
+                renderChaptersList(filename, await res.json());
+            } catch (err) {
+                status.textContent = 'Failed to load chapters: ' + ((err && err.message) || err);
+            }
+        }
+
+        async function scanActiveChapters() {
+            if (!chBookName) return;
+            const btn = document.getElementById('chScanBtn');
+            const status = document.getElementById('chStatus');
+            btn.disabled = true;
+            btn.textContent = 'Scanning...';
+            status.textContent = 'Scanning book for chapter headings...';
+            try {
+                const res = await fetch('/toc/scan?file=' + encodeURIComponent(chBookName), { method: 'POST' });
+                if (!res.ok) throw new Error(await res.text());
+                const chapters = await res.json();
+                renderChaptersList(chBookName, chapters);
+                toast.textContent = chapters.length > 0 ? `Found ${chapters.length} chapters!` : 'No chapter headings found.';
+                toast.classList.add('show');
+                setTimeout(() => toast.classList.remove('show'), 2500);
+            } catch (err) {
+                status.textContent = 'Scan failed: ' + ((err && err.message) || err);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Scan Book';
+            }
+        }
+
+        function closeChapters() {
+            document.getElementById('chaptersPanel').style.display = 'none';
+        }
+
+        async function indexBook(filename, btn) {
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = 'Indexing...';
+            }
+            try {
+                const res = await fetch('/index?file=' + encodeURIComponent(filename), { method: 'POST' });
+                const msg = await res.text();
+                if (res.ok) {
+                    toast.textContent = msg || 'Indexed!';
+                    toast.classList.add('show');
+                    setTimeout(() => window.location.reload(), 900);
+                } else {
+                    alert(msg || 'Failed to index book.');
+                    if (btn) { btn.disabled = false; btn.textContent = 'Index'; }
+                }
+            } catch (_) {
+                alert('Network error while indexing book.');
+                if (btn) { btn.disabled = false; btn.textContent = 'Index'; }
+            }
+        }
+
+        async function clearCaches() {
+            if (!confirm('Clear all cached page tables (.pc)? Total page counts will re-index as you read or press Index.')) return;
+            try {
+                const res = await fetch('/clear-caches', { method: 'POST' });
+                const msg = await res.text();
+                if (res.ok) {
+                    toast.textContent = msg || 'Caches cleared!';
+                    toast.classList.add('show');
+                    setTimeout(() => window.location.reload(), 900);
+                } else {
+                    alert(msg || 'Failed to clear caches.');
+                }
+            } catch (_) {
+                alert('Network error while clearing caches.');
+            }
         }
 
         function downloadBookmarks(filename) {
@@ -1332,7 +1572,7 @@
 
         let initialLayoutKey = '';
         function getLayoutKey(s) {
-            return `${s.font_family}:${s.font_size}:${s.line_spacing}:${s.margins}:${s.status_bar_mode}:${s.half_para_gaps}:${s.bionic_reading}`;
+            return `${s.font_family}:${s.font_size}:${s.line_spacing}:${s.margins}:${s.status_bar_mode}:${s.half_para_gaps}:${s.bionic_reading}:${s.para_indent}`;
         }
 
         async function loadSettings() {
@@ -1353,6 +1593,7 @@
                 document.getElementById('cfgDark').checked = Boolean(s.dark_mode);
                 document.getElementById('cfgRotate').checked = Boolean(s.rotate_180);
                 document.getElementById('cfgKeepPage').checked = Boolean(s.keep_page_on_sleep);
+                document.getElementById('cfgParaIndent').checked = Boolean(s.para_indent);
                 initialLayoutKey = getLayoutKey(s);
             } catch (_) {
                 status.textContent = 'Could not load current settings.';
@@ -1374,7 +1615,8 @@
                 bionic_reading: document.getElementById('cfgBionic').checked,
                 dark_mode: document.getElementById('cfgDark').checked,
                 rotate_180: document.getElementById('cfgRotate').checked,
-                keep_page_on_sleep: document.getElementById('cfgKeepPage').checked
+                keep_page_on_sleep: document.getElementById('cfgKeepPage').checked,
+                para_indent: document.getElementById('cfgParaIndent').checked
             };
             const q = new URLSearchParams({
                 ff: String(payload.font_family),
@@ -1388,7 +1630,8 @@
                 br: payload.bionic_reading ? '1' : '0',
                 dm: payload.dark_mode ? '1' : '0',
                 rt: payload.rotate_180 ? '1' : '0',
-                kp: payload.keep_page_on_sleep ? '1' : '0'
+                kp: payload.keep_page_on_sleep ? '1' : '0',
+                pi: payload.para_indent ? '1' : '0'
             });
             btn.disabled = true;
             status.textContent = 'Saving settings...';
@@ -1423,7 +1666,7 @@
                 if (!res.ok) return;
                 const d = await res.json();
                 const batIcon = d.battery_charging ? '⚡' : '';
-                el.innerHTML = ` &bull; v${d.version} &bull; ${batIcon}${d.battery_pct}% bat &bull; ${d.pages_read} pages read &bull; ${d.button_presses} presses`;
+                el.innerHTML = ` &bull; v${d.version} &bull; ${batIcon}${d.battery_pct}% bat &bull; ${d.pages_read} pages read &bull; ${d.total_sessions} sessions &bull; ${d.button_presses} presses`;
             } catch (_) {}
         }
 

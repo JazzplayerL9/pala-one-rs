@@ -71,7 +71,7 @@ fn read_progress_pct(
     pala_core::progress_percent(offset, logical_size) as usize
 }
 
-fn format_book_label(filename: &str, pct: usize) -> String {
+fn format_book_label(filename: &str, pct: usize, is_recent: bool) -> String {
     let stem = filename
         .strip_suffix(".txt")
         .or_else(|| filename.strip_suffix(".pbt"))
@@ -79,14 +79,16 @@ fn format_book_label(filename: &str, pct: usize) -> String {
         .or_else(|| filename.strip_suffix(".PBT"))
         .unwrap_or(filename);
     // Text starts at x=14 on a 250px wide screen -> 230px budget with right margin
-    let max_px = 230;
+    let prefix = if is_recent { "* " } else { "" };
+    let max_px = 230 - crate::ui::fonts::measure_menu_bold_px(prefix);
     if pct > 0 {
         let suffix = format!(" ({pct}%)");
         let suffix_px = crate::ui::fonts::measure_menu_bold_px(&suffix);
         let short = crate::ui::fonts::truncate_menu_label(stem, (max_px - suffix_px).max(20));
-        format!("{short}{suffix}")
+        format!("{prefix}{short}{suffix}")
     } else {
-        crate::ui::fonts::truncate_menu_label(stem, max_px)
+        let short = crate::ui::fonts::truncate_menu_label(stem, max_px.max(20));
+        format!("{prefix}{short}")
     }
 }
 
@@ -121,11 +123,13 @@ impl Screen for BookListScreen {
                     .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
             });
 
+            let last_book = crate::settings::load_last_book(fs);
             self.books = names
                 .into_iter()
                 .map(|filename| {
                     let pct = read_progress_pct(fs, &filename);
-                    let label = format_book_label(&filename, pct);
+                    let is_recent = last_book.as_deref() == Some(filename.as_str());
+                    let label = format_book_label(&filename, pct, is_recent);
                     BookEntry { filename, label }
                 })
                 .collect();
