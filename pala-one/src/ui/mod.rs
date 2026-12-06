@@ -4,20 +4,29 @@ use embedded_graphics::{pixelcolor::BinaryColor, prelude::*, text::Text};
 use heltec_wireless_paper::HeltecDisplay;
 use u8g2_fonts::{U8g2TextStyle, fonts as u8g2_builtin};
 
+/// Home library menu screen.
 pub mod library;
+/// Book reader screen, pagination cache, overlays, and text layout engine.
 pub mod reader;
+/// Alphabetical book selection screen.
 pub mod book_list;
+/// Wi-Fi upload and Improv provisioning status screen.
 pub mod upload;
+/// Top status bar chrome with title and battery indicator.
 pub mod statusbar;
+/// Typography and system settings menu screen.
 pub mod settings;
+/// Lifetime reading telemetry summary screen.
 pub mod statistics;
 pub mod sleep_icon;
+/// Firmware version and single-button gesture guide screen.
 pub mod about;
+/// Two-step `LittleFS` mount recovery screen.
 pub mod storage_recovery;
-pub mod fonts;
+pub(crate) mod fonts;
 
 #[must_use]
-pub const fn theme_colors(dark_mode: bool) -> (BinaryColor, BinaryColor) {
+pub(crate) const fn theme_colors(dark_mode: bool) -> (BinaryColor, BinaryColor) {
     if dark_mode {
         (BinaryColor::On, BinaryColor::Off)
     } else {
@@ -26,7 +35,7 @@ pub const fn theme_colors(dark_mode: bool) -> (BinaryColor, BinaryColor) {
 }
 
 #[must_use]
-pub fn strip_book_extension(filename: &str) -> &str {
+pub(crate) fn strip_book_extension(filename: &str) -> &str {
     if pala_core::pbt::is_book_filename(filename) {
         &filename[..filename.len() - 4]
     } else {
@@ -35,7 +44,7 @@ pub fn strip_book_extension(filename: &str) -> &str {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_cursor_list<'a, F>(
+pub(crate) fn draw_cursor_list<'a, F>(
     display: &mut HeltecDisplay,
     fg_color: BinaryColor,
     count: usize,
@@ -72,6 +81,7 @@ where
     Ok(())
 }
 
+/// Common lifecycle and input contract implemented by all interactive UI screens.
 pub trait Screen {
     /// Return the title of the screen to be displayed in the status bar
     fn title(&self) -> &str;
@@ -91,19 +101,32 @@ pub trait Screen {
     fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, stats: &mut crate::statistics::Statistics) -> ButtonAction;
 }
 
+/// Refresh or navigation action returned by [`Screen::on_button`].
 pub enum ButtonAction {
+    /// No display update or navigation needed.
     None,
+    /// Fast partial e-ink refresh of the current screen.
     Redraw,
+    /// Full anti-ghosting waveform refresh of the current screen.
     FullRedraw,
+    /// Transition to another [`ScreenType`].
     Switch(ScreenType),
 }
 
+/// Destination screen identifier for [`ButtonAction::Switch`].
 pub enum ScreenType {
+    /// Top-level Library menu.
     Library,
+    /// Scrollable book browser.
     BookList,
+    /// E-book reader opened on the contained filename.
     Reader(String),
+    /// Wi-Fi web portal upload screen.
     Upload,
+    /// Settings configuration list.
     Settings,
+    /// Reading statistics summary.
     Statistics,
+    /// Firmware info and controls cheat sheet.
     About,
 }

@@ -72,11 +72,16 @@ pub fn battery_percent_from_ocv_mv(mv: u32) -> u8 {
     0
 }
 
+/// Filtered battery telemetry snapshot returned by [`BatteryMonitor`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatteryStatus {
+    /// Smoothed state-of-charge percentage (`0..=100`).
     pub percent: u8,
+    /// Filtered battery terminal voltage in millivolts.
     pub voltage_mv: u32,
+    /// `true` while charging or recently jumped on USB power.
     pub charging: bool,
+    /// `true` when battery percentage is at or below the low-battery hysteresis threshold.
     pub low: bool,
 }
 
@@ -117,6 +122,7 @@ impl Default for BatteryMonitor {
 }
 
 impl BatteryMonitor {
+    /// Construct an uninitialized battery monitor ready for the first ADC reading.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -197,6 +203,7 @@ impl BatteryMonitor {
         self.status()
     }
 
+    /// Return the latest filtered [`BatteryStatus`] snapshot without sampling the ADC.
     #[must_use]
     pub const fn status(&self) -> BatteryStatus {
         BatteryStatus {

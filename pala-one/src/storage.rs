@@ -22,7 +22,7 @@ pub fn read_all(file: &littlefs2::fs::File<'_, '_, PalaStorage>, buf: &mut [u8])
 }
 
 /// Write `data` to `path`, creating or truncating the file. Returns `true` on success.
-pub fn write_truncate(
+pub(crate) fn write_truncate(
     fs: &littlefs2::fs::Filesystem<'_, PalaStorage>,
     path: &littlefs2::path::Path,
     data: &[u8],
@@ -38,13 +38,14 @@ pub fn write_truncate(
     .is_ok()
 }
 
-pub const BLOCK_SIZE: usize = 4096;
-pub const READ_SIZE: usize = 128;
-pub const WRITE_SIZE: usize = 128;
-pub const STORAGE_OFFSET: usize = 0x0018_0000;
-pub const STORAGE_SIZE: usize = 0x0068_0000;
-pub const BLOCK_COUNT: usize = STORAGE_SIZE / BLOCK_SIZE;
+pub(crate) const BLOCK_SIZE: usize = 4096;
+const READ_SIZE: usize = 128;
+const WRITE_SIZE: usize = 128;
+const STORAGE_OFFSET: usize = 0x0018_0000;
+const STORAGE_SIZE: usize = 0x0068_0000;
+const BLOCK_COUNT: usize = STORAGE_SIZE / BLOCK_SIZE;
 
+/// `LittleFS` block device wrapping `esp_storage::FlashStorage` over the `spiffs` partition.
 pub struct PalaStorage {
     flash: FlashStorage,
 }
@@ -56,6 +57,7 @@ impl Default for PalaStorage {
 }
 
 impl PalaStorage {
+    /// Construct a new [`PalaStorage`] driver bound to internal SPI flash.
     #[must_use]
     pub fn new() -> Self {
         Self {

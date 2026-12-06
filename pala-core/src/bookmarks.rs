@@ -1,9 +1,12 @@
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write as _;
 
+/// A single saved reading bookmark pointing to an exact byte offset in a book.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bookmark {
+    /// Logical UTF-8 byte offset of the bookmarked page start.
     pub offset: usize,
+    /// Human-readable snippet or label shown in bookmark menus.
     pub label: String,
 }
 

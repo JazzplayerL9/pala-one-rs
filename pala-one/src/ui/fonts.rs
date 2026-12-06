@@ -190,17 +190,6 @@ impl ReaderFont {
             )
             .map_or(0, |d| d.advance.x)
     }
-
-    /// Draw a regular-weight string at baseline `pos`.
-    pub fn draw_regular(&self, text: &str, pos: Point, fg: BinaryColor, display: &mut HeltecDisplay) {
-        let _ = self.regular.render(
-            text,
-            pos,
-            VerticalPosition::Baseline,
-            FontColor::Transparent(fg),
-            display,
-        );
-    }
 }
 
 /// Byte length of the leading bold prefix for Bionic Reading (`0` if word shouldn't split).

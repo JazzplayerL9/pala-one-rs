@@ -10,38 +10,56 @@ use log::{info, warn};
 
 use crate::display::HeltecDisplay;
 
+/// Hardware revision of the Heltec Wireless Paper board.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BoardRevision {
+    /// Original v1.1 panel and power-sequence timing.
     V1_1,
+    /// Revised v1.2 panel with faster partial-update LUT support.
     V1_2,
 }
 
+/// Owned peripheral handles and display driver for the Heltec Wireless Paper board.
 pub struct HeltecWirelessPaper<'d> {
+    /// 250×122 monochrome e-paper display driver.
     pub display: HeltecDisplay<'d>,
+    /// User push-button (`GPIO0`, active low).
     pub button: Input<'d>,
+    /// `ADC2` peripheral handle used for battery voltage sampling.
     pub adc2: Option<esp_hal::peripherals::ADC2<'d>>,
+    /// Battery voltage divider analog pin (`GPIO20`, `2:1` resistor divider).
     pub battery_adc: Option<esp_hal::peripherals::GPIO20<'d>>,
+    /// Battery divider enable pin (`GPIO19`, driven low only during measurement).
     pub battery_ctrl: Flex<'d>,
+    /// External peripheral power rail enable (`GPIO45`, active low).
     pub vext: Output<'d>,
+    /// USB/serial `UART0` peripheral handle for Improv provisioning.
     pub uart0: Option<esp_hal::peripherals::UART0<'d>>,
+    /// `UART0` TX pin (`GPIO43`).
     pub tx_pin: Option<esp_hal::peripherals::GPIO43<'d>>,
+    /// `UART0` RX pin (`GPIO44`).
     pub rx_pin: Option<esp_hal::peripherals::GPIO44<'d>>,
-    
-    // Configured LoRa SPI Bus
+
+    /// Configured SX1262 `LoRa` `SPI3` bus.
     pub lora_spi: Spi<'d, Blocking>,
-    // LoRa Control Pins
+    /// SX1262 `LoRa` SPI chip select (`GPIO8`).
     pub lora_cs: Output<'d>,
+    /// SX1262 `LoRa` hardware reset (`GPIO12`).
     pub lora_rst: Output<'d>,
+    /// SX1262 `LoRa` busy indicator (`GPIO13`).
     pub lora_busy: Input<'d>,
+    /// SX1262 `LoRa` DIO1 interrupt line (`GPIO14`).
     pub lora_dio1: Input<'d>,
-    
-    // Onboard LED
+
+    /// Onboard status LED (`GPIO18`).
     pub led: Output<'d>,
-    
+
+    /// Configured board hardware revision (`V1_1` or `V1_2`).
     pub revision: BoardRevision,
 }
 
 impl HeltecWirelessPaper<'_> {
+    /// Initialize all board peripherals, power down the SX1262 radio, and reset/init the e-ink panel.
     #[must_use]
     pub fn new(peripherals: Peripherals, revision: BoardRevision) -> Self {
         reset_rtc_pads_on_boot();

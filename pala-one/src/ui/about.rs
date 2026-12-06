@@ -5,6 +5,7 @@ use u8g2_fonts::{fonts, U8g2TextStyle};
 use super::{ButtonAction, Screen, ScreenType};
 use crate::input::ButtonEvent;
 
+/// Firmware version and button control reference screen.
 pub struct AboutScreen {}
 
 impl Default for AboutScreen {
@@ -14,6 +15,7 @@ impl Default for AboutScreen {
 }
 
 impl AboutScreen {
+    /// Construct an [`AboutScreen`].
     #[must_use]
     pub fn new() -> Self {
         Self {}

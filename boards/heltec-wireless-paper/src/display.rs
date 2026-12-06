@@ -11,25 +11,29 @@ use embedded_graphics::{
 
 use crate::board::BoardRevision;
 
+/// Exclusive SPI device type driving the e-paper controller.
 pub type EpaperSpi<'d> = ExclusiveDevice<
     Spi<'d, Blocking>,
     Output<'d>,
     Delay,
 >;
 
+/// Error returned by SPI e-paper transfers.
 pub type DisplayError = DeviceError<esp_hal::spi::Error, core::convert::Infallible>;
 
+/// Stateful `embedded-graphics` framebuffer driver for the 250×122 monochrome e-paper display.
 pub struct HeltecDisplay<'d> {
-    pub spi: EpaperSpi<'d>,
-    pub busy: Input<'d>,
-    pub rst: Output<'d>,
-    pub dc: Output<'d>,
-    pub buffer: [u8; 4000],
-    pub revision: BoardRevision,
-    pub rotated: bool,
+    spi: EpaperSpi<'d>,
+    busy: Input<'d>,
+    pub(crate) rst: Output<'d>,
+    pub(crate) dc: Output<'d>,
+    buffer: [u8; 4000],
+    revision: BoardRevision,
+    rotated: bool,
 }
 
 impl<'d> HeltecDisplay<'d> {
+    /// Construct a new display driver over `spi` and its control pins for `revision`.
     #[must_use]
     pub fn new(
         spi: EpaperSpi<'d>,
@@ -49,23 +53,24 @@ impl<'d> HeltecDisplay<'d> {
         }
     }
 
+    /// Enable or disable 180-degree framebuffer rotation (`(249 - x, 121 - y)`).
     pub fn set_rotated(&mut self, rotated: bool) {
         self.rotated = rotated;
     }
 
-    pub fn send_command(&mut self, cmd: u8) -> Result<(), DisplayError> {
+    fn send_command(&mut self, cmd: u8) -> Result<(), DisplayError> {
         self.dc.set_low();
         embedded_hal::spi::SpiDevice::write(&mut self.spi, &[cmd])?;
         Ok(())
     }
 
-    pub fn send_data(&mut self, data: &[u8]) -> Result<(), DisplayError> {
+    fn send_data(&mut self, data: &[u8]) -> Result<(), DisplayError> {
         self.dc.set_high();
         embedded_hal::spi::SpiDevice::write(&mut self.spi, data)?;
         Ok(())
     }
 
-    pub fn reset(&mut self, delay: &mut Delay) -> Result<(), DisplayError> {
+    fn reset(&mut self, delay: &mut Delay) -> Result<(), DisplayError> {
         self.rst.set_low();
         delay.delay_ms(10);
         self.rst.set_high();
@@ -77,7 +82,7 @@ impl<'d> HeltecDisplay<'d> {
         Ok(())
     }
 
-    pub fn wait_until_idle(&self) {
+    fn wait_until_idle(&self) {
         let start = esp_hal::time::Instant::now();
         let timeout = esp_hal::time::Duration::from_secs(5);
         match self.revision {
@@ -128,6 +133,7 @@ impl<'d> HeltecDisplay<'d> {
         Ok(())
     }
 
+    /// Reset and configure the e-ink controller registers for the active board revision.
     pub fn init(&mut self, delay: &mut Delay) -> Result<(), DisplayError> {
         self.reset(delay)?;
 
@@ -147,15 +153,18 @@ impl<'d> HeltecDisplay<'d> {
         Ok(())
     }
 
+    /// Fill the entire 4000-byte RAM framebuffer with `color`.
     pub fn clear_buffer(&mut self, color: BinaryColor) {
         let val = if color.is_on() { 0xFF } else { 0x00 };
         self.buffer.fill(val);
     }
 
+    /// Perform a full anti-ghosting waveform display refresh from the current framebuffer.
     pub fn refresh(&mut self) -> Result<(), DisplayError> {
         self.do_refresh(false)
     }
 
+    /// Perform a fast partial display refresh and sync the previous-frame buffer on v1.2 panels.
     pub fn refresh_fast(&mut self) -> Result<(), DisplayError> {
         self.do_refresh(true)
     }

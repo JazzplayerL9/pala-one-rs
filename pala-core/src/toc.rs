@@ -8,9 +8,12 @@ pub const MAX_TOC_ENTRIES: usize = 256;
 
 const MAX_TITLE_BYTES: usize = 80;
 
+/// Single chapter or section heading entry stored in `/.<book>.toc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TocEntry {
+    /// Logical UTF-8 byte offset where the chapter starts.
     pub offset: usize,
+    /// Sanitized single-line chapter title (capped at 80 bytes).
     pub title: String,
 }
 

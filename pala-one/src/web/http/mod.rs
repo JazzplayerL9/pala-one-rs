@@ -1041,7 +1041,7 @@ impl HttpServer {
                         PbtValidationStep::InProgress => {
                             had_activity = true;
                         }
-                        PbtValidationStep::Valid(_) => {
+                        PbtValidationStep::Valid => {
                             had_activity = true;
                             conn.state = HttpState::SendingResponse {
                                 response: text_response("200 OK", "OK"),

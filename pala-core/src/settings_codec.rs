@@ -1,21 +1,37 @@
+/// Persistent user preferences and typography configuration (`/.settings`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct DeviceSettings {
-    pub font_size: u8,         // 0=8pt, 1=10pt, 2=12pt, 3=14pt
-    pub sleep_timeout: u8,     // Minutes: 1, 2, 5, 15, 30, 0=Never
-    pub dark_mode: bool,       // true=Black bg, false=White bg
-    pub margins: u8,           // 0=Narrow, 1=Normal, 2=Wide
-    pub is_locked: bool,       // true=Screen is locked
-    pub rotate_180: bool,      // true=Rotate display 180 degrees
-    pub status_bar_mode: u8,   // 0=Full, 1=Minimal, 2=Hidden
-    pub line_spacing: u8,      // 0..=3 extra pixels between lines
-    pub half_para_gaps: bool,  // true=Half-height blank lines between paragraphs
-    pub bionic_reading: bool,  // true=Bold leading ~40% of each word
-    pub font_family: u8,       // 0=Helvetica, 1=OpenDyslexic
-    pub keep_page_on_sleep: bool, // true=Keep current reading page instead of screensaver
-    pub full_refresh_every: u8,   // 0=Off, 10, 20, 50 fast refreshes between full refreshes
-    pub para_indent: bool,        // true=12px first-line paragraph indent
-    pub justify: bool,            // true=Full-justify wrapped prose lines
+    /// Font size preset (`0` = 8pt, `1` = 10pt, `2` = 12pt, `3` = 14pt).
+    pub font_size: u8,
+    /// Inactivity sleep timeout in minutes (`1`, `2`, `5`, `15`, `30`, or `0` = Never).
+    pub sleep_timeout: u8,
+    /// Polarity inversion (`true` = white text on black background).
+    pub dark_mode: bool,
+    /// Horizontal reading margins (`0` = Narrow, `1` = Normal, `2` = Wide).
+    pub margins: u8,
+    /// Whether the device requires a wake-hold unlock sequence.
+    pub is_locked: bool,
+    /// Rotate the 250×122 display framebuffer by 180 degrees.
+    pub rotate_180: bool,
+    /// Reading status bar visibility (`0` = Full, `1` = Minimal, `2` = Hidden).
+    pub status_bar_mode: u8,
+    /// Extra pixel spacing added between wrapped lines (`0..=3`).
+    pub line_spacing: u8,
+    /// Render half-height blank lines between paragraphs.
+    pub half_para_gaps: bool,
+    /// Bold the leading ~40% of each word for Bionic Reading.
+    pub bionic_reading: bool,
+    /// Reader font family (`0` = Helvetica, `1` = `OpenDyslexic`).
+    pub font_family: u8,
+    /// Keep the active reading page visible when entering deep sleep.
+    pub keep_page_on_sleep: bool,
+    /// Fast-refresh interval between full anti-ghosting refreshes (`0` = Off, `10`, `20`, `50`).
+    pub full_refresh_every: u8,
+    /// Indent the first line of wrapped paragraphs by 12 px.
+    pub para_indent: bool,
+    /// Full-justify eligible wrapped prose lines.
+    pub justify: bool,
 }
 
 impl Default for DeviceSettings {
@@ -41,6 +57,7 @@ impl Default for DeviceSettings {
 }
 
 impl DeviceSettings {
+    /// Binary payload size in bytes (`15`) for current [`DeviceSettings`] records.
     pub const SERIALIZED_LEN: usize = 15;
 
     const fn normalize_sleep_timeout(raw: u8) -> u8 {
@@ -57,6 +74,7 @@ impl DeviceSettings {
         }
     }
 
+    /// Decode `DeviceSettings` from `4..=15` bytes, normalizing out-of-range values.
     #[must_use]
     pub fn from_bytes(buf: &[u8]) -> Self {
         let mut settings = Self::default();
@@ -102,6 +120,7 @@ impl DeviceSettings {
         settings
     }
 
+    /// Encode normalized settings into a fixed 15-byte payload.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; Self::SERIALIZED_LEN] {
         [

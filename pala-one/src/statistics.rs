@@ -1,17 +1,25 @@
 use littlefs2::fs::Filesystem;
 use crate::storage::{PalaStorage, read_all, write_truncate};
 
+/// Persistent lifetime e-reader telemetry stored in `/.statistics`.
 #[derive(Clone, Copy, Default)]
 pub struct Statistics {
+    /// Cumulative pages turned forward across all books.
     pub pages_read: u64,
+    /// Cumulative button gesture events processed.
     pub button_presses: u64,
+    /// Current daily reading streak counter.
     pub current_streak: u32,
+    /// Longest recorded daily reading streak counter.
     pub longest_streak: u32,
+    /// Cumulative boot / active reading sessions.
     pub total_sessions: u32,
+    /// Reserved telemetry flags bitmap.
     pub bitmap: u32,
 }
 
 impl Statistics {
+    /// Load [`Statistics`] from `/.statistics`, defaulting to zeroes if missing or corrupt.
     pub fn load(fs: &Filesystem<'_, PalaStorage>) -> Self {
         let mut stats = Self::default();
         let _ = fs.open_file_and_then(littlefs2::path!(".statistics"), |file| {
@@ -30,6 +38,7 @@ impl Statistics {
         stats
     }
 
+    /// Persist the 32-byte little-endian [`Statistics`] record to `/.statistics`.
     pub fn save(&self, fs: &Filesystem<'_, PalaStorage>) {
         let mut buf = [0u8; 32];
         buf[0..8].copy_from_slice(&self.pages_read.to_le_bytes());

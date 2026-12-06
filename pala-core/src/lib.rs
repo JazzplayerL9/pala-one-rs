@@ -1,22 +1,29 @@
 //! Pure, hardware-independent (`no_std`) core logic for the Pala One E-Reader.
 //!
-//! Houses `LiPo` OCV battery monitoring ([`battery`]), `PBT1` packed-book codecs
-//! ([`pbt`]), Improv Wi-Fi Serial framing ([`improv`]), settings codecs, HTTP/URL
-//! helpers, bookmark management, and page-history serialization so they can be shared
-//! between `pala-one` and host unit tests.
+//! Houses `LiPo` OCV battery monitoring ([`battery`]), bookmark persistence
+//! ([`bookmarks`]), HTTP/URL/JSON utilities ([`http_util`]), Improv Wi-Fi Serial
+//! framing ([`improv`]), timestamped gesture classification ([`input`]), mDNS/DNS-SD
+//! packet handling ([`mdns`]), `PC01` page offset caching ([`page_cache`]), `PBT1`
+//! packed-book codecs ([`pbt`]), settings serialization ([`settings_codec`]),
+//! Unicode typography normalization ([`text_util`]), and table-of-contents codecs
+//! ([`toc`]), shared between `pala-one` and host unit tests.
 
 #![no_std]
+#![warn(missing_docs)]
 
 extern crate alloc;
 
 pub mod battery;
+/// Bookmark record serialization and sorted manipulation.
 pub mod bookmarks;
+/// Query-parameter, Content-Length, path-sanitization, and JSON formatting helpers.
 pub mod http_util;
 pub mod improv;
 pub mod input;
 pub mod mdns;
 pub mod page_cache;
 pub mod pbt;
+/// Compact binary serialization for [`settings_codec::DeviceSettings`].
 pub mod settings_codec;
 pub mod text_util;
 pub mod toc;

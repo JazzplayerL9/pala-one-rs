@@ -98,7 +98,7 @@ pub fn re_enable_button_interrupt(button: &mut esp_hal::gpio::Input<'_>) {
 }
 
 /// Discard all buffered ISR edges and reset the overflow drop counter.
-pub fn clear_edge_queue() {
+fn clear_edge_queue() {
     critical_section::with(|cs| {
         let mut q = EDGE_QUEUE.borrow_ref_mut(cs);
         q.head = 0;
@@ -109,7 +109,7 @@ pub fn clear_edge_queue() {
 
 /// Returns `true` when at least one unconsumed edge is sitting in the ISR queue.
 #[must_use]
-pub fn has_queued_edges() -> bool {
+fn has_queued_edges() -> bool {
     critical_section::with(|cs| {
         let q = EDGE_QUEUE.borrow_ref(cs);
         q.head != q.tail
@@ -166,6 +166,7 @@ impl Default for ButtonState {
 }
 
 impl ButtonState {
+    /// Construct a fresh button state machine backed by the global ISR edge queue.
     #[must_use]
     pub const fn new() -> Self {
         Self {

@@ -13,12 +13,14 @@ use super::{ButtonAction, Screen, ScreenType, draw_cursor_list, theme_colors};
 const SETTINGS_COUNT: usize = 14;
 const VISIBLE_ROWS: usize = 5;
 
+/// Interactive list screen for cycling persistent typography and device settings.
 pub struct SettingsScreen {
     cursor: usize,
     settings: DeviceSettings,
 }
 
 impl SettingsScreen {
+    /// Construct a [`SettingsScreen`] initialized from `settings`.
     #[must_use]
     pub fn new(settings: DeviceSettings) -> Self {
         Self {
@@ -27,6 +29,7 @@ impl SettingsScreen {
         }
     }
 
+    /// Return the modified [`DeviceSettings`] snapshot.
     #[must_use]
     pub fn current_settings(&self) -> DeviceSettings {
         self.settings
@@ -101,10 +104,12 @@ impl SettingsScreen {
         }
     }
 
+    /// Advance cursor to the next setting row.
     pub fn handle_short_press(&mut self) {
         self.cursor = (self.cursor + 1) % SETTINGS_COUNT;
     }
 
+    /// Cycle or toggle the currently highlighted setting value.
     pub fn handle_double_press(&mut self) {
         match self.cursor {
             0 => {

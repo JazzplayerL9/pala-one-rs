@@ -7,9 +7,12 @@ use embedded_graphics::{
 use heltec_wireless_paper::HeltecDisplay;
 use u8g2_fonts::{fonts, U8g2TextStyle};
 
+/// User decision returned from [`StorageRecoveryScreen::on_button`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryAction {
+    /// Re-attempt `Filesystem::mount` without modifying flash.
     Retry,
+    /// Confirmed destructive format of the `LittleFS` volume.
     Erase,
 }
 
@@ -19,9 +22,11 @@ enum RecoveryStep {
     ConfirmErase,
 }
 
+/// Interactive two-step recovery UI shown when `LittleFS` fails to mount at boot.
 pub struct StorageRecoveryScreen {
     step: RecoveryStep,
     cursor: usize,
+    /// Optional status feedback message shown below the title on retry failure.
     pub status_msg: Option<&'static str>,
 }
 
@@ -32,6 +37,7 @@ impl Default for StorageRecoveryScreen {
 }
 
 impl StorageRecoveryScreen {
+    /// Construct a fresh recovery menu defaulting to `"Try Again"`.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -41,6 +47,7 @@ impl StorageRecoveryScreen {
         }
     }
 
+    /// Render the recovery prompt or destructive-erase confirmation screen.
     pub fn draw(&self, display: &mut HeltecDisplay) -> Result<(), core::convert::Infallible> {
         let bg = BinaryColor::Off;
         let fg = BinaryColor::On;
@@ -90,6 +97,7 @@ impl StorageRecoveryScreen {
         Ok(())
     }
 
+    /// Handle button presses and emit `Some(RecoveryAction)` once confirmed.
     pub fn on_button(&mut self, event: ButtonEvent) -> Option<RecoveryAction> {
         match self.step {
             RecoveryStep::Menu => match event {

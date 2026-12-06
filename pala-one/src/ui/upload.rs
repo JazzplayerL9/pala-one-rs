@@ -4,11 +4,17 @@ use embedded_graphics::{prelude::*, text::Text};
 use heltec_wireless_paper::HeltecDisplay;
 use u8g2_fonts::{fonts, U8g2TextStyle};
 
+/// Status display for active Wi-Fi AP/Station web portal and Improv Serial sessions.
 pub struct UploadScreen {
+    /// Active SSID (`"Pala-One"` in AP mode or home SSID in Station mode).
     pub ssid: Option<alloc::string::String>,
+    /// Assigned IPv4 address string once connected.
     pub ip: Option<alloc::string::String>,
+    /// `true` when broadcasting the local `Pala-One` Access Point.
     pub is_ap: bool,
+    /// Optional status/error label from Improv or Wi-Fi association.
     pub improv_state: Option<&'static str>,
+    /// Flag set on `DoublePress` to fall back from Station mode to AP mode.
     pub reset_requested: bool,
 }
 
@@ -19,6 +25,7 @@ impl Default for UploadScreen {
 }
 
 impl UploadScreen {
+    /// Construct a fresh [`UploadScreen`] in default AP-ready state.
     #[must_use]
     pub fn new() -> Self {
         Self {

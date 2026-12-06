@@ -7,11 +7,17 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// 4-byte PBT1 container magic header (`b"PBT1"`).
 pub const PBT_MAGIC: [u8; 4] = *b"PBT1";
+/// Fixed uncompressed logical size of every non-final PBT1 block (4096 bytes).
 pub const PBT_BLOCK_SIZE: u32 = 4096;
+/// Maximum allowed uncompressed book payload size (2 MiB).
 pub const PBT_MAX_DECODED_BYTES: u32 = 2_097_152;
+/// Maximum number of blocks permitted per PBT1 container (`512`).
 pub const PBT_MAX_BLOCKS: usize = 512;
+/// Maximum valid physical PBT1 file size on flash.
 pub const PBT_MAX_PHYSICAL_BYTES: u32 = 2_103_316;
+/// Bit flag set in a block record length word when stored uncompressed.
 pub const PBT_RAW_FLAG: u32 = 1 << 31;
 
 /// Returns `true` if `name` ends with `.pbt` (ASCII case-insensitive).
@@ -42,23 +48,35 @@ pub fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Errors returned while parsing or decoding a PBT1 container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PbtError {
+    /// Missing `PBT1` magic header bytes.
     BadMagic,
+    /// File ended before the expected header or block record completed.
     Truncated,
+    /// Invalid decoded size, block size, block count, or physical file limit.
     InvalidHeader,
+    /// Offset table is non-monotonic, misaligned, or overflows block bounds.
     InvalidOffsetTable,
+    /// Zlib inflation failed inside a compressed block record.
     DecompressFailed,
+    /// Block record length disagrees with the header or expected decoded bytes.
     LengthMismatch,
+    /// Decoded block payload failed IEEE CRC-32 verification.
     CrcMismatch,
 }
 
 /// Parsed and validated PBT1 container header and physical block offset table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PbtHeader {
+    /// Total uncompressed UTF-8 text length in bytes.
     pub decoded_size: u32,
+    /// Fixed logical block size (`PBT_BLOCK_SIZE`).
     pub block_size: u32,
+    /// Number of 4 KiB blocks in this container.
     pub block_count: u32,
+    /// `block_count + 1` monotonically increasing file offsets delimiting physical records.
     pub offsets: Vec<u32>,
 }
 

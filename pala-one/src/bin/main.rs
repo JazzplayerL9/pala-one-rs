@@ -41,13 +41,18 @@ fn draw_screensaver(
     display: &mut HeltecDisplay,
     fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
 ) {
+    let mut buf = alloc::vec![0u8; 3904];
+    let mut drawn_custom = false;
     let _ = fs.open_file_and_then(littlefs2::path!("/sleep.bin"), |file| {
-        let mut buf = alloc::vec![0u8; 3904];
         if pala_one::storage::read_all(file, &mut buf) == 3904 {
-            draw_mono_image(display, &mut buf);
+            drawn_custom = true;
         }
         Ok(())
     });
+    if !drawn_custom {
+        buf.copy_from_slice(&pala_one::ui::sleep_icon::SLEEP_ICON);
+    }
+    draw_mono_image(display, &mut buf);
 }
 
 fn draw_status_bar(

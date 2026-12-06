@@ -11,9 +11,9 @@ The original C++ [`pala-one-firmware`](https://github.com/PaulLagier/pala-one-fi
 | Firmware | App Partition Layout | Binary Size | Book Storage (`spiffs`/LittleFS) |
 | :--- | :--- | :--- | :--- |
 | `pala-one-firmware` (C++) | Dual OTA (`0x1D0000` × 2 = 3.625 MiB) | ~1.5–1.8 MiB per slot | 4.31 MiB (`0x450000`) |
-| `pala-one-rs` (Rust) | Single `factory` (`0x170000` = 1.44 MiB) | **~780 KiB** (`~798,528` B, 53.0%) | **6.50 MiB** (`0x680000`, +50% raw / ~15+ MiB with `.pbt`) |
+| `pala-one-rs` (Rust) | Single `factory` (`0x170000` = 1.44 MiB) | **~839 KiB** (`858,736` B, 56.97%) | **6.50 MiB** (`0x680000`, +50% raw / ~15+ MiB with `.pbt`) |
 
-> **Note:** [`pala-one/partitions.csv`](pala-one/partitions.csv) allocates `0x170000` (~1.44 MiB / `1,507,328` B) for the `factory` app (leaving **~692 KiB** / `~708,800` B of headroom) and `0x680000` (**6.50 MiB**, starting at `0x180000`) for LittleFS book storage.
+> **Note:** [`pala-one/partitions.csv`](pala-one/partitions.csv) allocates `0x170000` (~1.44 MiB / `1,507,328` B) for the `factory` app (leaving **~633 KiB** / `648,592` B of headroom) and `0x680000` (**6.50 MiB**, starting at `0x180000`) for LittleFS book storage.
 
 ---
 
@@ -32,7 +32,7 @@ The original C++ [`pala-one-firmware`](https://github.com/PaulLagier/pala-one-fi
   - Drag-and-drop **batch multi-file upload** for `.txt`, `.pbt`, or `.epub` books (**`.epub` files convert offline in the browser with EPUB 3 `nav.xhtml` / EPUB 2 `toc.ncx` chapter extraction**, `.txt` auto-detects chapter/Roman headings, and optional one-click **`.pbt` compression**).
   - **In-Book Search, Jump, Bookmarks, Chapters, Rename & Export**: Stream any `.txt` or `.pbt` book in the browser, search for a phrase or chapter heading, jump directly to a **1-based page number** (`page=N`), percentage (`pct=P`), or **Chapter** (`Ch` with **Scan Book** for previously uploaded books), manage bookmarks interactively (`BM` modal: add, jump, delete, export), pre-**Index** books, **Clear Page Caches**, **Reset** reading progress, **Rename** books, or download books (`Save`).
   - **Lock Screen / Screensaver Utility**: Convert any PNG/JPG/WebP (or 3904-byte `sleep.bin`) into a 250×122 1-bit lock screen with Floyd-Steinberg dithering and live preview.
-  - Configure home Wi-Fi credentials (including live **2.4 GHz Wi-Fi Scan** via `/wifi/scan` and one-click **Forget Wi-Fi** via `/wifi/clear`), edit all 14 **Reader Settings** in the browser (`GET/POST /settings`), view live battery %, device version & reading stats (`GET /info`), live free LittleFS space, and cached per-book page/percent progress (`p.cur/total`), with `HTTP 409` concurrency guards.
+  - Configure home Wi-Fi credentials (including live **2.4 GHz Wi-Fi Scan** via `/wifi/scan` and one-click **Forget Wi-Fi** via `/wifi/clear`), edit all 15 **Reader Settings** in the browser (`GET/POST /settings`), view live battery %, device version & reading stats (`GET /info`), live free LittleFS space, and cached per-book page/percent progress (`p.cur/total`), with `HTTP 409` concurrency guards.
   - Local **mDNS** (`http://pala-one.local/` + `_http._tcp.local` DNS-SD), captive-portal DNS + DHCP in `Pala-One` AP mode (`192.168.71.1`), button-cancellable Station connection, automatic 5-minute upload inactivity sleep timeout, plus global Improv Wi-Fi Serial provisioning over USB from any unlocked screen (with network scanning and verified-before-save credentials).
 - **Battery & Power Management**:
   - Calibrated ESP32-S3 ADC (`AdcCalCurve`) with post-Wi-Fi `ADC2` register restoration + bounded timeout, 11-sample trimmed-mean filtering, 60 s status-bar read cache, 20-point LiPo OCV gauge, EMA smoothing, and charging bolt / low-battery `!` indicators.
@@ -57,7 +57,7 @@ Single-button gestures captured by the `GPIO0` `AnyEdge` ISR ring buffer (`64` s
 ## Workspace Layout
 
 - [`pala-one`](pala-one/README.md) — Main ESP32-S3 firmware binary (`esp-rtos` / Embassy async loop, dynamic `80/240 MHz` CPU scaling, UI, `BookStream`, LittleFS2, Wi-Fi/HTTP/mDNS/DNS/DHCP/Improv).
-- [`pala-core`](pala-core/Cargo.toml) — Hardware-independent (`no_std`) codecs (`DeviceSettings`, `PBT1` + CRC-32, `PC01` page cache, `.toc` chapters), Unicode typography filter (`text_util`), timestamped button classifier, mDNS/DNS-SD responder, Improv Wi-Fi Serial codec/parser, LiPo OCV battery monitor, URL/HTTP/JSON helpers, bookmarks, and page-history logic (`54` host unit tests).
+- [`pala-core`](pala-core/Cargo.toml) — Hardware-independent (`no_std`) codecs (`DeviceSettings`, `PBT1` + CRC-32, `PC01` page cache, `.toc` chapters), Unicode typography filter (`text_util`), timestamped button classifier, mDNS/DNS-SD responder, Improv Wi-Fi Serial codec/parser, LiPo OCV battery monitor, URL/HTTP/JSON helpers, and bookmarks (`57` host unit tests).
 - [`boards/heltec-wireless-paper`](boards/heltec-wireless-paper/Cargo.toml) — Board support and 250×122 e-ink display driver (`HeltecDisplay`).
 
 For a deep dive into how everything works, see [`ARCHITECTURE.md`](ARCHITECTURE.md).

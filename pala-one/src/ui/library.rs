@@ -7,6 +7,7 @@ use heltec_wireless_paper::HeltecDisplay;
 const BASE_ITEMS: &[&str] = &["Books", "Upload", "Statistics", "Settings", "About"];
 const VISIBLE_ROWS: usize = 5;
 
+/// Main Library hub menu with optional `"Continue: <book>"` resume entry.
 pub struct LibraryScreen {
     cursor: usize,
     last_book: Option<String>,
@@ -21,6 +22,7 @@ impl Default for LibraryScreen {
 }
 
 impl LibraryScreen {
+    /// Construct a [`LibraryScreen`] ready to load the last opened book on `init`.
     #[must_use]
     pub fn new() -> Self {
         Self {

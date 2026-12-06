@@ -16,7 +16,9 @@ unsafe extern "C" {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CpuFreq {
+    /// Power-saving `80 MHz` mode (with LDO slaves stepped down) for reading and idle waits.
     Low80 = 80,
+    /// Full-speed `240 MHz` mode for page layout bursts, `.pbt` decoding, and Wi-Fi.
     High240 = 240,
 }
 
@@ -24,7 +26,7 @@ static CURRENT_FREQ_MHZ: AtomicU8 = AtomicU8::new(CpuFreq::High240 as u8);
 
 /// Return the currently configured CPU frequency.
 #[must_use]
-pub fn current_cpu_freq() -> CpuFreq {
+fn current_cpu_freq() -> CpuFreq {
     if CURRENT_FREQ_MHZ.load(Ordering::Relaxed) == CpuFreq::Low80 as u8 {
         CpuFreq::Low80
     } else {

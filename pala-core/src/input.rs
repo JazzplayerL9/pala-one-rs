@@ -20,17 +20,24 @@ pub const ISR_OVERFLOW_RECOVER_THRESHOLD: u32 = 10;
 /// High-level single-button gesture emitted by [`ButtonClassifier`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonEvent {
+    /// No completed gesture ready yet.
     None,
+    /// Single click committed after the inter-click gap elapsed.
     ShortPress,
+    /// Two clicks within the multi-click window.
     DoublePress,
+    /// Three clicks within the multi-click window (commits immediately on 3rd release).
     TriplePress,
+    /// Hold exceeding [`LONG_PRESS_MS`].
     LongPress,
 }
 
 /// Raw timestamped electrical edge recorded by the button ISR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ButtonEdge {
+    /// `true` on press (pin low), `false` on release (pin high).
     pub pressed: bool,
+    /// Monotonic timestamp in milliseconds when the edge fired.
     pub time_ms: u64,
 }
 

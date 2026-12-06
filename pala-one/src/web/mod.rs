@@ -8,10 +8,10 @@
 //!   association timeout and a non-blocking 20-second DHCP timeout, automatically falling
 //!   back to AP mode on failure.
 
-pub mod dhcp;
-pub mod dns;
-pub mod http;
-pub mod mdns;
+mod dhcp;
+mod dns;
+mod http;
+mod mdns;
 
 use esp_radio::wifi::{
     AuthenticationMethod, Config as WifiConfig, DisconnectReason, WifiController, WifiError,
@@ -308,7 +308,7 @@ async fn scan_controller_networks(
     results
 }
 
-pub enum WebState {
+enum WebState {
     AccessPoint,
     Station {
         ssid: alloc::string::String,
@@ -321,6 +321,7 @@ pub enum WebState {
     },
 }
 
+/// Coordinates Wi-Fi Station/AP networking, DHCP, DNS, mDNS, HTTP portal, and Improv Serial.
 pub struct WebManager<'a> {
     controller: WifiController<'a>,
     station_device: esp_radio::wifi::Interface<'a>,
@@ -338,6 +339,7 @@ pub struct WebManager<'a> {
 }
 
 impl<'a> WebManager<'a> {
+    /// Initialize the Wi-Fi controller and start either Station or `Pala-One` AP mode.
     pub fn new(
         wifi: esp_hal::peripherals::WIFI<'a>,
         station_creds: Option<(&str, &str)>,
@@ -427,6 +429,7 @@ impl<'a> WebManager<'a> {
         })
     }
 
+    /// Clear any cached Wi-Fi connection or fallback error label.
     pub fn clear_error(&mut self) {
         self.last_error = None;
     }
@@ -436,6 +439,7 @@ impl<'a> WebManager<'a> {
         drain_interface_rx(&mut self.ap_device);
     }
 
+    /// Switch the wireless interface and `smoltcp` stack to `Pala-One` Access Point mode.
     pub fn setup_ap(
         &mut self,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
@@ -480,6 +484,7 @@ impl<'a> WebManager<'a> {
         }
     }
 
+    /// Connect to the configured Station Wi-Fi network with cooperative button polling.
     pub async fn connect_station(&mut self) -> Result<(), ()> {
         self.last_error = None;
         // Let the esp-radio Wi-Fi task complete StationStart/PHY init before connecting.
@@ -494,7 +499,7 @@ impl<'a> WebManager<'a> {
         Ok(())
     }
 
-    pub async fn setup_station(
+    async fn setup_station(
         &mut self,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
         ssid: &str,
@@ -544,6 +549,7 @@ impl<'a> WebManager<'a> {
         Ok(())
     }
 
+    /// Poll Ethernet/Wi-Fi packets, DHCP/DNS/mDNS/HTTP services, and Station fallback logic.
     pub async fn poll(
         &mut self,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
@@ -690,6 +696,7 @@ impl<'a> WebManager<'a> {
         scan_controller_networks(&mut self.controller).await
     }
 
+    /// Service incoming Improv Wi-Fi Serial frames on `uart` while Upload mode is active.
     pub async fn poll_improv(
         &mut self,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
@@ -756,6 +763,7 @@ impl<'a> WebManager<'a> {
         }
     }
 
+    /// Flush sockets, disconnect Wi-Fi cleanly, and drop the controller so tasks reclaim memory.
     pub async fn shutdown(
         mut self,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
@@ -764,21 +772,25 @@ impl<'a> WebManager<'a> {
         shutdown_wifi_radio(self.controller, self.station_device, Some(self.ap_device)).await;
     }
 
+    /// Return `true` while an HTTP upload or `.pbt` validation transfer is active.
     #[must_use]
     pub fn is_busy(&self) -> bool {
         self.http_server.is_busy()
     }
 
+    /// Update the live battery snapshot reported by `GET /info`.
     pub const fn set_battery(&mut self, battery: pala_core::battery::BatteryStatus) {
         self.http_server.set_battery(battery);
     }
 
+    /// Return and clear whether any HTTP request made progress since the previous check.
     pub fn take_activity(&mut self) -> bool {
         let act = self.http_server.had_activity;
         self.http_server.had_activity = false;
         act
     }
 
+    /// Return `(ssid, ip, is_ap, error_or_improv_state)` for rendering [`crate::ui::upload::UploadScreen`].
     #[must_use]
     pub fn get_status(&self) -> (Option<alloc::string::String>, Option<alloc::string::String>, bool, Option<&'static str>) {
         match &self.state {
@@ -943,8 +955,8 @@ pub async fn poll_idle_improv(
     handled
 }
 
-pub struct SmoltcpDevice<'a, 'd> {
-    pub interface: &'a mut esp_radio::wifi::Interface<'d>,
+struct SmoltcpDevice<'a, 'd> {
+    interface: &'a mut esp_radio::wifi::Interface<'d>,
 }
 
 impl smoltcp::phy::Device for SmoltcpDevice<'_, '_> {
@@ -967,7 +979,7 @@ impl smoltcp::phy::Device for SmoltcpDevice<'_, '_> {
     }
 }
 
-pub struct RxWrapper(esp_radio::wifi::WifiRxToken);
+struct RxWrapper(esp_radio::wifi::WifiRxToken);
 impl smoltcp::phy::RxToken for RxWrapper {
     fn consume<R, F>(self, f: F) -> R
     where
@@ -977,7 +989,7 @@ impl smoltcp::phy::RxToken for RxWrapper {
     }
 }
 
-pub struct TxWrapper(esp_radio::wifi::WifiTxToken);
+struct TxWrapper(esp_radio::wifi::WifiTxToken);
 impl smoltcp::phy::TxToken for TxWrapper {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where

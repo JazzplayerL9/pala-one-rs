@@ -4,11 +4,17 @@
 //! queries for `_http._tcp.local`, `Pala One._http._tcp.local`, and
 //! `_services._dns-sd._udp.local`.
 
+/// Standard mDNS UDP port (`5353`).
 pub const MDNS_PORT: u16 = 5353;
+/// Link-local IPv4 mDNS multicast address (`224.0.0.251`).
 pub const MDNS_MULTICAST_IPV4: [u8; 4] = [224, 0, 0, 251];
+/// Device local hostname advertised via mDNS (`pala-one.local`).
 pub const MDNS_HOSTNAME: &str = "pala-one.local";
+/// DNS-SD service type (`_http._tcp.local`).
 pub const HTTP_SERVICE: &str = "_http._tcp.local";
+/// DNS-SD service instance name (`Pala One._http._tcp.local`).
 pub const HTTP_INSTANCE: &str = "Pala One._http._tcp.local";
+/// DNS-SD service enumeration meta-query name.
 pub const DNS_SD_ENUM: &str = "_services._dns-sd._udp.local";
 
 const TYPE_A: u16 = 1;
@@ -25,7 +31,9 @@ const MDNS_TTL: u32 = 120;
 /// Encoded mDNS reply metadata produced by [`handle_query`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MdnsReply {
+    /// Total byte length written to the caller's UDP TX buffer.
     pub len: usize,
+    /// `true` if a matching question requested a QU unicast response.
     pub unicast: bool,
 }
 

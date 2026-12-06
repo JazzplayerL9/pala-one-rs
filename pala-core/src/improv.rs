@@ -8,37 +8,60 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// 6-byte Improv Serial packet header magic (`b"IMPROV"`).
 pub const IMPROV_MAGIC: &[u8; 6] = b"IMPROV";
+/// Supported Improv Serial wire protocol version (`0x01`).
 pub const IMPROV_VERSION: u8 = 0x01;
 
+/// Packet type carrying the current [`ImprovState`].
 pub const TYPE_CURRENT_STATE: u8 = 0x01;
+/// Packet type carrying an [`ImprovError`].
 pub const TYPE_ERROR_STATE: u8 = 0x02;
+/// Packet type carrying an incoming RPC request from the host.
 pub const TYPE_RPC: u8 = 0x03;
+/// Packet type carrying an outgoing RPC response from the device.
 pub const TYPE_RPC_RESPONSE: u8 = 0x04;
 
+/// RPC command `0x01`: send Wi-Fi SSID and password credentials.
 pub const CMD_WIFI_SETTINGS: u8 = 0x01;
+/// RPC command `0x02`: query current provisioning state.
 pub const CMD_GET_CURRENT_STATE: u8 = 0x02;
+/// RPC command `0x03`: query firmware/board identification strings.
 pub const CMD_GET_DEVICE_INFO: u8 = 0x03;
+/// RPC command `0x04`: trigger a 2.4 GHz Wi-Fi scan and stream results.
 pub const CMD_GET_WIFI_NETWORKS: u8 = 0x04;
 
+/// Provisioning state reported by Improv Serial `Current State` packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ImprovState {
+    /// Service is stopped and not accepting provisioning commands.
     Stopped = 0x00,
+    /// Waiting for physical user authorization on the device.
     AwaitingAuthorization = 0x01,
+    /// Authorized and ready to accept Wi-Fi credentials.
     Authorized = 0x02,
+    /// Actively attempting to associate and acquire DHCP lease.
     Provisioning = 0x03,
+    /// Wi-Fi provisioning succeeded.
     Provisioned = 0x04,
 }
 
+/// Error code reported by Improv Serial `Error State` packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ImprovError {
+    /// No error.
     NoError = 0x00,
+    /// Malformed packet framing, checksum, or RPC arguments.
     InvalidRpc = 0x01,
+    /// Unrecognized RPC command byte.
     UnknownRpc = 0x02,
+    /// Station association or DHCP lease failed.
     UnableToConnect = 0x03,
+    /// Command rejected because provisioning is not authorized.
     NotAuthorized = 0x04,
+    /// Unspecified provisioning failure.
     Unknown = 0xFF,
 }
 
@@ -106,11 +129,20 @@ pub fn encode_rpc_response(cmd: u8, items: &[&str]) -> Vec<u8> {
     packet
 }
 
+/// Output produced when feeding one byte into [`ImprovParser::feed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseResult {
+    /// Frame is still incomplete or synchronized noise was discarded.
     None,
+    /// Header, length, type, or checksum validation failed; parser reset.
     InvalidPacket,
-    RpcCommand { cmd: u8, data: Vec<u8> },
+    /// Complete RPC command packet decoded cleanly.
+    RpcCommand {
+        /// Raw RPC command opcode (`CMD_*`).
+        cmd: u8,
+        /// Command argument payload following the command byte.
+        data: Vec<u8>,
+    },
 }
 
 /// Byte-by-byte streaming parser for incoming Improv Serial packets.
@@ -126,6 +158,7 @@ impl Default for ImprovParser {
 }
 
 impl ImprovParser {
+    /// Construct an empty parser aligned to byte `0` of the Improv frame header.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -134,6 +167,7 @@ impl ImprovParser {
         }
     }
 
+    /// Consume the next byte from UART and emit a [`ParseResult`] once framed.
     pub fn feed(&mut self, byte: u8) -> ParseResult {
         let pos = self.position;
 

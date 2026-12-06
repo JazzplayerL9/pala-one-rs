@@ -6,13 +6,18 @@ use embedded_graphics::{
 use heltec_wireless_paper::HeltecDisplay;
 use pala_core::battery::BatteryStatus;
 
+/// 16px top chrome bar showing truncated screen title and live battery gauge.
 pub struct StatusBar<'a> {
+    /// Left-aligned header title text.
     pub title: &'a str,
+    /// Battery state-of-charge, charging, and low-battery flags.
     pub battery: BatteryStatus,
+    /// Invert bar and text colors when dark mode is enabled.
     pub dark_mode: bool,
 }
 
 impl StatusBar<'_> {
+    /// Draw the 250×16 header bar onto `display`.
     pub fn draw(&mut self, display: &mut HeltecDisplay) -> Result<(), core::convert::Infallible> {
         let (bg_color, fg_color) = crate::ui::theme_colors(self.dark_mode);
 

@@ -1,6 +1,6 @@
 mod layout;
 
-pub use layout::{
+pub(crate) use layout::{
     index_entire_book, read_cached_page_info, resolve_page_offset_for_page, scan_book_toc,
 };
 
@@ -52,6 +52,7 @@ enum MenuAction {
     BackToBooks,
 }
 
+/// Interactive e-book reading screen with deterministic pagination, bookmarks, chapters, and overlays.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ReaderScreen {
     filename: String,
@@ -83,6 +84,7 @@ pub struct ReaderScreen {
 }
 
 impl ReaderScreen {
+    /// Open `filename` at its saved progress offset (loaded lazily on `init`/`draw`).
     #[must_use]
     pub fn new(filename: String) -> Self {
         Self {
@@ -115,30 +117,36 @@ impl ReaderScreen {
         }
     }
 
+    /// Returns `true` when unsaved byte offset progress is waiting to flush to flash.
     #[must_use]
     pub const fn has_dirty_progress(&self) -> bool {
         self.progress_dirty
     }
 
+    /// Returns `true` when the `PC01` page cache has unsaved boundaries beyond page 1.
     #[must_use]
     pub fn has_dirty_cache(&self) -> bool {
         self.cache_dirty && self.page_table.len() > 1
     }
 
+    /// Returns `true` once 5 or more unsaved page turns have accumulated.
     #[must_use]
     pub const fn needs_periodic_flush(&self) -> bool {
         self.progress_dirty && self.unsaved_turns >= 5
     }
 
+    /// Returns `true` when lifetime reading stats should be flushed post-redraw.
     #[must_use]
     pub const fn has_dirty_stats(&self) -> bool {
         self.stats_dirty
     }
 
+    /// Clear the dirty-stats flag after main loop persistence completes.
     pub fn mark_stats_saved(&mut self) {
         self.stats_dirty = false;
     }
 
+    /// Returns `true` if next-page `BookStream` prefetch is pending and no overlay is open.
     #[must_use]
     pub const fn has_pending_prefetch(&self) -> bool {
         self.prefetch_pending && matches!(self.overlay, ReaderOverlay::None)
@@ -161,6 +169,7 @@ impl ReaderScreen {
         }
     }
 
+    /// Return the opened book filename on flash.
     #[must_use]
     pub fn filename(&self) -> &str {
         &self.filename

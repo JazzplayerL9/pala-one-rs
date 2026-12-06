@@ -50,8 +50,11 @@ pub fn logical_book_size(filename: &str, fs: &mut Filesystem<'_, PalaStorage>) -
 
 /// Result of one incremental `.pbt` validation step.
 pub enum PbtValidationStep {
+    /// More blocks remain to verify on a subsequent poll tick.
     InProgress,
-    Valid(u32),
+    /// Header, offset table, and all block CRC-32 checksums verified.
+    Valid,
+    /// Validation failed with the given PBT1 error.
     Invalid(PbtError),
 }
 
@@ -109,7 +112,7 @@ impl PbtValidator {
     ) -> PbtValidationStep {
         let total = self.header.block_count as usize;
         if self.next_block >= total {
-            return PbtValidationStep::Valid(self.header.decoded_size);
+            return PbtValidationStep::Valid;
         }
         let target_end = self.next_block.saturating_add(max_blocks).min(total);
         let mut step_err: Option<PbtError> = None;
@@ -145,24 +148,9 @@ impl PbtValidator {
             return PbtValidationStep::Invalid(err);
         }
         if self.next_block >= total {
-            PbtValidationStep::Valid(self.header.decoded_size)
+            PbtValidationStep::Valid
         } else {
             PbtValidationStep::InProgress
-        }
-    }
-}
-
-/// Validate a complete `.pbt` file on disk (header, offset table, and every block's CRC-32).
-pub fn validate_pbt_file(
-    path: &Path,
-    fs: &mut Filesystem<'_, PalaStorage>,
-) -> Result<u32, PbtError> {
-    let mut validator = PbtValidator::begin(path, fs)?;
-    loop {
-        match validator.step(path, fs, usize::MAX) {
-            PbtValidationStep::InProgress => {}
-            PbtValidationStep::Valid(size) => return Ok(size),
-            PbtValidationStep::Invalid(err) => return Err(err),
         }
     }
 }

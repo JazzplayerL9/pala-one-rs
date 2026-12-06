@@ -2,6 +2,7 @@ use littlefs2::fs::Filesystem;
 use crate::storage::{PalaStorage, read_all, write_truncate};
 pub use pala_core::settings_codec::DeviceSettings;
 
+/// Load [`DeviceSettings`] from `/.settings`, falling back to defaults if absent.
 pub fn load_settings(fs: &Filesystem<'_, PalaStorage>) -> DeviceSettings {
     let mut settings = DeviceSettings::default();
     let _ = fs.open_file_and_then(littlefs2::path!(".settings"), |file| {
@@ -15,11 +16,13 @@ pub fn load_settings(fs: &Filesystem<'_, PalaStorage>) -> DeviceSettings {
     settings
 }
 
+/// Persist normalized [`DeviceSettings`] to `/.settings`.
 pub fn save_settings(settings: &DeviceSettings, fs: &Filesystem<'_, PalaStorage>) {
     let buf = settings.to_bytes();
     let _ = write_truncate(fs, littlefs2::path!(".settings"), &buf);
 }
 
+/// Load saved Station Wi-Fi `(ssid, password)` from `/.wifi_ssid` and `/.wifi_pass`.
 pub fn load_wifi_credentials(
     fs: &Filesystem<'_, PalaStorage>
 ) -> Option<(alloc::string::String, alloc::string::String)> {
@@ -57,7 +60,7 @@ pub fn load_wifi_credentials(
     }
 }
 
-pub fn save_wifi_credentials(
+pub(crate) fn save_wifi_credentials(
     fs: &Filesystem<'_, PalaStorage>,
     ssid: &str,
     password: &str,
@@ -66,12 +69,12 @@ pub fn save_wifi_credentials(
     let _ = write_truncate(fs, littlefs2::path!(".wifi_pass"), password.as_bytes());
 }
 
-pub fn clear_wifi_credentials(fs: &Filesystem<'_, PalaStorage>) {
+pub(crate) fn clear_wifi_credentials(fs: &Filesystem<'_, PalaStorage>) {
     let _ = fs.remove(littlefs2::path!(".wifi_ssid"));
     let _ = fs.remove(littlefs2::path!(".wifi_pass"));
 }
 
-pub fn save_last_book(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
+pub(crate) fn save_last_book(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
     let _ = write_truncate(fs, littlefs2::path!("/.last_book"), filename.as_bytes());
 }
 
@@ -112,19 +115,21 @@ fn book_exists(fs: &Filesystem<'_, PalaStorage>, book: &str) -> bool {
 }
 
 #[must_use]
-pub fn load_last_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
+pub(crate) fn load_last_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
     let book = read_book_marker_raw(fs, littlefs2::path!("/.last_book"))?;
     book_exists(fs, &book).then_some(book)
 }
 
+/// Arm the single-shot deep-sleep resume marker `/.wake_book` for `filename`.
 pub fn save_wake_book(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
     let _ = write_truncate(fs, littlefs2::path!("/.wake_book"), filename.as_bytes());
 }
 
-pub fn clear_wake_book(fs: &Filesystem<'_, PalaStorage>) {
+pub(crate) fn clear_wake_book(fs: &Filesystem<'_, PalaStorage>) {
     let _ = fs.remove(littlefs2::path!("/.wake_book"));
 }
 
+/// Read and immediately remove `/.wake_book`, returning the book filename if it still exists.
 #[must_use]
 pub fn take_wake_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string::String> {
     let book = read_book_marker_raw(fs, littlefs2::path!("/.wake_book"))?;
@@ -132,7 +137,7 @@ pub fn take_wake_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string:
     book_exists(fs, &book).then_some(book)
 }
 
-pub fn clear_last_book_if_matches(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
+pub(crate) fn clear_last_book_if_matches(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
     if read_book_marker_raw(fs, littlefs2::path!("/.last_book")).as_deref() == Some(filename) {
         let _ = fs.remove(littlefs2::path!("/.last_book"));
     }
@@ -141,7 +146,7 @@ pub fn clear_last_book_if_matches(fs: &Filesystem<'_, PalaStorage>, filename: &s
     }
 }
 
-pub fn rename_last_book_if_matches(
+pub(crate) fn rename_last_book_if_matches(
     fs: &Filesystem<'_, PalaStorage>,
     old_name: &str,
     new_name: &str,

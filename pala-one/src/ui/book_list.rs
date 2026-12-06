@@ -13,6 +13,7 @@ struct BookEntry {
     label: String,
 }
 
+/// Scrollable alphabetical list of `.txt` and `.pbt` books stored on `LittleFS`.
 pub struct BookListScreen {
     books: Vec<BookEntry>,
     cursor: usize,
@@ -26,6 +27,7 @@ impl Default for BookListScreen {
 }
 
 impl BookListScreen {
+    /// Construct an empty [`BookListScreen`] populated lazily on `init`/`draw`.
     #[must_use]
     pub fn new() -> Self {
         Self {

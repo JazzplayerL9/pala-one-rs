@@ -23,13 +23,21 @@ const TRAILER_CRC_LEN: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct PageCacheLayout {
+    /// Font size preset index (`0..=3`).
     pub font_size: u8,
+    /// Font family index (`0` = Helvetica, `1` = `OpenDyslexic`).
     pub font_family: u8,
+    /// Margin preset (`0` = Narrow, `1` = Normal, `2` = Wide).
     pub margins: u8,
+    /// Extra inter-line spacing in pixels (`0..=3`).
     pub line_spacing: u8,
+    /// Reader status bar mode (`0` = Full, `1` = Minimal, `2` = Hidden).
     pub status_bar_mode: u8,
+    /// Half-height blank lines between paragraphs.
     pub half_para_gaps: bool,
+    /// Bold leading word prefixes (Bionic Reading).
     pub bionic_reading: bool,
+    /// 12px first-line paragraph indentation.
     pub para_indent: bool,
 }
 

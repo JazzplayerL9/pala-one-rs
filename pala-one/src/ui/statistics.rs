@@ -6,6 +6,7 @@ use u8g2_fonts::{U8g2TextStyle, fonts};
 use super::{ButtonAction, Screen, ScreenType};
 use crate::statistics::Statistics;
 
+/// Read-only screen displaying cumulative reading stats, book count, and free flash space.
 pub struct StatisticsScreen {
     stats: Statistics,
     book_count: usize,
@@ -14,6 +15,7 @@ pub struct StatisticsScreen {
 }
 
 impl StatisticsScreen {
+    /// Construct a [`StatisticsScreen`] with `stats` ready to scan flash stats on `init`.
     #[must_use]
     pub fn new(stats: Statistics) -> Self {
         Self {
