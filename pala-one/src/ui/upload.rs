@@ -1,10 +1,6 @@
 use super::{ButtonAction, Screen, ScreenType};
 use crate::input::ButtonEvent;
-use embedded_graphics::{
-    pixelcolor::BinaryColor,
-    prelude::*,
-    text::Text,
-};
+use embedded_graphics::{prelude::*, text::Text};
 use heltec_wireless_paper::HeltecDisplay;
 use u8g2_fonts::{fonts, U8g2TextStyle};
 
@@ -41,8 +37,7 @@ impl Screen for UploadScreen {
     }
 
     fn draw(&mut self, display: &mut HeltecDisplay, _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, settings: &crate::settings::DeviceSettings) -> Result<(), core::convert::Infallible> {
-        let bg_color = if settings.dark_mode { BinaryColor::On } else { BinaryColor::Off };
-        let fg_color = if settings.dark_mode { BinaryColor::Off } else { BinaryColor::On };
+        let (bg_color, fg_color) = super::theme_colors(settings.dark_mode);
         display.clear_buffer(bg_color);
 
         let title_style = U8g2TextStyle::new(fonts::u8g2_font_helvB14_te, fg_color);

@@ -1,16 +1,14 @@
 use crate::settings::DeviceSettings;
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use embedded_graphics::{
-    pixelcolor::BinaryColor,
     prelude::*,
     primitives::{PrimitiveStyle, Rectangle},
-    text::Text,
 };
 use heltec_wireless_paper::HeltecDisplay;
-use u8g2_fonts::{U8g2TextStyle, fonts};
 
-use super::{ButtonAction, Screen, ScreenType};
+use super::{ButtonAction, Screen, ScreenType, draw_cursor_list, theme_colors};
 
 const SETTINGS_COUNT: usize = 14;
 const VISIBLE_ROWS: usize = 5;
@@ -177,37 +175,20 @@ impl Screen for SettingsScreen {
         _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
         _settings: &crate::settings::DeviceSettings,
     ) -> Result<(), core::convert::Infallible> {
-        let bg_color = if self.settings.dark_mode {
-            BinaryColor::On
-        } else {
-            BinaryColor::Off
-        };
-        let fg_color = if self.settings.dark_mode {
-            BinaryColor::Off
-        } else {
-            BinaryColor::On
-        };
-
+        let (bg_color, fg_color) = theme_colors(self.settings.dark_mode);
         display.clear_buffer(bg_color);
 
-        let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
-        let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
-
         let offset = self.cursor.saturating_sub(VISIBLE_ROWS - 1);
-        for row_idx in 0..VISIBLE_ROWS {
-            let i = offset + row_idx;
-            if i >= SETTINGS_COUNT {
-                break;
-            }
-            let item = self.format_row(i);
-            let y = 34 + (row_idx as i32 * 19);
-            if i == self.cursor {
-                Text::new(">", Point::new(4, y), selected_style.clone()).draw(display)?;
-                Text::new(&item, Point::new(14, y), selected_style.clone()).draw(display)?;
-            } else {
-                Text::new(&item, Point::new(14, y), style.clone()).draw(display)?;
-            }
-        }
+        draw_cursor_list(
+            display,
+            fg_color,
+            SETTINGS_COUNT,
+            self.cursor,
+            VISIBLE_ROWS,
+            (4, 14),
+            (34, 19),
+            |i| Cow::Owned(self.format_row(i)),
+        )?;
 
         // Scrollbar thumb on far right
         let track_y = 20;

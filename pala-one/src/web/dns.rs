@@ -35,8 +35,8 @@ impl DnsServer {
             if size < 12 {
                 continue;
             }
-            // Only respond to standard queries (QR == 0) with at least 1 question
-            if (buf[2] & 0x80) != 0 || (buf[4] == 0 && buf[5] == 0) {
+            // Only respond to standard queries (QR == 0, OPCODE == 0) with at least 1 question
+            if (buf[2] & 0xF8) != 0 || (buf[4] == 0 && buf[5] == 0) {
                 continue;
             }
 
@@ -60,29 +60,28 @@ impl DnsServer {
                 continue;
             }
 
-            let mut resp = [0u8; 512];
-            resp[..question_end].copy_from_slice(&buf[..question_end]);
-            // Flags: QR=1, AA=1, RD copied, RA=0, RCODE=0
-            resp[2] = 0x84 | (buf[2] & 0x01);
-            resp[3] = 0x00;
+            // Build reply in place inside `buf`: Flags: QR=1, AA=1, RD copied, RA=0, RCODE=0
+            buf[2] = 0x84 | (buf[2] & 0x01);
+            buf[3] = 0x00;
 
             if qtype == 1 || qtype == 255 {
-                // QTYPE A or ANY -> 1 answer pointing to 192.168.71.1
-                resp[4..12].copy_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0]);
+                // QTYPE A or ANY -> 1 answer pointing to AP IP
+                let ip = super::AP_IPV4_OCTETS;
+                buf[4..12].copy_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0]);
                 let ans = [
                     0xC0, 0x0C,
                     0x00, 0x01,
                     0x00, 0x01,
                     0x00, 0x00, 0x00, 0x3C,
                     0x00, 0x04,
-                    192, 168, 71, 1,
+                    ip[0], ip[1], ip[2], ip[3],
                 ];
-                resp[question_end..question_end + ans.len()].copy_from_slice(&ans);
-                let _ = socket.send_slice(&resp[..question_end + ans.len()], endpoint);
+                buf[question_end..question_end + ans.len()].copy_from_slice(&ans);
+                let _ = socket.send_slice(&buf[..question_end + ans.len()], endpoint);
             } else {
                 // AAAA / HTTPS / SVCB / etc. -> clean NOERROR with 0 answers (triggers immediate IPv4)
-                resp[4..12].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
-                let _ = socket.send_slice(&resp[..question_end], endpoint);
+                buf[4..12].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+                let _ = socket.send_slice(&buf[..question_end], endpoint);
             }
         }
     }

@@ -99,6 +99,16 @@ impl ButtonClassifier {
         self.click_count > 0
     }
 
+    fn clicks_expired(&self, now_ms: u64) -> bool {
+        let gap_exceeded = self
+            .last_release_ms
+            .is_some_and(|r| now_ms.saturating_sub(r) > MULTI_CLICK_GAP_MS);
+        let seq_exceeded = self
+            .first_release_ms
+            .is_some_and(|r| now_ms.saturating_sub(r) > MAX_SEQUENCE_MS);
+        gap_exceeded || seq_exceeded
+    }
+
     fn commit_pending_clicks(&mut self) -> ButtonEvent {
         let ev = match self.click_count {
             0 => ButtonEvent::None,
@@ -125,16 +135,12 @@ impl ButtonClassifier {
     {
         while let Some(edge) = peek() {
             // A slow redraw must not merge gestures separated by a complete silence window.
-            if self.click_count > 0 && !self.stable_pressed && edge.pressed {
-                let gap_exceeded = self
-                    .last_release_ms
-                    .is_some_and(|r| edge.time_ms.saturating_sub(r) > MULTI_CLICK_GAP_MS);
-                let seq_exceeded = self
-                    .first_release_ms
-                    .is_some_and(|r| edge.time_ms.saturating_sub(r) > MAX_SEQUENCE_MS);
-                if gap_exceeded || seq_exceeded {
-                    return self.commit_pending_clicks();
-                }
+            if self.click_count > 0
+                && !self.stable_pressed
+                && edge.pressed
+                && self.clicks_expired(edge.time_ms)
+            {
+                return self.commit_pending_clicks();
             }
 
             let _ = pop();
@@ -219,16 +225,8 @@ impl ButtonClassifier {
         }
 
         // Trailing-silence commit when no press is currently active.
-        if self.click_count > 0 && !self.stable_pressed {
-            let gap_elapsed = self
-                .last_release_ms
-                .is_some_and(|r| now_ms.saturating_sub(r) > MULTI_CLICK_GAP_MS);
-            let seq_elapsed = self
-                .first_release_ms
-                .is_some_and(|r| now_ms.saturating_sub(r) > MAX_SEQUENCE_MS);
-            if gap_elapsed || seq_elapsed {
-                return self.commit_pending_clicks();
-            }
+        if self.click_count > 0 && !self.stable_pressed && self.clicks_expired(now_ms) {
+            return self.commit_pending_clicks();
         }
 
         ButtonEvent::None

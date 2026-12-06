@@ -158,15 +158,15 @@ impl PageOffsetTable {
             self.eof_reached = true;
             return false;
         }
+        let Ok(next_u32) = u32::try_from(next_offset) else {
+            self.eof_reached = true;
+            return false;
+        };
         if self.offsets.len() >= MAX_CACHED_PAGES {
             let drop = MAX_CACHED_PAGES / 2;
             self.offsets.drain(..drop);
             self.first_page += drop;
         }
-        let Ok(next_u32) = u32::try_from(next_offset) else {
-            self.eof_reached = true;
-            return false;
-        };
         self.offsets.push(next_u32);
         true
     }
@@ -235,7 +235,7 @@ pub fn decode_page_cache(
 
     let first_page = u32::from_le_bytes([data[16], data[17], data[18], data[19]]) as usize;
     let count = u32::from_le_bytes([data[20], data[21], data[22], data[23]]) as usize;
-    if count == 0 || count > MAX_CACHED_PAGES {
+    if count == 0 || count > MAX_CACHED_PAGES || first_page.checked_add(count).is_none() {
         return None;
     }
 
@@ -263,9 +263,11 @@ pub fn decode_page_cache(
         if off >= expected_file_size {
             return None;
         }
-        if let Some(p) = prev
-            && off <= p
-        {
+        if let Some(p) = prev {
+            if off <= p {
+                return None;
+            }
+        } else if first_page == 0 && off != 0 {
             return None;
         }
         prev = Some(off);
@@ -367,5 +369,14 @@ mod tests {
             table.page_for_offset(first_off + 150),
             Some(table.first_page() + 1)
         );
+
+        // Reject first_page == 0 payloads whose initial offset is non-zero.
+        let bad_origin = PageOffsetTable {
+            first_page: 0,
+            offsets: alloc::vec![10, 400],
+            eof_reached: false,
+        };
+        let bad_encoded = encode_page_cache(2000, sample_layout(), &bad_origin);
+        assert_eq!(decode_page_cache(&bad_encoded, 2000, sample_layout()), None);
     }
 }

@@ -16,7 +16,6 @@ pub mod improv;
 pub mod input;
 pub mod mdns;
 pub mod page_cache;
-pub mod page_history;
 pub mod pbt;
 pub mod settings_codec;
 pub mod text_util;

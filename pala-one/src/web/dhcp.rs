@@ -69,11 +69,12 @@ impl DhcpServer {
                     resp[10..12].copy_from_slice(&req[10..12]); // Mirror BOOTP flags
 
                     // Derive deterministic per-client IP in 192.168.71.2..=201 from client MAC
+                    let ap_ip = super::AP_IPV4_OCTETS;
                     let client_octet = 2u8.wrapping_add(req[33] % 200);
                     // yiaddr (Your IP)
-                    resp[16..20].copy_from_slice(&[192, 168, 71, client_octet]);
-                    // siaddr (Server IP) -> 192.168.71.1
-                    resp[20..24].copy_from_slice(&[192, 168, 71, 1]);
+                    resp[16..20].copy_from_slice(&[ap_ip[0], ap_ip[1], ap_ip[2], client_octet]);
+                    // siaddr (Server IP)
+                    resp[20..24].copy_from_slice(&ap_ip);
                     
                     // chaddr (Client MAC)
                     resp[28..44].copy_from_slice(&req[28..44]);
@@ -88,7 +89,7 @@ impl DhcpServer {
                     resp[idx] = 53; resp[idx+1] = 1; resp[idx+2] = reply_type; idx += 3;
                     
                     // Server Identifier
-                    resp[idx] = 54; resp[idx+1] = 4; resp[idx+2..idx+6].copy_from_slice(&[192, 168, 71, 1]); idx += 6;
+                    resp[idx] = 54; resp[idx+1] = 4; resp[idx+2..idx+6].copy_from_slice(&ap_ip); idx += 6;
                     
                     // Subnet Mask
                     resp[idx] = 1; resp[idx+1] = 4; resp[idx+2..idx+6].copy_from_slice(&[255, 255, 255, 0]); idx += 6;

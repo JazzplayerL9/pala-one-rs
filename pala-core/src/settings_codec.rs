@@ -43,12 +43,26 @@ impl Default for DeviceSettings {
 impl DeviceSettings {
     pub const SERIALIZED_LEN: usize = 15;
 
+    const fn normalize_sleep_timeout(raw: u8) -> u8 {
+        match raw {
+            0 | 1 | 2 | 5 | 15 | 30 => raw,
+            _ => 5,
+        }
+    }
+
+    const fn normalize_full_refresh(raw: u8) -> u8 {
+        match raw {
+            0 | 10 | 20 | 50 => raw,
+            _ => 20,
+        }
+    }
+
     #[must_use]
     pub fn from_bytes(buf: &[u8]) -> Self {
         let mut settings = Self::default();
         if buf.len() >= 4 {
             settings.font_size = buf[0].min(3);
-            settings.sleep_timeout = buf[1];
+            settings.sleep_timeout = Self::normalize_sleep_timeout(buf[1]);
             settings.dark_mode = buf[2] != 0;
             settings.margins = buf[3].min(2);
             if buf.len() >= 5 {
@@ -76,10 +90,7 @@ impl DeviceSettings {
                 settings.keep_page_on_sleep = buf[11] != 0;
             }
             if buf.len() >= 13 {
-                settings.full_refresh_every = match buf[12] {
-                    0 | 10 | 20 | 50 => buf[12],
-                    _ => 20,
-                };
+                settings.full_refresh_every = Self::normalize_full_refresh(buf[12]);
             }
             if buf.len() >= 14 {
                 settings.para_indent = buf[13] != 0;
@@ -95,7 +106,7 @@ impl DeviceSettings {
     pub fn to_bytes(&self) -> [u8; Self::SERIALIZED_LEN] {
         [
             self.font_size.min(3),
-            self.sleep_timeout,
+            Self::normalize_sleep_timeout(self.sleep_timeout),
             u8::from(self.dark_mode),
             self.margins.min(2),
             u8::from(self.is_locked),
@@ -106,7 +117,7 @@ impl DeviceSettings {
             u8::from(self.bionic_reading),
             self.font_family.min(1),
             u8::from(self.keep_page_on_sleep),
-            self.full_refresh_every,
+            Self::normalize_full_refresh(self.full_refresh_every),
             u8::from(self.para_indent),
             u8::from(self.justify),
         ]
@@ -155,9 +166,10 @@ mod tests {
 
     #[test]
     fn clamps_out_of_range_values() {
-        let garbage = [99, 15, 1, 50, 0, 0, 99, 99, 1, 1, 99, 1, 77];
+        let garbage = [99, 7, 1, 50, 0, 0, 99, 99, 1, 1, 99, 1, 77];
         let parsed = DeviceSettings::from_bytes(&garbage);
         assert_eq!(parsed.font_size, 3);
+        assert_eq!(parsed.sleep_timeout, 5);
         assert_eq!(parsed.margins, 2);
         assert_eq!(parsed.status_bar_mode, 2);
         assert_eq!(parsed.line_spacing, 3);

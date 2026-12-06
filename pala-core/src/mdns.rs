@@ -197,6 +197,50 @@ fn write_a_rr(out: &mut [u8], pos: &mut usize, ipv4: [u8; 4]) -> bool {
     true
 }
 
+const ANS_A: u8 = 1 << 0;
+const ANS_HTTP_PTR: u8 = 1 << 1;
+const ANS_SRV_TXT: u8 = 1 << 2;
+const ANS_SD_ENUM: u8 = 1 << 3;
+
+fn encode_answers(
+    query_id: Option<[u8; 2]>,
+    ipv4: [u8; 4],
+    mask: u8,
+    out: &mut [u8; 512],
+) -> (usize, u16) {
+    out[..12].fill(0);
+    if let Some(id) = query_id {
+        out[0..2].copy_from_slice(&id);
+    }
+    // Flags: QR=1, AA=1 (0x8400)
+    out[2] = 0x84;
+    out[3] = 0x00;
+
+    let mut ancount: u16 = 0;
+    let mut out_pos = 12usize;
+
+    if (mask & ANS_SD_ENUM) != 0 && write_ptr_rr(out, &mut out_pos, DNS_SD_ENUM, HTTP_SERVICE) {
+        ancount += 1;
+    }
+    if (mask & ANS_HTTP_PTR) != 0 && write_ptr_rr(out, &mut out_pos, HTTP_SERVICE, HTTP_INSTANCE) {
+        ancount += 1;
+    }
+    if (mask & ANS_SRV_TXT) != 0 {
+        if write_srv_rr(out, &mut out_pos, 80) {
+            ancount += 1;
+        }
+        if write_txt_rr(out, &mut out_pos) {
+            ancount += 1;
+        }
+    }
+    if (mask & ANS_A) != 0 && write_a_rr(out, &mut out_pos, ipv4) {
+        ancount += 1;
+    }
+
+    out[6..8].copy_from_slice(&ancount.to_be_bytes());
+    (out_pos, ancount)
+}
+
 /// Inspect an incoming mDNS query packet and encode an RFC 6762 answer if relevant.
 pub fn handle_query(packet: &[u8], ipv4: [u8; 4], out: &mut [u8; 512]) -> Option<MdnsReply> {
     if packet.len() < 12 {
@@ -212,10 +256,7 @@ pub fn handle_query(packet: &[u8], ipv4: [u8; 4], out: &mut [u8; 512]) -> Option
         return None;
     }
 
-    let mut send_a = false;
-    let mut send_http_ptr = false;
-    let mut send_srv_txt = false;
-    let mut send_sd_enum = false;
+    let mut mask = 0u8;
     let mut unicast = false;
 
     let mut pos = 12usize;
@@ -236,21 +277,18 @@ pub fn handle_query(packet: &[u8], ipv4: [u8; 4], out: &mut [u8; 512]) -> Option
         let name = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
         let mut matched = false;
         if name.eq_ignore_ascii_case(MDNS_HOSTNAME) && matches!(qtype, TYPE_A | TYPE_ANY) {
-            send_a = true;
+            mask |= ANS_A;
             matched = true;
         } else if name.eq_ignore_ascii_case(HTTP_SERVICE) && matches!(qtype, TYPE_PTR | TYPE_ANY) {
-            send_http_ptr = true;
-            send_srv_txt = true;
-            send_a = true;
+            mask |= ANS_HTTP_PTR | ANS_SRV_TXT | ANS_A;
             matched = true;
         } else if name.eq_ignore_ascii_case(HTTP_INSTANCE)
             && matches!(qtype, TYPE_SRV | TYPE_TXT | TYPE_ANY)
         {
-            send_srv_txt = true;
-            send_a = true;
+            mask |= ANS_SRV_TXT | ANS_A;
             matched = true;
         } else if name.eq_ignore_ascii_case(DNS_SD_ENUM) && matches!(qtype, TYPE_PTR | TYPE_ANY) {
-            send_sd_enum = true;
+            mask |= ANS_SD_ENUM;
             matched = true;
         }
 
@@ -259,43 +297,15 @@ pub fn handle_query(packet: &[u8], ipv4: [u8; 4], out: &mut [u8; 512]) -> Option
         }
     }
 
-    if !(send_a || send_http_ptr || send_srv_txt || send_sd_enum) {
+    if mask == 0 {
         return None;
     }
 
-    out[..12].fill(0);
-    if unicast {
-        out[0..2].copy_from_slice(&packet[0..2]);
-    }
-    // Flags: QR=1, AA=1 (0x8400)
-    out[2] = 0x84;
-    out[3] = 0x00;
-
-    let mut ancount: u16 = 0;
-    let mut out_pos = 12usize;
-
-    if send_sd_enum && write_ptr_rr(out, &mut out_pos, DNS_SD_ENUM, HTTP_SERVICE) {
-        ancount += 1;
-    }
-    if send_http_ptr && write_ptr_rr(out, &mut out_pos, HTTP_SERVICE, HTTP_INSTANCE) {
-        ancount += 1;
-    }
-    if send_srv_txt {
-        if write_srv_rr(out, &mut out_pos, 80) {
-            ancount += 1;
-        }
-        if write_txt_rr(out, &mut out_pos) {
-            ancount += 1;
-        }
-    }
-    if send_a && write_a_rr(out, &mut out_pos, ipv4) {
-        ancount += 1;
-    }
-
+    let query_id = unicast.then_some([packet[0], packet[1]]);
+    let (out_pos, ancount) = encode_answers(query_id, ipv4, mask, out);
     if ancount == 0 {
         return None;
     }
-    out[6..8].copy_from_slice(&ancount.to_be_bytes());
     Some(MdnsReply {
         len: out_pos,
         unicast,
@@ -304,26 +314,7 @@ pub fn handle_query(packet: &[u8], ipv4: [u8; 4], out: &mut [u8; 512]) -> Option
 
 /// Build an unsolicited multicast mDNS announcement advertising `pala-one.local` and HTTP.
 pub fn build_announcement(ipv4: [u8; 4], out: &mut [u8; 512]) -> usize {
-    out[..12].fill(0);
-    out[2] = 0x84;
-    out[3] = 0x00;
-
-    let mut ancount: u16 = 0;
-    let mut pos = 12usize;
-    if write_ptr_rr(out, &mut pos, HTTP_SERVICE, HTTP_INSTANCE) {
-        ancount += 1;
-    }
-    if write_srv_rr(out, &mut pos, 80) {
-        ancount += 1;
-    }
-    if write_txt_rr(out, &mut pos) {
-        ancount += 1;
-    }
-    if write_a_rr(out, &mut pos, ipv4) {
-        ancount += 1;
-    }
-    out[6..8].copy_from_slice(&ancount.to_be_bytes());
-    pos
+    encode_answers(None, ipv4, ANS_A | ANS_HTTP_PTR | ANS_SRV_TXT, out).0
 }
 
 #[cfg(test)]

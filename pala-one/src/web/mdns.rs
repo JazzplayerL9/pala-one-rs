@@ -34,6 +34,9 @@ impl MdnsServer {
             return;
         };
         let socket = sockets.get_mut::<udp::Socket>(handle);
+        if self.announced && !socket.can_recv() {
+            return;
+        }
         let mcast_endpoint = IpEndpoint::new(
             IpAddress::v4(
                 MDNS_MULTICAST_IPV4[0],

@@ -25,9 +25,7 @@ pub fn is_pbt_filename(name: &str) -> bool {
 #[must_use]
 pub fn is_book_filename(name: &str) -> bool {
     let b = name.as_bytes();
-    b.len() > 4
-        && (b[b.len() - 4..].eq_ignore_ascii_case(b".txt")
-            || b[b.len() - 4..].eq_ignore_ascii_case(b".pbt"))
+    is_pbt_filename(name) || (b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".txt"))
 }
 
 /// Standard IEEE 802.3 CRC-32 (reflected polynomial `0xEDB88320`).
@@ -93,8 +91,11 @@ impl PbtHeader {
     /// Parse and validate the full header + offset table given `header_bytes` (length `table_end`)
     /// and the physical file size on disk.
     pub fn parse_full(header_bytes: &[u8], physical_size: u32) -> Result<Self, PbtError> {
-        if header_bytes.len() < 16 || physical_size > PBT_MAX_PHYSICAL_BYTES {
+        if header_bytes.len() < 16 {
             return Err(PbtError::Truncated);
+        }
+        if physical_size > PBT_MAX_PHYSICAL_BYTES {
+            return Err(PbtError::InvalidHeader);
         }
         let prefix: [u8; 16] = header_bytes[0..16]
             .try_into()
@@ -147,7 +148,9 @@ impl PbtHeader {
     /// Expected decoded byte length of `block_idx` (`0..block_count`).
     #[must_use]
     pub fn expected_block_len(&self, block_idx: usize) -> usize {
-        let start = (block_idx as u32) * self.block_size;
+        let start = u32::try_from(block_idx)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(self.block_size);
         let rem = self.decoded_size.saturating_sub(start);
         rem.min(self.block_size) as usize
     }

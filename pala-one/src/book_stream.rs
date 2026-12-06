@@ -11,7 +11,7 @@ use littlefs2::io::SeekFrom;
 use littlefs2::path::Path;
 use pala_core::pbt::{PBT_BLOCK_SIZE, PbtDecoder, PbtError, PbtHeader, is_pbt_filename};
 
-use crate::storage::PalaStorage;
+use crate::storage::{PalaStorage, read_all as read_exact_file};
 
 fn build_root_path<'a>(filename: &str, buf: &'a mut [u8; 64]) -> Option<&'a Path> {
     buf[0] = b'/';
@@ -165,23 +165,6 @@ pub fn validate_pbt_file(
             PbtValidationStep::Invalid(err) => return Err(err),
         }
     }
-}
-
-fn read_exact_file(
-    file: &littlefs2::fs::File<'_, '_, PalaStorage>,
-    mut dst: &mut [u8],
-) -> usize {
-    let mut total = 0;
-    while !dst.is_empty() {
-        match file.read(dst) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                total += n;
-                dst = &mut dst[n..];
-            }
-        }
-    }
-    total
 }
 
 struct CachedChunk {

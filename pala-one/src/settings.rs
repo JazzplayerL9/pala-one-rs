@@ -1,24 +1,12 @@
 use littlefs2::fs::Filesystem;
-use littlefs2::io::Write as _;
-use crate::storage::PalaStorage;
+use crate::storage::{PalaStorage, read_all, write_truncate};
 pub use pala_core::settings_codec::DeviceSettings;
-
-fn read_all_file(file: &littlefs2::fs::File<'_, '_, PalaStorage>, buf: &mut [u8]) -> usize {
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => total += n,
-        }
-    }
-    total
-}
 
 pub fn load_settings(fs: &Filesystem<'_, PalaStorage>) -> DeviceSettings {
     let mut settings = DeviceSettings::default();
     let _ = fs.open_file_and_then(littlefs2::path!(".settings"), |file| {
         let mut buf = [0u8; DeviceSettings::SERIALIZED_LEN];
-        let n = read_all_file(file, &mut buf);
+        let n = read_all(file, &mut buf);
         if n >= 4 {
             settings = DeviceSettings::from_bytes(&buf[..n]);
         }
@@ -28,15 +16,8 @@ pub fn load_settings(fs: &Filesystem<'_, PalaStorage>) -> DeviceSettings {
 }
 
 pub fn save_settings(settings: &DeviceSettings, fs: &Filesystem<'_, PalaStorage>) {
-    let _ = fs.open_file_with_options_and_then(
-        |o| o.read(true).write(true).create(true).truncate(true),
-        littlefs2::path!(".settings"),
-        |file| {
-            let buf = settings.to_bytes();
-            file.write_all(&buf)?;
-            Ok(())
-        },
-    );
+    let buf = settings.to_bytes();
+    let _ = write_truncate(fs, littlefs2::path!(".settings"), &buf);
 }
 
 pub fn load_wifi_credentials(
@@ -47,23 +28,25 @@ pub fn load_wifi_credentials(
 
     let ssid_ok = fs.open_file_and_then(littlefs2::path!(".wifi_ssid"), |file| {
         let mut buf = [0u8; 128];
-        let bytes_read = read_all_file(file, &mut buf);
+        let bytes_read = read_all(file, &mut buf);
         if bytes_read > 0
-            && let Ok(s) = alloc::string::String::from_utf8(buf[..bytes_read].to_vec()) {
-                ssid = s;
-                return Ok(true);
-            }
+            && let Ok(s) = core::str::from_utf8(&buf[..bytes_read])
+        {
+            ssid = alloc::string::String::from(s);
+            return Ok(true);
+        }
         Ok(false)
     }).unwrap_or(false);
 
     let _ = fs.open_file_and_then(littlefs2::path!(".wifi_pass"), |file| {
         let mut buf = [0u8; 128];
-        let bytes_read = read_all_file(file, &mut buf);
+        let bytes_read = read_all(file, &mut buf);
         if bytes_read > 0
-            && let Ok(s) = alloc::string::String::from_utf8(buf[..bytes_read].to_vec()) {
-                password = s;
-                return Ok(true);
-            }
+            && let Ok(s) = core::str::from_utf8(&buf[..bytes_read])
+        {
+            password = alloc::string::String::from(s);
+            return Ok(true);
+        }
         Ok(false)
     });
 
@@ -79,22 +62,8 @@ pub fn save_wifi_credentials(
     ssid: &str,
     password: &str,
 ) {
-    let _ = fs.open_file_with_options_and_then(
-        |o| o.read(true).write(true).create(true).truncate(true),
-        littlefs2::path!(".wifi_ssid"),
-        |file| {
-            file.write_all(ssid.as_bytes())?;
-            Ok(())
-        }
-    );
-    let _ = fs.open_file_with_options_and_then(
-        |o| o.read(true).write(true).create(true).truncate(true),
-        littlefs2::path!(".wifi_pass"),
-        |file| {
-            file.write_all(password.as_bytes())?;
-            Ok(())
-        }
-    );
+    let _ = write_truncate(fs, littlefs2::path!(".wifi_ssid"), ssid.as_bytes());
+    let _ = write_truncate(fs, littlefs2::path!(".wifi_pass"), password.as_bytes());
 }
 
 pub fn clear_wifi_credentials(fs: &Filesystem<'_, PalaStorage>) {
@@ -103,14 +72,7 @@ pub fn clear_wifi_credentials(fs: &Filesystem<'_, PalaStorage>) {
 }
 
 pub fn save_last_book(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
-    let _ = fs.open_file_with_options_and_then(
-        |o| o.write(true).create(true).truncate(true),
-        littlefs2::path!("/.last_book"),
-        |file| {
-            file.write_all(filename.as_bytes())?;
-            Ok(())
-        },
-    );
+    let _ = write_truncate(fs, littlefs2::path!("/.last_book"), filename.as_bytes());
 }
 
 fn read_book_marker_raw(
@@ -120,7 +82,7 @@ fn read_book_marker_raw(
     let mut name = None;
     let _ = fs.open_file_and_then(marker_path, |file| {
         let mut buf = [0u8; 64];
-        let len = read_all_file(file, &mut buf);
+        let len = read_all(file, &mut buf);
         if len > 0
             && let Ok(s) = core::str::from_utf8(&buf[..len])
         {
@@ -156,14 +118,7 @@ pub fn load_last_book(fs: &Filesystem<'_, PalaStorage>) -> Option<alloc::string:
 }
 
 pub fn save_wake_book(fs: &Filesystem<'_, PalaStorage>, filename: &str) {
-    let _ = fs.open_file_with_options_and_then(
-        |o| o.write(true).create(true).truncate(true),
-        littlefs2::path!("/.wake_book"),
-        |file| {
-            file.write_all(filename.as_bytes())?;
-            Ok(())
-        },
-    );
+    let _ = write_truncate(fs, littlefs2::path!("/.wake_book"), filename.as_bytes());
 }
 
 pub fn clear_wake_book(fs: &Filesystem<'_, PalaStorage>) {

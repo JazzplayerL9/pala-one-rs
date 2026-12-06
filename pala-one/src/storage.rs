@@ -7,6 +7,36 @@ use esp_storage::FlashStorage;
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use littlefs2::driver::Storage;
 use littlefs2::consts;
+use littlefs2::io::Write as _;
+
+/// Read as many bytes as possible from `file` into `buf`, returning bytes read.
+pub fn read_all(file: &littlefs2::fs::File<'_, '_, PalaStorage>, buf: &mut [u8]) -> usize {
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n,
+        }
+    }
+    total
+}
+
+/// Write `data` to `path`, creating or truncating the file. Returns `true` on success.
+pub fn write_truncate(
+    fs: &littlefs2::fs::Filesystem<'_, PalaStorage>,
+    path: &littlefs2::path::Path,
+    data: &[u8],
+) -> bool {
+    fs.open_file_with_options_and_then(
+        |o| o.read(true).write(true).create(true).truncate(true),
+        path,
+        |file| {
+            file.write_all(data)?;
+            Ok(())
+        },
+    )
+    .is_ok()
+}
 
 pub const BLOCK_SIZE: usize = 4096;
 pub const READ_SIZE: usize = 128;

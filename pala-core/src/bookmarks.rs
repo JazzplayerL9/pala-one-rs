@@ -12,17 +12,16 @@ pub struct Bookmark {
 pub fn encode_bookmarks(bookmarks: &[Bookmark]) -> Vec<u8> {
     let mut out = String::new();
     for b in bookmarks {
-        let clean_label: String = b
-            .label
-            .chars()
-            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
-            .collect();
-        let _ = writeln!(out, "{}\t{}", b.offset, clean_label);
+        let _ = write!(out, "{}\t", b.offset);
+        for c in b.label.chars() {
+            out.push(if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c });
+        }
+        out.push('\n');
     }
     out.into_bytes()
 }
 
-/// Decode bookmarks from `offset\tlabel\n` records, ignoring malformed lines.
+/// Decode bookmarks from `offset\tlabel\n` records sorted and deduplicated by offset.
 #[must_use]
 pub fn decode_bookmarks(data: &[u8]) -> Vec<Bookmark> {
     let Ok(text) = core::str::from_utf8(data) else {
@@ -35,13 +34,10 @@ pub fn decode_bookmarks(data: &[u8]) -> Vec<Bookmark> {
         }
         if let Some((off_str, label)) = line.split_once('\t')
             && let Ok(offset) = off_str.trim().parse::<usize>()
+            && let Err(pos) = result.binary_search_by_key(&offset, |b| b.offset)
         {
-            let insert_pos = result
-                .iter()
-                .position(|b| b.offset > offset)
-                .unwrap_or(result.len());
             result.insert(
-                insert_pos,
+                pos,
                 Bookmark {
                     offset,
                     label: String::from(label),
@@ -55,16 +51,15 @@ pub fn decode_bookmarks(data: &[u8]) -> Vec<Bookmark> {
 /// Toggle a bookmark at `offset`: removes it if already present, otherwise inserts it sorted by offset.
 /// Returns `true` if added, `false` if removed.
 pub fn toggle_bookmark(bookmarks: &mut Vec<Bookmark>, offset: usize, label: String) -> bool {
-    if let Some(pos) = bookmarks.iter().position(|b| b.offset == offset) {
-        bookmarks.remove(pos);
-        false
-    } else {
-        let insert_pos = bookmarks
-            .iter()
-            .position(|b| b.offset > offset)
-            .unwrap_or(bookmarks.len());
-        bookmarks.insert(insert_pos, Bookmark { offset, label });
-        true
+    match bookmarks.binary_search_by_key(&offset, |b| b.offset) {
+        Ok(pos) => {
+            bookmarks.remove(pos);
+            false
+        }
+        Err(pos) => {
+            bookmarks.insert(pos, Bookmark { offset, label });
+            true
+        }
     }
 }
 
@@ -110,10 +105,11 @@ mod tests {
     }
 
     #[test]
-    fn decode_sorts_unsorted_records() {
-        let decoded = decode_bookmarks(b"900\tEnd\n100\tStart\n400\tMid\n");
+    fn decode_sorts_unsorted_records_and_dedups() {
+        let decoded = decode_bookmarks(b"900\tEnd\n100\tStart\n400\tMid\n100\tDup\n");
         assert_eq!(decoded.len(), 3);
         assert_eq!(decoded[0].offset, 100);
+        assert_eq!(decoded[0].label, "Start");
         assert_eq!(decoded[1].offset, 400);
         assert_eq!(decoded[2].offset, 900);
     }

@@ -6,7 +6,7 @@ use esp_hal::Blocking;
 use esp_hal::time::Rate;
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_hal::delay::DelayNs;
-use log::info;
+use log::{info, warn};
 
 use crate::display::HeltecDisplay;
 
@@ -43,7 +43,6 @@ pub struct HeltecWirelessPaper<'d> {
 
 impl HeltecWirelessPaper<'_> {
     #[must_use]
-    #[allow(clippy::unwrap_used)]
     pub fn new(peripherals: Peripherals, revision: BoardRevision) -> Self {
         reset_rtc_pads_on_boot();
 
@@ -65,6 +64,7 @@ impl HeltecWirelessPaper<'_> {
             .with_frequency(Rate::from_mhz(10))
             .with_mode(Mode::_0);
 
+        #[allow(clippy::unwrap_used)]
         let spi_bus = Spi::new(peripherals.SPI2, spi_config)
             .unwrap()
             .with_sck(peripherals.GPIO3)
@@ -76,6 +76,7 @@ impl HeltecWirelessPaper<'_> {
             OutputConfig::default(),
         );
 
+        #[allow(clippy::unwrap_used)]
         let spi_device = ExclusiveDevice::new(spi_bus, cs, Delay::new()).unwrap();
 
         info!("BSP: Initializing E-ink control pins...");
@@ -103,14 +104,17 @@ impl HeltecWirelessPaper<'_> {
             revision,
         );
 
-        let _ = display.init(&mut delay);
+        if let Err(err) = display.init(&mut delay) {
+            warn!("BSP: Display init error: {err:?}");
+        }
 
         info!("BSP: Initializing LoRa SPI and control pins...");
         // Setup LoRa SPI on SPI3
         let lora_spi_config = SpiConfig::default()
             .with_frequency(Rate::from_mhz(8))
             .with_mode(Mode::_0);
-            
+
+        #[allow(clippy::unwrap_used)]
         let mut lora_spi = Spi::new(peripherals.SPI3, lora_spi_config)
             .unwrap()
             .with_sck(peripherals.GPIO9)
@@ -190,7 +194,9 @@ impl HeltecWirelessPaper<'_> {
         let mut delay = Delay::new();
 
         // 1. Put the e-ink controller into deep sleep before cutting Vext
-        let _ = self.display.sleep(&mut delay);
+        if let Err(err) = self.display.sleep(&mut delay) {
+            warn!("BSP: Display sleep error: {err:?}");
+        }
 
         // 2. Turn off Vext (active LOW) and pull display control pins low so they don't backpower
         self.vext.set_high();
@@ -217,11 +223,38 @@ impl HeltecWirelessPaper<'_> {
     }
 }
 
-/// Clear any deep-sleep RTC pad holds and route RTC GPIOs back to digital `IO_MUX` on boot.
-fn reset_rtc_pads_on_boot() {
+fn enable_iomux_clk() {
     SENS::regs()
         .sar_peri_clk_gate_conf()
         .modify(|_, w| w.iomux_clk_en().set_bit());
+}
+
+macro_rules! clear_rtc_pad {
+    ($pad:expr) => {
+        $pad.modify(|_, w| w.mux_sel().clear_bit().rue().clear_bit().rde().clear_bit());
+    };
+}
+
+macro_rules! isolate_rtc_pad {
+    ($pad:expr) => {
+        $pad.modify(|_, w| unsafe {
+            w.fun_ie()
+                .clear_bit()
+                .rue()
+                .clear_bit()
+                .rde()
+                .clear_bit()
+                .mux_sel()
+                .set_bit()
+                .fun_sel()
+                .bits(0)
+        });
+    };
+}
+
+/// Clear any deep-sleep RTC pad holds and route RTC GPIOs back to digital `IO_MUX` on boot.
+fn reset_rtc_pads_on_boot() {
+    enable_iomux_clk();
 
     LPWR::regs().pad_hold().write(|w| unsafe { w.bits(0) });
 
@@ -231,19 +264,11 @@ fn reset_rtc_pads_on_boot() {
         .touch_pad(0)
         .modify(|_, w| w.mux_sel().clear_bit().rde().clear_bit().rue().set_bit());
     for idx in 1..=14usize {
-        rtcio
-            .touch_pad(idx)
-            .modify(|_, w| w.mux_sel().clear_bit().rue().clear_bit().rde().clear_bit());
+        clear_rtc_pad!(rtcio.touch_pad(idx));
     }
-    rtcio
-        .pad_dac2()
-        .modify(|_, w| w.mux_sel().clear_bit().rue().clear_bit().rde().clear_bit());
-    rtcio
-        .rtc_pad19()
-        .modify(|_, w| w.mux_sel().clear_bit().rue().clear_bit().rde().clear_bit());
-    rtcio
-        .rtc_pad20()
-        .modify(|_, w| w.mux_sel().clear_bit().rue().clear_bit().rde().clear_bit());
+    clear_rtc_pad!(rtcio.pad_dac2());
+    clear_rtc_pad!(rtcio.rtc_pad19());
+    clear_rtc_pad!(rtcio.rtc_pad20());
 }
 
 /// Issue SX1262 `SetSleep` (cold start, 0x84 0x00) to minimize `VDD_3V3` standby draw.
@@ -291,9 +316,7 @@ fn isolate_rtc_pads_for_sleep() {
         | (1 << 19)
         | (1 << 20);
 
-    SENS::regs()
-        .sar_peri_clk_gate_conf()
-        .modify(|_, w| w.iomux_clk_en().set_bit());
+    enable_iomux_clk();
 
     let rtcio = RTC_IO::regs();
 
@@ -302,53 +325,9 @@ fn isolate_rtc_pads_for_sleep() {
         .write(|w| unsafe { w.enable_w1tc().bits(ISOLATE_MASK) });
 
     for idx in ISOLATE_TOUCH_PADS {
-        rtcio.touch_pad(idx).modify(|_, w| unsafe {
-            w.fun_ie()
-                .clear_bit()
-                .rue()
-                .clear_bit()
-                .rde()
-                .clear_bit()
-                .mux_sel()
-                .set_bit()
-                .fun_sel()
-                .bits(0)
-        });
+        isolate_rtc_pad!(rtcio.touch_pad(idx));
     }
-    rtcio.pad_dac2().modify(|_, w| unsafe {
-        w.fun_ie()
-            .clear_bit()
-            .rue()
-            .clear_bit()
-            .rde()
-            .clear_bit()
-            .mux_sel()
-            .set_bit()
-            .fun_sel()
-            .bits(0)
-    });
-    rtcio.rtc_pad19().modify(|_, w| unsafe {
-        w.fun_ie()
-            .clear_bit()
-            .rue()
-            .clear_bit()
-            .rde()
-            .clear_bit()
-            .mux_sel()
-            .set_bit()
-            .fun_sel()
-            .bits(0)
-    });
-    rtcio.rtc_pad20().modify(|_, w| unsafe {
-        w.fun_ie()
-            .clear_bit()
-            .rue()
-            .clear_bit()
-            .rde()
-            .clear_bit()
-            .mux_sel()
-            .set_bit()
-            .fun_sel()
-            .bits(0)
-    });
+    isolate_rtc_pad!(rtcio.pad_dac2());
+    isolate_rtc_pad!(rtcio.rtc_pad19());
+    isolate_rtc_pad!(rtcio.rtc_pad20());
 }

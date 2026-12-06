@@ -538,6 +538,22 @@
         const progressPercent = document.getElementById('progressPercent');
         const progressStatus = document.getElementById('progressStatus');
         const toast = document.getElementById('toast');
+        const TEXT_ENC = new TextEncoder();
+        let toastTimer = null;
+        function showToast(msg, durationMs = 2500) {
+            if (toastTimer) {
+                clearTimeout(toastTimer);
+                toastTimer = null;
+            }
+            toast.textContent = msg;
+            toast.classList.add('show');
+            if (durationMs > 0) {
+                toastTimer = setTimeout(() => {
+                    toastTimer = null;
+                    toast.classList.remove('show');
+                }, durationMs);
+            }
+        }
 
         // Handle Drag and Drop visuals
         ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
@@ -692,7 +708,6 @@
         }
 
         function extractTxtToc(text) {
-            const enc = new TextEncoder();
             const toc = [];
             let byteOff = 0;
             let totalBytes = 0;
@@ -708,14 +723,14 @@
                     ) {
                         const cleanTitle = trimmed.replace(/[\t\r\n]+/g, ' ').slice(0, 72);
                         const entryLine = `${byteOff}\t${cleanTitle}`;
-                        const entryBytes = enc.encode(entryLine).length + 1;
+                        const entryBytes = TEXT_ENC.encode(entryLine).length + 1;
                         if (totalBytes + entryBytes <= 16000) {
                             toc.push(entryLine);
                             totalBytes += entryBytes;
                         }
                     }
                 }
-                byteOff += enc.encode(rawLine).length + 1;
+                byteOff += TEXT_ENC.encode(rawLine).length + 1;
             }
             return toc.length >= 2 ? toc.join('\n') : '';
         }
@@ -730,6 +745,7 @@
             const wantPbt = compressPbtCheckbox.checked && typeof CompressionStream !== 'undefined';
             progressContainer.style.display = 'block';
             dropZone.style.display = 'none';
+            let uploadedCount = 0;
 
             try {
                 for (let idx = 0; idx < selected.length; idx++) {
@@ -771,6 +787,7 @@
 
                     const safeFile = ensureSafeUploadName(targetFile);
                     await uploadFileAsync(safeFile, false, statusLabel);
+                    uploadedCount++;
                     if (tocText) {
                         progressStatus.textContent = `${prefix}Saving chapters...`;
                         try {
@@ -779,23 +796,24 @@
                                 body: tocText
                             });
                             if (!tocRes.ok) {
-                                toast.textContent = `Uploaded, but chapter index skipped (${tocRes.status}).`;
-                                toast.classList.add('show');
+                                showToast(`Uploaded, but chapter index skipped (${tocRes.status}).`, 3000);
                             }
                         } catch (_) {
-                            toast.textContent = 'Uploaded, but chapter index failed to save.';
-                            toast.classList.add('show');
+                            showToast('Uploaded, but chapter index failed to save.', 3000);
                         }
                     }
                 }
                 progressStatus.textContent = 'Complete!';
-                toast.textContent = selected.length > 1 ? `Uploaded ${selected.length} files!` : 'Upload Complete!';
-                toast.classList.add('show');
+                showToast(selected.length > 1 ? `Uploaded ${selected.length} files!` : 'Upload Complete!', 0);
                 setTimeout(() => window.location.reload(), 1200);
             } catch (err) {
                 progressStatus.textContent = 'Error: ' + ((err && err.message) || err);
                 progressBar.style.background = '#ef4444';
-                scheduleUploadReset(3500);
+                if (uploadedCount > 0) {
+                    setTimeout(() => window.location.reload(), 2000);
+                } else {
+                    scheduleUploadReset(3500);
+                }
             }
         }
 
@@ -849,7 +867,9 @@
         }
 
         function resolvePath(baseDir, href) {
-            const clean = decodeURIComponent(href.split('#')[0]);
+            const raw = href.split('#')[0];
+            let clean = raw;
+            try { clean = decodeURIComponent(raw); } catch (_) {}
             const parts = (baseDir ? baseDir + '/' + clean : clean).split('/');
             const out = [];
             for (const p of parts) {
@@ -1172,8 +1192,10 @@
         let bmBookName = '';
         let bmBookOffset = 0;
         let bmBookPct = 0;
+        let bmReqId = 0;
 
         async function openBookmarks(filename, offset, pct) {
+            const reqId = ++bmReqId;
             bmBookName = filename;
             bmBookOffset = offset;
             bmBookPct = pct;
@@ -1189,6 +1211,7 @@
                 const res = await fetch('/bookmarks?format=json&file=' + encodeURIComponent(filename));
                 if (!res.ok) throw new Error(await res.text());
                 const marks = await res.json();
+                if (reqId !== bmReqId) return;
                 if (!Array.isArray(marks) || marks.length === 0) {
                     status.textContent = 'No bookmarks yet. Use "+ Add Here" to bookmark your current position.';
                     return;
@@ -1207,16 +1230,22 @@
                     delBtn.className = 'btn-delete';
                     delBtn.textContent = 'Del';
                     delBtn.onclick = async () => {
-                        const r = await fetch(`/bookmarks/del?file=${encodeURIComponent(filename)}&offset=${bm.offset}`, { method: 'POST' });
-                        if (r.ok) openBookmarks(filename, bmBookOffset, bmBookPct);
-                        else alert(await r.text() || 'Failed to delete bookmark.');
+                        try {
+                            const r = await fetch(`/bookmarks/del?file=${encodeURIComponent(filename)}&offset=${bm.offset}`, { method: 'POST' });
+                            if (r.ok) openBookmarks(filename, bmBookOffset, bmBookPct);
+                            else alert(await r.text() || 'Failed to delete bookmark.');
+                        } catch (_) {
+                            alert('Network error while deleting bookmark.');
+                        }
                     };
                     row.appendChild(jumpBtn);
                     row.appendChild(delBtn);
                     list.appendChild(row);
                 }
             } catch (err) {
-                status.textContent = 'Failed to load bookmarks: ' + ((err && err.message) || err);
+                if (reqId === bmReqId) {
+                    status.textContent = 'Failed to load bookmarks: ' + ((err && err.message) || err);
+                }
             }
         }
 
@@ -1224,9 +1253,13 @@
             if (!bmBookName) return;
             const label = prompt(`Bookmark label at ${bmBookPct}%:`, `Saved (${bmBookPct}%)`);
             if (label === null) return;
-            const res = await fetch(`/bookmarks/add?file=${encodeURIComponent(bmBookName)}&offset=${bmBookOffset}&label=${encodeURIComponent(label.trim())}`, { method: 'POST' });
-            if (res.ok) openBookmarks(bmBookName, bmBookOffset, bmBookPct);
-            else alert(await res.text() || 'Failed to add bookmark.');
+            try {
+                const res = await fetch(`/bookmarks/add?file=${encodeURIComponent(bmBookName)}&offset=${bmBookOffset}&label=${encodeURIComponent(label.trim())}`, { method: 'POST' });
+                if (res.ok) openBookmarks(bmBookName, bmBookOffset, bmBookPct);
+                else alert(await res.text() || 'Failed to add bookmark.');
+            } catch (_) {
+                alert('Network error while adding bookmark.');
+            }
         }
 
         function exportActiveBookmarks() {
@@ -1234,10 +1267,12 @@
         }
 
         function closeBookmarks() {
+            bmReqId++;
             document.getElementById('bookmarksPanel').style.display = 'none';
         }
 
         let chBookName = '';
+        let chReqId = 0;
         function renderChaptersList(filename, chapters) {
             const list = document.getElementById('chList');
             const status = document.getElementById('chStatus');
@@ -1258,6 +1293,7 @@
         }
 
         async function openChapters(filename) {
+            const reqId = ++chReqId;
             chBookName = filename;
             const panel = document.getElementById('chaptersPanel');
             const list = document.getElementById('chList');
@@ -1270,9 +1306,14 @@
             try {
                 const res = await fetch('/toc?file=' + encodeURIComponent(filename));
                 if (!res.ok) throw new Error(await res.text());
-                renderChaptersList(filename, await res.json());
+                const chapters = await res.json();
+                if (reqId === chReqId) {
+                    renderChaptersList(filename, chapters);
+                }
             } catch (err) {
-                status.textContent = 'Failed to load chapters: ' + ((err && err.message) || err);
+                if (reqId === chReqId) {
+                    status.textContent = 'Failed to load chapters: ' + ((err && err.message) || err);
+                }
             }
         }
 
@@ -1288,9 +1329,7 @@
                 if (!res.ok) throw new Error(await res.text());
                 const chapters = await res.json();
                 renderChaptersList(chBookName, chapters);
-                toast.textContent = chapters.length > 0 ? `Found ${chapters.length} chapters!` : 'No chapter headings found.';
-                toast.classList.add('show');
-                setTimeout(() => toast.classList.remove('show'), 2500);
+                showToast(chapters.length > 0 ? `Found ${chapters.length} chapters!` : 'No chapter headings found.');
             } catch (err) {
                 status.textContent = 'Scan failed: ' + ((err && err.message) || err);
             } finally {
@@ -1300,6 +1339,7 @@
         }
 
         function closeChapters() {
+            chReqId++;
             document.getElementById('chaptersPanel').style.display = 'none';
         }
 
@@ -1312,8 +1352,7 @@
                 const res = await fetch('/index?file=' + encodeURIComponent(filename), { method: 'POST' });
                 const msg = await res.text();
                 if (res.ok) {
-                    toast.textContent = msg || 'Indexed!';
-                    toast.classList.add('show');
+                    showToast(msg || 'Indexed!', 0);
                     setTimeout(() => window.location.reload(), 900);
                 } else {
                     alert(msg || 'Failed to index book.');
@@ -1331,8 +1370,7 @@
                 const res = await fetch('/clear-caches', { method: 'POST' });
                 const msg = await res.text();
                 if (res.ok) {
-                    toast.textContent = msg || 'Caches cleared!';
-                    toast.classList.add('show');
+                    showToast(msg || 'Caches cleared!', 0);
                     setTimeout(() => window.location.reload(), 900);
                 } else {
                     alert(msg || 'Failed to clear caches.');
@@ -1349,9 +1387,9 @@
         function deleteBook(filename) {
             if (confirm(`Are you sure you want to delete "${filename}"?`)) {
                 fetch('/del?file=' + encodeURIComponent(filename), { method: 'POST' })
-                    .then(res => {
-                        if(res.ok) window.location.reload();
-                        else alert("Failed to delete.");
+                    .then(async res => {
+                        if (res.ok) window.location.reload();
+                        else alert(await res.text() || 'Failed to delete.');
                     })
                     .catch(() => alert('Network error while deleting file.'));
             }
@@ -1738,13 +1776,12 @@
         function resetScreensaver() {
             if (confirm('Reset lock screen back to the built-in Pala One icon?')) {
                 fetch('/del?file=sleep.bin', { method: 'POST' })
-                    .then(res => {
+                    .then(async res => {
                         if (res.ok) {
-                            toast.textContent = 'Lock screen reset!';
-                            toast.classList.add('show');
+                            showToast('Lock screen reset!', 0);
                             setTimeout(() => window.location.reload(), 1500);
                         } else {
-                            alert('Failed to reset lock screen.');
+                            alert(await res.text() || 'Failed to reset lock screen.');
                         }
                     })
                     .catch(() => alert('Network error while resetting lock screen.'));
@@ -1824,12 +1861,9 @@
                 if (res.ok) {
                     const nextKey = getLayoutKey(payload);
                     status.textContent = 'Settings saved!';
-                    toast.textContent = 'Reader settings saved!';
-                    toast.classList.add('show');
+                    showToast('Reader settings saved!', nextKey !== initialLayoutKey ? 0 : 2500);
                     if (initialLayoutKey && nextKey !== initialLayoutKey) {
                         setTimeout(() => window.location.reload(), 900);
-                    } else {
-                        setTimeout(() => toast.classList.remove('show'), 2500);
                     }
                     initialLayoutKey = nextKey;
                 } else {
@@ -1850,7 +1884,7 @@
                 if (!res.ok) return;
                 const d = await res.json();
                 const batIcon = d.battery_charging ? '⚡' : '';
-                el.innerHTML = ` &bull; v${d.version} &bull; ${batIcon}${d.battery_pct}% bat &bull; ${d.pages_read} pages read &bull; ${d.total_sessions} sessions &bull; ${d.button_presses} presses`;
+                el.textContent = ` \u2022 v${d.version} \u2022 ${batIcon}${d.battery_pct}% bat \u2022 ${d.pages_read} pages read \u2022 ${d.total_sessions} sessions \u2022 ${d.button_presses} presses`;
             } catch (_) {}
         }
 

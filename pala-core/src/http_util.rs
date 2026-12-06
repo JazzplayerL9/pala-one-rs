@@ -26,9 +26,9 @@ pub fn url_decode(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| String::from(input))
 }
 
-/// Extract a query parameter value from the first HTTP request line.
+/// Find the raw (undecoded) value slice for query parameter `key` on the first HTTP request line.
 #[must_use]
-pub fn extract_query_param(req: &str, key: &str) -> Option<String> {
+pub fn find_query_raw<'a>(req: &'a str, key: &str) -> Option<&'a str> {
     let first_line = req.lines().next()?;
     let query_start = first_line.find('?')?;
     let query_end = first_line[query_start..]
@@ -37,23 +37,30 @@ pub fn extract_query_param(req: &str, key: &str) -> Option<String> {
     let query = &first_line[query_start + 1..query_end];
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
-            && k == key {
-                return Some(url_decode(v));
-            }
+            && k == key
+        {
+            return Some(v);
+        }
     }
     None
+}
+
+/// Extract a query parameter value from the first HTTP request line.
+#[must_use]
+pub fn extract_query_param(req: &str, key: &str) -> Option<String> {
+    find_query_raw(req, key).map(url_decode)
 }
 
 /// Parse an integer `u8` query parameter from the first HTTP request line.
 #[must_use]
 pub fn parse_query_u8(req: &str, key: &str) -> Option<u8> {
-    extract_query_param(req, key)?.parse::<u8>().ok()
+    find_query_raw(req, key)?.parse::<u8>().ok()
 }
 
 /// Parse a boolean query parameter (`1`/`true` or `0`/`false`) from the HTTP request line.
 #[must_use]
 pub fn parse_query_bool(req: &str, key: &str) -> Option<bool> {
-    match extract_query_param(req, key)?.as_str() {
+    match find_query_raw(req, key)? {
         "1" | "true" => Some(true),
         "0" | "false" => Some(false),
         _ => None,
@@ -98,10 +105,9 @@ pub fn validate_rename_names<'a>(
     Ok((old_clean, new_clean))
 }
 
-/// Escape a string for embedding inside a JSON string literal (without outer quotes).
-#[must_use]
-pub fn escape_json_str(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+/// Append `input` to `out` escaped for embedding inside a JSON string literal (without quotes).
+pub fn push_escaped_json_str(out: &mut String, input: &str) {
+    out.reserve(input.len());
     for ch in input.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -112,13 +118,20 @@ pub fn escape_json_str(input: &str) -> String {
             c => out.push(c),
         }
     }
+}
+
+/// Escape a string for embedding inside a JSON string literal (without outer quotes).
+#[must_use]
+pub fn escape_json_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    push_escaped_json_str(&mut out, input);
     out
 }
 
 /// Parse `Content-Length` case-insensitively from raw HTTP headers.
 #[must_use]
 pub fn parse_content_length(headers: &str) -> Option<usize> {
-    for line in headers.split("\r\n") {
+    for line in headers.lines() {
         if let Some((name, value)) = line.split_once(':')
             && name.trim().eq_ignore_ascii_case("Content-Length")
         {
@@ -199,9 +212,12 @@ pub fn escape_html(input: &str) -> String {
 /// Format a byte count into a human-readable KB/MB string.
 #[must_use]
 pub fn format_bytes(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        let mb_tenths = (bytes * 10) / (1024 * 1024);
-        format!("{}.{} MB", mb_tenths / 10, mb_tenths % 10)
+    const ONE_MB: usize = 1024 * 1024;
+    if bytes >= ONE_MB {
+        let whole_mb = bytes / ONE_MB;
+        let rem = bytes % ONE_MB;
+        let tenths = (rem * 10) / ONE_MB;
+        format!("{whole_mb}.{tenths} MB")
     } else if bytes >= 1024 {
         format!("{} KB", bytes / 1024)
     } else {
@@ -218,7 +234,7 @@ pub fn format_wifi_scan_json(networks: &[(String, i8, bool)]) -> String {
             out.push(',');
         }
         out.push_str("{\"ssid\":\"");
-        out.push_str(&escape_json_str(ssid));
+        push_escaped_json_str(&mut out, ssid);
         let _ = write!(out, "\",\"rssi\":{rssi},\"secure\":{secure}}}");
     }
     out.push(']');
@@ -233,6 +249,7 @@ mod tests {
     fn decodes_urls_and_queries() {
         assert_eq!(url_decode("My%20Book+v2%21.txt"), "My Book v2!.txt");
         let req = "POST /upload?file=Dune%201.txt&overwrite=0 HTTP/1.1\r\nContent-Length: 42\r\n\r\n";
+        assert_eq!(find_query_raw(req, "file"), Some("Dune%201.txt"));
         assert_eq!(extract_query_param(req, "file").as_deref(), Some("Dune 1.txt"));
         assert_eq!(extract_query_param(req, "overwrite").as_deref(), Some("0"));
         assert_eq!(extract_query_param(req, "missing"), None);
@@ -242,6 +259,7 @@ mod tests {
     fn parses_content_length_case_insensitively() {
         let headers = "POST /upload HTTP/1.1\r\nhost: 192.168.71.1\r\ncontent-length: 12345\r\n";
         assert_eq!(parse_content_length(headers), Some(12345));
+        assert_eq!(parse_content_length("POST /upload HTTP/1.1\nContent-Length: 99\n"), Some(99));
         assert_eq!(parse_content_length("POST /upload HTTP/1.1\r\n"), None);
         assert_eq!(
             parse_content_length("POST /upload HTTP/1.1\r\nContent-Length: nope\r\n"),

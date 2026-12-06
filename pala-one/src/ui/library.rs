@@ -1,9 +1,8 @@
-use crate::ui::{ButtonAction, Screen, ScreenType};
+use crate::ui::{ButtonAction, Screen, ScreenType, draw_cursor_list, strip_book_extension, theme_colors};
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
-use embedded_graphics::{pixelcolor::BinaryColor, prelude::*, text::Text};
 use heltec_wireless_paper::HeltecDisplay;
-use u8g2_fonts::{U8g2TextStyle, fonts};
 
 const BASE_ITEMS: &[&str] = &["Books", "Upload", "Statistics", "Settings", "About"];
 const VISIBLE_ROWS: usize = 5;
@@ -46,12 +45,7 @@ impl LibraryScreen {
 }
 
 fn format_continue_label(filename: &str) -> String {
-    let stem = filename
-        .strip_suffix(".txt")
-        .or_else(|| filename.strip_suffix(".pbt"))
-        .or_else(|| filename.strip_suffix(".TXT"))
-        .or_else(|| filename.strip_suffix(".PBT"))
-        .unwrap_or(filename);
+    let stem = strip_book_extension(filename);
     let full = format!("Continue: {stem}");
     // Text starts at x=18 on a 250px wide screen -> 226px budget with right margin
     crate::ui::fonts::truncate_menu_label(&full, 226)
@@ -78,54 +72,31 @@ impl Screen for LibraryScreen {
     ) -> Result<(), core::convert::Infallible> {
         self.ensure_loaded(fs);
 
-        let bg_color = if settings.dark_mode {
-            BinaryColor::On
-        } else {
-            BinaryColor::Off
-        };
-        let fg_color = if settings.dark_mode {
-            BinaryColor::Off
-        } else {
-            BinaryColor::On
-        };
-
+        let (bg_color, fg_color) = theme_colors(settings.dark_mode);
         display.clear_buffer(bg_color);
-
-        let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
-        let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
 
         let count = self.item_count();
         if self.cursor >= count {
             self.cursor = 0;
         }
 
-        let y_start = 34;
-        let line_height = 19;
-        let offset = self.cursor.saturating_sub(VISIBLE_ROWS - 1);
-
-        for row_idx in 0..VISIBLE_ROWS {
-            let i = offset + row_idx;
-            if i >= count {
-                break;
-            }
-            let label: &str = if let Some(ref cont) = self.continue_label {
-                if i == 0 {
-                    cont.as_str()
+        draw_cursor_list(
+            display,
+            fg_color,
+            count,
+            self.cursor,
+            VISIBLE_ROWS,
+            (8, 18),
+            (34, 19),
+            |i| {
+                let label: &str = if let Some(ref cont) = self.continue_label {
+                    if i == 0 { cont.as_str() } else { BASE_ITEMS[i - 1] }
                 } else {
-                    BASE_ITEMS[i - 1]
-                }
-            } else {
-                BASE_ITEMS[i]
-            };
-
-            let y = y_start + (row_idx as i32 * line_height);
-            if i == self.cursor {
-                Text::new(">", Point::new(8, y), selected_style.clone()).draw(display)?;
-                Text::new(label, Point::new(18, y), selected_style.clone()).draw(display)?;
-            } else {
-                Text::new(label, Point::new(18, y), style.clone()).draw(display)?;
-            }
-        }
+                    BASE_ITEMS[i]
+                };
+                Cow::Borrowed(label)
+            },
+        )?;
 
         Ok(())
     }
@@ -143,28 +114,21 @@ impl Screen for LibraryScreen {
                 ButtonAction::Redraw
             }
             crate::input::ButtonEvent::DoublePress => {
-                if let Some(ref book) = self.last_book {
+                let base_idx = if let Some(ref book) = self.last_book {
                     if self.cursor == 0 {
                         return ButtonAction::Switch(ScreenType::Reader(book.clone()));
                     }
-                    let base_idx = self.cursor - 1;
-                    match BASE_ITEMS.get(base_idx).copied() {
-                        Some("Books") => ButtonAction::Switch(ScreenType::BookList),
-                        Some("Upload") => ButtonAction::Switch(ScreenType::Upload),
-                        Some("Statistics") => ButtonAction::Switch(ScreenType::Statistics),
-                        Some("Settings") => ButtonAction::Switch(ScreenType::Settings),
-                        Some("About") => ButtonAction::Switch(ScreenType::About),
-                        _ => ButtonAction::None,
-                    }
+                    self.cursor - 1
                 } else {
-                    match BASE_ITEMS.get(self.cursor).copied() {
-                        Some("Books") => ButtonAction::Switch(ScreenType::BookList),
-                        Some("Upload") => ButtonAction::Switch(ScreenType::Upload),
-                        Some("Statistics") => ButtonAction::Switch(ScreenType::Statistics),
-                        Some("Settings") => ButtonAction::Switch(ScreenType::Settings),
-                        Some("About") => ButtonAction::Switch(ScreenType::About),
-                        _ => ButtonAction::None,
-                    }
+                    self.cursor
+                };
+                match BASE_ITEMS.get(base_idx).copied() {
+                    Some("Books") => ButtonAction::Switch(ScreenType::BookList),
+                    Some("Upload") => ButtonAction::Switch(ScreenType::Upload),
+                    Some("Statistics") => ButtonAction::Switch(ScreenType::Statistics),
+                    Some("Settings") => ButtonAction::Switch(ScreenType::Settings),
+                    Some("About") => ButtonAction::Switch(ScreenType::About),
+                    _ => ButtonAction::None,
                 }
             }
             _ => ButtonAction::None,

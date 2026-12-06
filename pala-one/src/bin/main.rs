@@ -43,18 +43,25 @@ fn draw_screensaver(
 ) {
     let _ = fs.open_file_and_then(littlefs2::path!("/sleep.bin"), |file| {
         let mut buf = alloc::vec![0u8; 3904];
-        let mut total = 0;
-        while total < buf.len() {
-            match file.read(&mut buf[total..]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => total += n,
-            }
-        }
-        if total == 3904 {
+        if pala_one::storage::read_all(file, &mut buf) == 3904 {
             draw_mono_image(display, &mut buf);
         }
         Ok(())
     });
+}
+
+fn draw_status_bar(
+    display: &mut HeltecDisplay,
+    title: &str,
+    battery: BatteryStatus,
+    dark_mode: bool,
+) {
+    let mut status_bar = pala_one::ui::statusbar::StatusBar {
+        title,
+        battery,
+        dark_mode,
+    };
+    let _ = status_bar.draw(display);
 }
 
 /// Draw a compact 15x13 white-on-black padlock pill in the top-right corner
@@ -167,12 +174,7 @@ fn enter_deep_sleep(
         if let Some((screen, settings, battery)) = keep_page {
             let _ = screen.draw(&mut board.display, fs, settings);
             if should_draw_status_bar(screen, settings) {
-                let mut status_bar = pala_one::ui::statusbar::StatusBar {
-                    title: screen.title(),
-                    battery,
-                    dark_mode: settings.dark_mode,
-                };
-                let _ = status_bar.draw(&mut board.display);
+                draw_status_bar(&mut board.display, screen.title(), battery, settings.dark_mode);
             }
             if locked {
                 draw_lock_badge(&mut board.display);
@@ -209,6 +211,51 @@ fn enter_deep_sleep(
     );
 
     rtc.sleep_deep(&[&wakeup]);
+}
+
+#[allow(clippy::large_stack_frames, clippy::too_many_arguments)]
+async fn prepare_and_sleep(
+    board: &mut HeltecWirelessPaper<'_>,
+    fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
+    global_settings: &mut pala_one::settings::DeviceSettings,
+    global_stats: &pala_one::statistics::Statistics,
+    rtc: &mut esp_hal::rtc_cntl::Rtc<'_>,
+    current_screen: &mut ActiveScreen,
+    web_manager: &mut Option<pala_one::web::WebManager<'_>>,
+    last_battery: BatteryStatus,
+    lock_device: bool,
+) -> ! {
+    flush_pending_settings(current_screen, global_settings, fs);
+    flush_pending_reader_progress(current_screen, fs);
+    if let ActiveScreen::Reader(ref reader) = *current_screen {
+        pala_one::settings::save_wake_book(fs, reader.filename());
+    }
+    if lock_device {
+        global_settings.is_locked = true;
+        pala_one::settings::save_settings(global_settings, fs);
+    }
+    if let Some(wm) = web_manager.take() {
+        wm.shutdown(fs).await;
+    }
+    let keep_page = matches!(
+        current_screen,
+        ActiveScreen::Reader(r) if global_settings.keep_page_on_sleep && !r.is_overlay_open()
+    );
+    let keep_arg = if keep_page {
+        Some((current_screen, &*global_settings, last_battery))
+    } else {
+        None
+    };
+    enter_deep_sleep(
+        board,
+        fs,
+        global_stats,
+        rtc,
+        true,
+        global_settings.is_locked,
+        true,
+        keep_arg,
+    );
 }
 
 fn restore_adc2_for_battery() {
@@ -570,12 +617,12 @@ async fn main(_spawner: Spawner) -> ! {
         // Keep-Page warm wake: seed reader state & controller previous-frame RAM without flashing the panel.
         let _ = current_screen.draw(&mut board.display, &mut fs, &global_settings);
         if should_draw_status_bar(&current_screen, &global_settings) {
-            let mut status_bar = pala_one::ui::statusbar::StatusBar {
-                title: current_screen.title(),
-                battery: last_battery,
-                dark_mode: global_settings.dark_mode,
-            };
-            let _ = status_bar.draw(&mut board.display);
+            draw_status_bar(
+                &mut board.display,
+                current_screen.title(),
+                last_battery,
+                global_settings.dark_mode,
+            );
         }
         let _ = board.display.sync_previous_frame();
         needs_redraw = false;
@@ -620,36 +667,19 @@ async fn main(_spawner: Spawner) -> ! {
             info!("Button Event: {event:?}");
 
             if event == ButtonEvent::LongPress {
-                flush_pending_settings(&current_screen, &mut global_settings, &fs);
-                flush_pending_reader_progress(&mut current_screen, &mut fs);
-                if let ActiveScreen::Reader(ref reader) = current_screen {
-                    pala_one::settings::save_wake_book(&fs, reader.filename());
-                }
-                global_settings.is_locked = true;
-                pala_one::settings::save_settings(&global_settings, &fs);
-                if let Some(wm) = web_manager.take() {
-                    wm.shutdown(&mut fs).await;
-                }
                 info!("Screen locked -> entering deep sleep");
-                let keep_page = matches!(
-                    &current_screen,
-                    ActiveScreen::Reader(r) if global_settings.keep_page_on_sleep && !r.is_overlay_open()
-                );
-                let keep_arg = if keep_page {
-                    Some((&mut current_screen, &global_settings, last_battery))
-                } else {
-                    None
-                };
-                enter_deep_sleep(
+                prepare_and_sleep(
                     &mut board,
                     &mut fs,
+                    &mut global_settings,
                     &global_stats,
                     &mut rtc,
+                    &mut current_screen,
+                    &mut web_manager,
+                    last_battery,
                     true,
-                    true,
-                    true,
-                    keep_arg,
-                );
+                )
+                .await;
             }
 
             if global_settings.is_locked {
@@ -682,10 +712,7 @@ async fn main(_spawner: Spawner) -> ! {
                     needs_redraw = true;
                 }
                 ButtonAction::Switch(screen_type) => {
-                    // If leaving SettingsScreen, ensure settings are synced and full refresh runs
-                    if let ActiveScreen::Settings(ref screen) = current_screen {
-                        global_settings = screen.current_settings();
-                        board.display.set_rotated(global_settings.rotate_180);
+                    if matches!(current_screen, ActiveScreen::Settings(_)) {
                         force_full_refresh = true;
                     }
 
@@ -746,12 +773,12 @@ async fn main(_spawner: Spawner) -> ! {
                                 &mut fs,
                                 &global_settings,
                             );
-                            let mut status_bar = pala_one::ui::statusbar::StatusBar {
-                                title: "Web Upload",
-                                battery: last_battery,
-                                dark_mode: global_settings.dark_mode,
-                            };
-                            let _ = status_bar.draw(&mut board.display);
+                            draw_status_bar(
+                                &mut board.display,
+                                "Web Upload",
+                                last_battery,
+                                global_settings.dark_mode,
+                            );
                             let _ = board.display.refresh_fast();
                             fast_refresh_count = fast_refresh_count.saturating_add(1);
                             // Allow the LiPo + 3.3 V rail to recover after e-ink booster discharge before Wi-Fi RF init.
@@ -879,13 +906,12 @@ async fn main(_spawner: Spawner) -> ! {
             }
 
             if draw_bar {
-                let title = current_screen.title();
-                let mut status_bar = pala_one::ui::statusbar::StatusBar {
-                    title,
-                    battery: last_battery,
-                    dark_mode: global_settings.dark_mode,
-                };
-                let _ = status_bar.draw(&mut board.display);
+                draw_status_bar(
+                    &mut board.display,
+                    current_screen.title(),
+                    last_battery,
+                    global_settings.dark_mode,
+                );
             }
 
             burst.restore();
@@ -940,33 +966,18 @@ async fn main(_spawner: Spawner) -> ! {
         if sleep_minutes > 0 {
             let timeout_us = u64::from(sleep_minutes) * 60 * 1_000_000;
             if now_us.saturating_sub(last_activity_us) > timeout_us {
-                flush_pending_settings(&current_screen, &mut global_settings, &fs);
-                flush_pending_reader_progress(&mut current_screen, &mut fs);
-                if let ActiveScreen::Reader(ref reader) = current_screen {
-                    pala_one::settings::save_wake_book(&fs, reader.filename());
-                }
-                if let Some(wm) = web_manager.take() {
-                    wm.shutdown(&mut fs).await;
-                }
-                let keep_page = matches!(
-                    &current_screen,
-                    ActiveScreen::Reader(r) if global_settings.keep_page_on_sleep && !r.is_overlay_open()
-                );
-                let keep_arg = if keep_page {
-                    Some((&mut current_screen, &global_settings, last_battery))
-                } else {
-                    None
-                };
-                enter_deep_sleep(
+                prepare_and_sleep(
                     &mut board,
                     &mut fs,
+                    &mut global_settings,
                     &global_stats,
                     &mut rtc,
-                    true,
-                    global_settings.is_locked,
-                    true,
-                    keep_arg,
-                );
+                    &mut current_screen,
+                    &mut web_manager,
+                    last_battery,
+                    false,
+                )
+                .await;
             }
         }
 

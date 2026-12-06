@@ -79,9 +79,13 @@ pub fn encode_error_packet(error: ImprovError) -> [u8; 12] {
 /// Encode an `RPC Result` (`0x04`) packet containing length-prefixed UTF-8 strings, checksum, and `0x0A`.
 #[must_use]
 pub fn encode_rpc_response(cmd: u8, items: &[&str]) -> Vec<u8> {
-    let mut payload = Vec::new();
-    payload.push(cmd);
-    payload.push(0);
+    let mut packet = Vec::with_capacity(16);
+    packet.extend_from_slice(IMPROV_MAGIC);
+    packet.push(IMPROV_VERSION);
+    packet.push(TYPE_RPC_RESPONSE);
+    packet.push(0); // total payload length placeholder at index 8
+    packet.push(cmd);
+    packet.push(0); // string-list byte length placeholder at index 10
 
     // Total data length is 2 + total_len and must fit in a single u8 (<= 255 -> total_len <= 253).
     let mut total_len = 0u8;
@@ -91,18 +95,12 @@ pub fn encode_rpc_response(cmd: u8, items: &[&str]) -> Vec<u8> {
         if usize::from(total_len) + 1 + usize::from(len) > 253 {
             break;
         }
-        payload.push(len);
-        payload.extend_from_slice(&bytes[..usize::from(len)]);
+        packet.push(len);
+        packet.extend_from_slice(&bytes[..usize::from(len)]);
         total_len = total_len.saturating_add(len).saturating_add(1);
     }
-    payload[1] = total_len;
-
-    let mut packet = Vec::with_capacity(9 + payload.len() + 2);
-    packet.extend_from_slice(IMPROV_MAGIC);
-    packet.push(IMPROV_VERSION);
-    packet.push(TYPE_RPC_RESPONSE);
-    packet.push(payload.len() as u8);
-    packet.extend_from_slice(&payload);
+    packet[8] = 2 + total_len;
+    packet[10] = total_len;
     packet.push(wrapping_checksum(&packet));
     packet.push(b'\n');
     packet
@@ -155,21 +153,12 @@ impl ImprovParser {
             return ParseResult::None;
         }
 
-        if pos < self.buffer.len() {
-            self.buffer[pos] = byte;
-            self.position += 1;
-        } else {
-            self.position = 0;
-            return ParseResult::InvalidPacket;
-        }
+        self.buffer[pos] = byte;
+        self.position += 1;
 
         if self.position > 8 {
             let data_len = usize::from(self.buffer[8]);
             let expected_total_len = 9 + data_len + 1;
-            if expected_total_len > self.buffer.len() {
-                self.position = 0;
-                return ParseResult::InvalidPacket;
-            }
 
             if self.position == expected_total_len {
                 let calculated = wrapping_checksum(&self.buffer[0..(expected_total_len - 1)]);
@@ -221,7 +210,7 @@ pub fn parse_wifi_settings(data: &[u8]) -> Option<(String, String)> {
     }
     let ssid_start = 1;
     let ssid_end = ssid_start + ssid_len;
-    let ssid = String::from_utf8(data[ssid_start..ssid_end].to_vec()).ok()?;
+    let ssid = core::str::from_utf8(&data[ssid_start..ssid_end]).ok()?;
 
     let pass_len = usize::from(data[ssid_end]);
     let pass_start = ssid_end + 1;
@@ -229,9 +218,9 @@ pub fn parse_wifi_settings(data: &[u8]) -> Option<(String, String)> {
     if data.len() < pass_end {
         return None;
     }
-    let password = String::from_utf8(data[pass_start..pass_end].to_vec()).ok()?;
+    let password = core::str::from_utf8(&data[pass_start..pass_end]).ok()?;
 
-    Some((ssid, password))
+    Some((String::from(ssid), String::from(password)))
 }
 
 #[cfg(test)]

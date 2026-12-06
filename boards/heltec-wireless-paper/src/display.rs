@@ -83,15 +83,49 @@ impl<'d> HeltecDisplay<'d> {
         match self.revision {
             BoardRevision::V1_1 => {
                 while self.busy.is_low() && start.elapsed() < timeout {
-                    // Spin wait with safety timeout
+                    core::hint::spin_loop();
                 }
             }
             BoardRevision::V1_2 => {
                 while self.busy.is_high() && start.elapsed() < timeout {
-                    // Spin wait with safety timeout
+                    core::hint::spin_loop();
                 }
             }
         }
+    }
+
+    fn v1_2_set_waveform(&mut self, border: u8) -> Result<(), DisplayError> {
+        self.send_command(0x37)?;
+        self.send_data(&[0x00, 0x80, 0x03, 0x0E])?;
+        self.send_command(0x3C)?;
+        self.send_data(&[border])?;
+        Ok(())
+    }
+
+    fn v1_2_reset_cursor(&mut self) -> Result<(), DisplayError> {
+        self.send_command(0x4E)?;
+        self.send_data(&[0x00])?;
+        self.send_command(0x4F)?;
+        self.send_data(&[0x00])?;
+        Ok(())
+    }
+
+    fn v1_2_set_window(&mut self) -> Result<(), DisplayError> {
+        self.send_command(0x11)?;
+        self.send_data(&[0x03])?; // Left to Right, Top to Bottom
+        self.send_command(0x44)?;
+        self.send_data(&[0x00, 0x0F])?; // 16 bytes wide
+        self.send_command(0x45)?;
+        self.send_data(&[0x00, 0xF9])?; // 250 pixels tall (Y start, Y end)
+        self.v1_2_reset_cursor()
+    }
+
+    fn v1_2_write_prev_frame(&mut self) -> Result<(), DisplayError> {
+        self.send_command(0x26)?;
+        self.send_frame_data()?;
+        self.send_command(0x7F)?;
+        self.wait_until_idle();
+        Ok(())
     }
 
     pub fn init(&mut self, delay: &mut Delay) -> Result<(), DisplayError> {
@@ -105,12 +139,7 @@ impl<'d> HeltecDisplay<'d> {
                 self.send_data(&[0b10 << 6 | 0b11 << 4 | 0b0111])?;
             }
             BoardRevision::V1_2 => {
-                // configFull
-                self.send_command(0x37)?;
-                self.send_data(&[0x00, 0x80, 0x03, 0x0E])?;
-
-                self.send_command(0x3C)?;
-                self.send_data(&[0x01])?;
+                self.v1_2_set_waveform(0x01)?;
             }
         }
 
@@ -141,20 +170,8 @@ impl<'d> HeltecDisplay<'d> {
             }
             BoardRevision::V1_2 => {
                 self.wait_until_idle();
-                self.send_command(0x11)?;
-                self.send_data(&[0x03])?;
-                self.send_command(0x44)?;
-                self.send_data(&[0x00, 0x0F])?;
-                self.send_command(0x45)?;
-                self.send_data(&[0x00, 0xF9])?;
-                self.send_command(0x4E)?;
-                self.send_data(&[0x00])?;
-                self.send_command(0x4F)?;
-                self.send_data(&[0x00])?;
-                self.send_command(0x26)?;
-                self.send_frame_data()?;
-                self.send_command(0x7F)?;
-                self.wait_until_idle();
+                self.v1_2_set_window()?;
+                self.v1_2_write_prev_frame()?;
             }
         }
         Ok(())
@@ -185,17 +202,15 @@ impl<'d> HeltecDisplay<'d> {
             let cols = core::cmp::min(32, 250 - x);
             let mut idx = 0;
             for cx in x..(x + cols) {
-                for y in (0..16).rev() {
+                for y in (1..16).rev() {
                     let current_byte = self.buffer[cx + y * 250];
-                    let shifted = if y == 0 {
-                        current_byte << 6
-                    } else {
-                        let prev_byte = self.buffer[cx + (y - 1) * 250];
-                        (current_byte << 6) | (prev_byte >> 2)
-                    };
+                    let prev_byte = self.buffer[cx + (y - 1) * 250];
+                    let shifted = (current_byte << 6) | (prev_byte >> 2);
                     chunk[idx] = !shifted;
                     idx += 1;
                 }
+                chunk[idx] = !(self.buffer[cx] << 6);
+                idx += 1;
             }
             self.send_data(&chunk[..idx])?;
             x += cols;
@@ -220,78 +235,34 @@ impl<'d> HeltecDisplay<'d> {
                 self.send_command(0x12)?;
                 self.wait_until_idle();
                 self.send_command(0x02)?;
+                self.wait_until_idle();
             }
             BoardRevision::V1_2 => {
-                // Configure waveforms
-                if fast {
-                    self.send_command(0x37)?;
-                    self.send_data(&[0x00, 0x80, 0x03, 0x0E])?;
-                    self.send_command(0x3C)?;
-                    self.send_data(&[0x80])?;
-                } else {
-                    self.send_command(0x37)?;
-                    self.send_data(&[0x00, 0x80, 0x03, 0x0E])?;
-                    self.send_command(0x3C)?;
-                    self.send_data(&[0x01])?;
-                }
+                self.v1_2_set_waveform(if fast { 0x80 } else { 0x01 })?;
                 self.wait_until_idle();
-
-                // Set data entry mode
-                self.send_command(0x11)?;
-                self.send_data(&[0x03])?; // Left to Right, Top to Bottom
-
-                // Set memory area (X: 0..15, Y: 0..249)
-                self.send_command(0x44)?;
-                self.send_data(&[0x00, 0x0F])?; // 16 bytes wide
-                self.send_command(0x45)?;
-                self.send_data(&[0x00, 0xF9])?; // 250 pixels tall (Y start, Y end)
-
-                // Set memory cursor to 0,0
-                self.send_command(0x4E)?;
-                self.send_data(&[0x00])?;
-                self.send_command(0x4F)?;
-                self.send_data(&[0x00])?;
+                self.v1_2_set_window()?;
 
                 // Send black data (new frame)
                 self.send_command(0x24)?;
                 self.send_frame_data()?;
 
                 if !fast {
-                    // Set memory cursor back to 0,0 for second buffer
-                    self.send_command(0x4E)?;
-                    self.send_data(&[0x00])?;
-                    self.send_command(0x4F)?;
-                    self.send_data(&[0x00])?;
-                    
+                    self.v1_2_reset_cursor()?;
                     self.send_command(0x26)?;
                     self.send_frame_data()?;
                 }
 
                 // Activate update
                 self.send_command(0x22)?;
-                if fast {
-                    self.send_data(&[0xFF])?;
-                } else {
-                    self.send_data(&[0xF7])?;
-                }
+                self.send_data(&[if fast { 0xFF } else { 0xF7 }])?;
 
                 self.send_command(0x20)?;
                 self.wait_until_idle();
 
                 if fast {
-                    // Set memory cursor back to 0,0 for red buffer
-                    self.send_command(0x4E)?;
-                    self.send_data(&[0x00])?;
-                    self.send_command(0x4F)?;
-                    self.send_data(&[0x00])?;
-
-                    // For fast refresh, store the new frame into the red memory buffer 
-                    // so it can be used as the "previous frame" for the NEXT partial update.
-                    self.send_command(0x26)?;
-                    self.send_frame_data()?;
-                    // Terminate frame write silently
-                    self.send_command(0x7F)?;
-                    self.wait_until_idle();
+                    // Store the new frame into the red memory buffer so the NEXT partial update diffs cleanly.
+                    self.v1_2_reset_cursor()?;
+                    self.v1_2_write_prev_frame()?;
                 }
             }
         }

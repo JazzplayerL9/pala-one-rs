@@ -234,16 +234,11 @@ pub fn measure_menu_bold_px(text: &str) -> i32 {
         .map_or(0, |d| d.advance.x)
 }
 
-/// Truncate `text` with `"..."` so its rendered width in `helvB12_te` fits within `max_px`.
-#[must_use]
-pub fn truncate_menu_label(text: &str, max_px: i32) -> alloc::string::String {
-    let renderer =
-        FontRenderer::new::<u8g2_builtin::u8g2_font_helvB12_te>().with_ignore_unknown_chars(true);
-    let measure = |s: &str| {
-        renderer
-            .get_rendered_dimensions(s, Point::zero(), VerticalPosition::Baseline)
-            .map_or(0, |d| d.advance.x)
-    };
+fn truncate_with_ellipsis(
+    text: &str,
+    max_px: i32,
+    measure: impl Fn(&str) -> i32,
+) -> alloc::string::String {
     if measure(text) <= max_px {
         return alloc::string::String::from(text);
     }
@@ -253,8 +248,7 @@ pub fn truncate_menu_label(text: &str, max_px: i32) -> alloc::string::String {
     let mut cur_px = 0;
     let mut ch_buf = [0u8; 4];
     for ch in text.chars() {
-        let s = ch.encode_utf8(&mut ch_buf);
-        let cw = measure(s);
+        let cw = measure(ch.encode_utf8(&mut ch_buf));
         if cur_px + cw > budget {
             break;
         }
@@ -263,4 +257,28 @@ pub fn truncate_menu_label(text: &str, max_px: i32) -> alloc::string::String {
     }
     out.push_str("...");
     out
+}
+
+/// Truncate `text` with `"..."` so its rendered width in `helvB12_te` fits within `max_px`.
+#[must_use]
+pub fn truncate_menu_label(text: &str, max_px: i32) -> alloc::string::String {
+    let renderer =
+        FontRenderer::new::<u8g2_builtin::u8g2_font_helvB12_te>().with_ignore_unknown_chars(true);
+    truncate_with_ellipsis(text, max_px, |s| {
+        renderer
+            .get_rendered_dimensions(s, Point::zero(), VerticalPosition::Baseline)
+            .map_or(0, |d| d.advance.x)
+    })
+}
+
+/// Truncate `text` with `"..."` so its rendered width in `helvR08_te` fits within `max_px`.
+#[must_use]
+pub fn truncate_status_title(text: &str, max_px: i32) -> alloc::string::String {
+    let renderer =
+        FontRenderer::new::<u8g2_builtin::u8g2_font_helvR08_te>().with_ignore_unknown_chars(true);
+    truncate_with_ellipsis(text, max_px, |s| {
+        renderer
+            .get_rendered_dimensions(s, Point::zero(), VerticalPosition::Baseline)
+            .map_or(0, |d| d.advance.x)
+    })
 }

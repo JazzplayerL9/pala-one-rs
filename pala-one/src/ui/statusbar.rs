@@ -1,6 +1,4 @@
-use alloc::string::String;
 use embedded_graphics::{
-    pixelcolor::BinaryColor,
     prelude::*,
     primitives::{Line, PrimitiveStyle, Rectangle},
     text::Text,
@@ -16,16 +14,7 @@ pub struct StatusBar<'a> {
 
 impl StatusBar<'_> {
     pub fn draw(&mut self, display: &mut HeltecDisplay) -> Result<(), core::convert::Infallible> {
-        let bg_color = if self.dark_mode {
-            BinaryColor::On
-        } else {
-            BinaryColor::Off
-        };
-        let fg_color = if self.dark_mode {
-            BinaryColor::Off
-        } else {
-            BinaryColor::On
-        };
+        let (bg_color, fg_color) = crate::ui::theme_colors(self.dark_mode);
 
         // Draw Header rect (always on top of active chrome screens)
         Rectangle::new(Point::new(0, 0), Size::new(250, 16))
@@ -119,53 +108,10 @@ impl StatusBar<'_> {
             right_edge_x = ex - 2;
         }
 
-        // Calculate max width for title to avoid overlap; fast-path when it fits without alloc
+        // Calculate max width for title to avoid overlap
         let max_title_px = (right_edge_x - 10).max(20);
-        let full_title_width = {
-            use embedded_graphics::text::renderer::TextRenderer;
-            header_text_style
-                .measure_string(
-                    self.title,
-                    Point::zero(),
-                    embedded_graphics::text::Baseline::Top,
-                )
-                .next_position
-                .x
-        };
-
-        if full_title_width <= max_title_px {
-            Text::new(self.title, Point::new(4, 12), header_text_style.clone()).draw(display)?;
-        } else {
-            let mut display_title = String::new();
-            let mut current_width = 0;
-            let ellipsis_width = {
-                use embedded_graphics::text::renderer::TextRenderer;
-                header_text_style
-                    .measure_string("...", Point::zero(), embedded_graphics::text::Baseline::Top)
-                    .next_position
-                    .x
-            };
-            let budget = (max_title_px - ellipsis_width).max(0);
-
-            for c in self.title.chars() {
-                let mut s = [0; 4];
-                let c_str = c.encode_utf8(&mut s);
-                let cw = {
-                    use embedded_graphics::text::renderer::TextRenderer;
-                    header_text_style
-                        .measure_string(c_str, Point::zero(), embedded_graphics::text::Baseline::Top)
-                        .next_position
-                        .x
-                };
-                if current_width + cw > budget {
-                    break;
-                }
-                current_width += cw;
-                display_title.push(c);
-            }
-            display_title.push_str("...");
-            Text::new(&display_title, Point::new(4, 12), header_text_style.clone()).draw(display)?;
-        }
+        let title_fit = crate::ui::fonts::truncate_status_title(self.title, max_title_px);
+        Text::new(&title_fit, Point::new(4, 12), header_text_style.clone()).draw(display)?;
 
         // Right align battery percentage
         Text::new(batt_str, Point::new(text_x, 12), header_text_style).draw(display)?;

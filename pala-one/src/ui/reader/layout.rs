@@ -1,10 +1,10 @@
 use crate::book_stream::BookStream;
 use crate::settings::DeviceSettings;
+use crate::storage::{read_all, write_truncate};
 use crate::ui::fonts::ReaderFont;
 use alloc::vec::Vec;
 use embedded_graphics::{pixelcolor::BinaryColor, prelude::*, text::Text};
 use heltec_wireless_paper::HeltecDisplay;
-use littlefs2::io::Write as _;
 use pala_core::page_cache::{
     MAX_CACHED_PAGES, PageCacheLayout, PageOffsetTable, decode_page_cache, encode_page_cache,
 };
@@ -73,6 +73,41 @@ fn flush_line_words(
     }
     words.clear();
     line_text.clear();
+}
+
+pub(super) const fn margin_x_for_setting(margins: u8) -> i32 {
+    match margins {
+        0 => 2,
+        1 => 8,
+        _ => 16,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_pages_until(
+    table: &mut PageOffsetTable,
+    stream: &mut BookStream,
+    fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+    text_buf: &mut Vec<u8>,
+    file_size: usize,
+    font: &ReaderFont,
+    settings: &DeviceSettings,
+    mut keep_going: impl FnMut(&PageOffsetTable) -> bool,
+    mut on_step: impl FnMut(usize),
+) -> bool {
+    let mut updated = false;
+    let mut scanned = 0usize;
+    while !table.eof_reached() && keep_going(table) {
+        on_step(scanned);
+        let last_off = table.last_offset();
+        let next_off = measure_page_at(stream, fs, text_buf, last_off, file_size, font, settings);
+        updated = true;
+        if !table.append(next_off, file_size) {
+            break;
+        }
+        scanned += 1;
+    }
+    updated
 }
 
 pub(super) fn show_status_notice(
@@ -175,7 +210,7 @@ pub(super) fn load_page_cache_for_file(
         let cap = file.len().unwrap_or(0);
         if cap >= 36 && cap <= max_bytes {
             let mut raw = alloc::vec![0u8; cap];
-            let len = read_all_into(file, &mut raw);
+            let len = read_all(file, &mut raw);
             decoded = decode_page_cache(&raw[..len], file_size as u32, layout);
         }
         Ok(())
@@ -198,16 +233,7 @@ pub(super) fn save_page_cache_for_file(
         && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
     {
         let encoded = encode_page_cache(file_size as u32, layout, table);
-        return fs
-            .open_file_with_options_and_then(
-                |opts| opts.write(true).create(true).truncate(true),
-                path,
-                |file| {
-                    file.write_all(&encoded)?;
-                    Ok(())
-                },
-            )
-            .is_ok();
+        return write_truncate(fs, path, &encoded);
     }
     false
 }
@@ -252,24 +278,17 @@ pub fn resolve_page_offset_for_page(
 
     let font = ReaderFont::new(settings.font_family, settings.font_size);
     let mut text_buf = Vec::new();
-    let mut cache_updated = false;
-    while !table.eof_reached() && table.end_page() <= target_page {
-        let last_off = table.last_offset();
-        let next_off = measure_page_at(
-            &mut stream,
-            fs,
-            &mut text_buf,
-            last_off,
-            file_size,
-            &font,
-            settings,
-        );
-        if !table.append(next_off, file_size) {
-            cache_updated = true;
-            break;
-        }
-        cache_updated = true;
-    }
+    let cache_updated = scan_pages_until(
+        &mut table,
+        &mut stream,
+        fs,
+        &mut text_buf,
+        file_size,
+        &font,
+        settings,
+        |t| t.end_page() <= target_page,
+        |_| {},
+    );
 
     if cache_updated {
         save_page_cache_for_file(filename, fs, file_size, layout, &table);
@@ -297,24 +316,17 @@ pub fn index_entire_book(
     let mut table = load_page_cache_for_file(filename, fs, file_size, layout).unwrap_or_default();
     let font = ReaderFont::new(settings.font_family, settings.font_size);
     let mut text_buf = Vec::new();
-    let mut updated = false;
-    while !table.eof_reached() {
-        let last_off = table.last_offset();
-        let next_off = measure_page_at(
-            &mut stream,
-            fs,
-            &mut text_buf,
-            last_off,
-            file_size,
-            &font,
-            settings,
-        );
-        if !table.append(next_off, file_size) {
-            updated = true;
-            break;
-        }
-        updated = true;
-    }
+    let updated = scan_pages_until(
+        &mut table,
+        &mut stream,
+        fs,
+        &mut text_buf,
+        file_size,
+        &font,
+        settings,
+        |_| true,
+        |_| {},
+    );
     if updated {
         save_page_cache_for_file(filename, fs, file_size, layout, &table);
     }
@@ -400,14 +412,7 @@ pub fn scan_book_toc_with_stream(
             && let Ok(toc_path) = littlefs2::path::Path::from_str_with_nul(toc_str)
         {
             let encoded = pala_core::toc::encode_toc(&entries);
-            let _ = fs.open_file_with_options_and_then(
-                |opts| opts.write(true).create(true).truncate(true),
-                toc_path,
-                |file| {
-                    file.write_all(&encoded)?;
-                    Ok(())
-                },
-            );
+            let _ = write_truncate(fs, toc_path, &encoded);
         }
     }
 
@@ -439,20 +444,6 @@ pub(super) fn format_usize_stack(mut val: usize, buf: &mut [u8; 20]) -> &[u8] {
     &buf[idx..]
 }
 
-pub(super) fn read_all_into(
-    file: &littlefs2::fs::File<'_, '_, crate::storage::PalaStorage>,
-    buf: &mut [u8],
-) -> usize {
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => total += n,
-        }
-    }
-    total
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn layout_page(
     mut display: Option<&mut HeltecDisplay>,
@@ -463,11 +454,7 @@ pub(super) fn layout_page(
     initial_para_start: bool,
     at_eof: bool,
 ) -> usize {
-    let margin_x = match settings.margins {
-        0 => 2,
-        1 => 8,
-        _ => 16,
-    };
+    let margin_x = margin_x_for_setting(settings.margins);
     let line_height = font.base_line_height() + i32::from(settings.line_spacing);
     let half_para_step = (line_height / 2).max(4);
     let (top_y, bottom_limit) = match settings.status_bar_mode {

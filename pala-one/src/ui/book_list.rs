@@ -1,9 +1,10 @@
 use crate::book_stream::logical_book_size;
-use crate::ui::{ButtonAction, Screen, ScreenType};
+use crate::ui::{ButtonAction, Screen, ScreenType, draw_cursor_list, strip_book_extension, theme_colors};
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use embedded_graphics::{pixelcolor::BinaryColor, prelude::*, text::Text};
+use embedded_graphics::{prelude::*, text::Text};
 use heltec_wireless_paper::HeltecDisplay;
 use u8g2_fonts::{U8g2TextStyle, fonts};
 
@@ -84,13 +85,7 @@ fn read_progress_pct(
     let mut offset = 0usize;
     let _ = fs.open_file_and_then(path, |file| {
         let mut raw = [0u8; 16];
-        let mut len = 0;
-        while len < raw.len() {
-            match file.read(&mut raw[len..]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => len += n,
-            }
-        }
+        let len = crate::storage::read_all(file, &mut raw);
         if let Ok(s) = core::str::from_utf8(&raw[..len])
             && let Ok(v) = s.trim().parse::<usize>()
         {
@@ -108,12 +103,7 @@ fn read_progress_pct(
 }
 
 fn format_book_label(filename: &str, pct: usize, is_recent: bool) -> String {
-    let stem = filename
-        .strip_suffix(".txt")
-        .or_else(|| filename.strip_suffix(".pbt"))
-        .or_else(|| filename.strip_suffix(".TXT"))
-        .or_else(|| filename.strip_suffix(".PBT"))
-        .unwrap_or(filename);
+    let stem = strip_book_extension(filename);
     // Text starts at x=14 on a 250px wide screen -> 230px budget with right margin
     let prefix = if is_recent { "* " } else { "" };
     let max_px = 230 - crate::ui::fonts::measure_menu_bold_px(prefix);
@@ -149,26 +139,14 @@ impl Screen for BookListScreen {
     ) -> Result<(), core::convert::Infallible> {
         self.ensure_loaded(fs);
 
-        let bg_color = if settings.dark_mode {
-            BinaryColor::On
-        } else {
-            BinaryColor::Off
-        };
-        let fg_color = if settings.dark_mode {
-            BinaryColor::Off
-        } else {
-            BinaryColor::On
-        };
-
+        let (bg_color, fg_color) = theme_colors(settings.dark_mode);
         display.clear_buffer(bg_color);
-
-        let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
-        let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
 
         let y_start = 35;
         let line_height = 20;
 
         if self.books.is_empty() {
+            let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
             Text::new("No books found. Upload via Web UI.", Point::new(10, y_start), style)
                 .draw(display)?;
             return Ok(());
@@ -178,17 +156,16 @@ impl Screen for BookListScreen {
             self.cursor = self.books.len() - 1;
         }
 
-        let offset = self.cursor.saturating_sub(4);
-
-        for (i, item) in self.books.iter().enumerate().skip(offset).take(5) {
-            let y = y_start + ((i - offset) as i32 * line_height);
-            if i == self.cursor {
-                Text::new(">", Point::new(4, y), selected_style.clone()).draw(display)?;
-                Text::new(&item.label, Point::new(14, y), selected_style.clone()).draw(display)?;
-            } else {
-                Text::new(&item.label, Point::new(14, y), style.clone()).draw(display)?;
-            }
-        }
+        draw_cursor_list(
+            display,
+            fg_color,
+            self.books.len(),
+            self.cursor,
+            5,
+            (4, 14),
+            (y_start, line_height),
+            |i| Cow::Borrowed(self.books[i].label.as_str()),
+        )?;
 
         Ok(())
     }

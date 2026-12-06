@@ -2,7 +2,6 @@ use alloc::vec::Vec;
 use alloc::{format, string::String};
 use core::fmt::Write as _;
 use littlefs2::fs::Filesystem;
-use littlefs2::io::Write as _;
 use pala_core::bookmarks::{Bookmark, decode_bookmarks, encode_bookmarks};
 use pala_core::http_util::{
     escape_html, escape_json_str, format_bytes, format_meta_path_nul, sanitize_flat_filename,
@@ -12,6 +11,7 @@ use pala_core::pbt::is_pbt_filename;
 use pala_core::toc::{TocEntry, decode_toc, encode_toc};
 
 use crate::book_stream::{BookStream, logical_book_size};
+use crate::storage::{read_all, write_truncate};
 
 const SIDECAR_EXTS: [&[u8]; 5] = [b"p", b"h", b"bm", b"pc", b"toc"];
 const MAX_BOOKMARKS: usize = 48;
@@ -64,20 +64,6 @@ pub(super) fn remove_book_sidecars(
     }
 }
 
-fn read_all_file(
-    file: &littlefs2::fs::File<'_, '_, crate::storage::PalaStorage>,
-    buf: &mut [u8],
-) -> usize {
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => total += n,
-        }
-    }
-    total
-}
-
 pub(super) fn read_book_offset(
     fs: &Filesystem<'_, crate::storage::PalaStorage>,
     filename: &str,
@@ -89,7 +75,7 @@ pub(super) fn read_book_offset(
     let mut offset = 0;
     let _ = fs.open_file_and_then(path, |file| {
         let mut raw = [0u8; 16];
-        let len = read_all_file(file, &mut raw);
+        let len = read_all(file, &mut raw);
         if let Ok(s) = core::str::from_utf8(&raw[..len])
             && let Ok(val) = s.trim().parse::<usize>()
         {
@@ -126,6 +112,9 @@ pub(super) fn set_book_progress(
             return false;
         };
         let logical_size = stream.logical_size();
+        if logical_size == 0 {
+            return false;
+        }
 
         let (raw_offset, snap_word) = if let Some(off) = target_byte_offset {
             (off.min(logical_size.saturating_sub(1)), false)
@@ -169,16 +158,7 @@ pub(super) fn set_book_progress(
         return false;
     };
     let offset_str = format!("{final_offset}");
-    let saved = fs
-        .open_file_with_options_and_then(
-            |opts| opts.write(true).create(true).truncate(true),
-            prog_path,
-            |file| {
-                file.write_all(offset_str.as_bytes())?;
-                Ok(())
-            },
-        )
-        .is_ok();
+    let saved = write_truncate(fs, prog_path, offset_str.as_bytes());
 
     let mut hist_buf = [0u8; 64];
     if let Some(hist_path) = build_meta_path(filename, b"h", &mut hist_buf) {
@@ -316,7 +296,7 @@ fn read_book_bookmarks(
         let _ = fs.open_file_and_then(path, |file| {
             let cap = file.len().unwrap_or(0).clamp(1, 4096);
             let mut raw = alloc::vec![0u8; cap];
-            let total = read_all_file(file, &mut raw);
+            let total = read_all(file, &mut raw);
             marks = decode_bookmarks(&raw[..total]);
             Ok(())
         });
@@ -338,15 +318,7 @@ fn save_book_bookmarks(
         return true;
     }
     let encoded = encode_bookmarks(marks);
-    fs.open_file_with_options_and_then(
-        |opts| opts.write(true).create(true).truncate(true),
-        path,
-        |file| {
-            file.write_all(&encoded)?;
-            Ok(())
-        },
-    )
-    .is_ok()
+    write_truncate(fs, path, &encoded)
 }
 
 pub(super) fn add_book_bookmark(
@@ -443,8 +415,9 @@ pub(super) fn export_bookmarks_text(
     fs: &Filesystem<'_, crate::storage::PalaStorage>,
     filename: &str,
 ) -> String {
-    let marks = read_book_bookmarks(fs, filename);
-    let mut body = format!("Bookmarks for {filename}\n\n");
+    let display_name = sanitize_flat_filename(filename).unwrap_or("book");
+    let marks = read_book_bookmarks(fs, display_name);
+    let mut body = format!("Bookmarks for {display_name}\n\n");
     if marks.is_empty() {
         body.push_str("No bookmarks saved.\n");
     } else {
@@ -466,7 +439,7 @@ fn read_book_toc(fs: &Filesystem<'_, crate::storage::PalaStorage>, filename: &st
         let _ = fs.open_file_and_then(path, |file| {
             let cap = file.len().unwrap_or(0).clamp(1, 16_384);
             let mut raw = alloc::vec![0u8; cap];
-            let total = read_all_file(file, &mut raw);
+            let total = read_all(file, &mut raw);
             chapters = decode_toc(&raw[..total]);
             Ok(())
         });
@@ -529,15 +502,9 @@ pub(super) fn save_book_toc(
     }
     entries.dedup_by_key(|e| e.offset);
     let encoded = encode_toc(&entries);
-    fs.open_file_with_options_and_then(
-        |opts| opts.write(true).create(true).truncate(true),
-        toc_path,
-        |file| {
-            file.write_all(&encoded)?;
-            Ok(())
-        },
-    )
-    .map_err(|_| ("500 Internal Server Error", "Failed to save TOC."))?;
+    if !write_truncate(fs, toc_path, &encoded) {
+        return Err(("500 Internal Server Error", "Failed to save TOC."));
+    }
     Ok(entries.len())
 }
 

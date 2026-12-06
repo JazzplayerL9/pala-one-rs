@@ -14,38 +14,45 @@ pub struct TocEntry {
     pub title: String,
 }
 
-fn sanitize_title(raw: &str) -> String {
-    let mut cleaned: String = raw
-        .trim()
-        .chars()
-        .map(|c| {
-            if c == '\n' || c == '\r' || c == '\t' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    if cleaned.len() > MAX_TITLE_BYTES {
-        let mut cut = MAX_TITLE_BYTES;
-        while cut > 0 && !cleaned.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        cleaned.truncate(cut);
+fn push_sanitized_title(out: &mut String, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
     }
+    let mut byte_len = 0usize;
+    for c in trimmed.chars() {
+        let mapped = if c == '\n' || c == '\r' || c == '\t' {
+            ' '
+        } else {
+            c
+        };
+        let char_len = mapped.len_utf8();
+        if byte_len + char_len > MAX_TITLE_BYTES {
+            break;
+        }
+        out.push(mapped);
+        byte_len += char_len;
+    }
+    byte_len > 0
+}
+
+fn sanitize_title(raw: &str) -> String {
+    let mut cleaned = String::new();
+    let _ = push_sanitized_title(&mut cleaned, raw);
     cleaned
 }
 
-/// Encode `entries` as sorted `offset\ttitle\n` lines (capped at [`MAX_TOC_ENTRIES`]).
+/// Encode `entries` as `offset\ttitle\n` lines (capped at [`MAX_TOC_ENTRIES`]).
 #[must_use]
 pub fn encode_toc(entries: &[TocEntry]) -> Vec<u8> {
     let mut out = String::new();
     for entry in entries.iter().take(MAX_TOC_ENTRIES) {
-        let title = sanitize_title(&entry.title);
-        if title.is_empty() {
+        if entry.title.trim().is_empty() {
             continue;
         }
-        let _ = writeln!(out, "{}\t{title}", entry.offset);
+        let _ = write!(out, "{}\t", entry.offset);
+        let _ = push_sanitized_title(&mut out, &entry.title);
+        out.push('\n');
     }
     out.into_bytes()
 }
@@ -74,14 +81,9 @@ pub fn decode_toc(data: &[u8]) -> Vec<TocEntry> {
         if title.is_empty() {
             continue;
         }
-        if result.iter().any(|e| e.offset == offset) {
-            continue;
+        if let Err(pos) = result.binary_search_by_key(&offset, |e| e.offset) {
+            result.insert(pos, TocEntry { offset, title });
         }
-        let pos = result
-            .iter()
-            .position(|e| e.offset > offset)
-            .unwrap_or(result.len());
-        result.insert(pos, TocEntry { offset, title });
     }
     result
 }
