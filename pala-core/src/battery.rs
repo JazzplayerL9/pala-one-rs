@@ -40,7 +40,7 @@ const OCV_LUT: &[(u32, u8)] = &[
 /// Compute trimmed mean from 11 ADC samples (drop 2 lowest and 2 highest, average middle 7).
 #[must_use]
 pub fn trimmed_mean_mv(mut samples: [u16; 11]) -> u32 {
-    samples.sort_unstable();
+    crate::insertion_sort_by(&mut samples, Ord::cmp);
     let mut sum: u32 = 0;
     for &v in &samples[2..9] {
         sum += u32::from(v);
@@ -177,7 +177,9 @@ impl BatteryMonitor {
             let pct_raw = battery_percent_from_ocv_mv(self.filtered_mv);
             if pct_raw < self.pct_shown {
                 self.pct_shown = self.pct_shown.saturating_sub(1);
-            } else if pct_raw > self.pct_shown.saturating_add(2) {
+            } else if pct_raw > self.pct_shown.saturating_add(2)
+                || (pct_raw == 100 && self.pct_shown < 100)
+            {
                 self.pct_shown = (self.pct_shown + 1).min(100);
             }
         } else {
@@ -257,5 +259,17 @@ mod tests {
         // Unplugging drops back to 4.18V -> clears charging
         let s3 = mon.update(4180);
         assert!(!s3.charging);
+    }
+
+    #[test]
+    fn reaches_100_percent_from_98_when_charging() {
+        let mut mon = BatteryMonitor::new();
+        let mut s = mon.update(4175); // ~98%
+        assert!(s.percent >= 97 && s.percent < 100);
+        for _ in 0..32 {
+            s = mon.update(4250);
+        }
+        assert_eq!(s.percent, 100);
+        assert!(s.charging);
     }
 }

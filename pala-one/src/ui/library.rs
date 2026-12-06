@@ -35,6 +35,14 @@ impl LibraryScreen {
     fn item_count(&self) -> usize {
         BASE_ITEMS.len() + usize::from(self.last_book.is_some())
     }
+
+    fn ensure_loaded(&mut self, fs: &littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
+        if !self.loaded {
+            self.last_book = crate::settings::load_last_book(fs);
+            self.continue_label = self.last_book.as_deref().map(format_continue_label);
+            self.loaded = true;
+        }
+    }
 }
 
 fn format_continue_label(filename: &str) -> String {
@@ -54,17 +62,21 @@ impl Screen for LibraryScreen {
         "Library"
     }
 
+    fn init(
+        &mut self,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        _settings: &crate::settings::DeviceSettings,
+    ) {
+        self.ensure_loaded(fs);
+    }
+
     fn draw(
         &mut self,
         display: &mut HeltecDisplay,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
         settings: &crate::settings::DeviceSettings,
     ) -> Result<(), core::convert::Infallible> {
-        if !self.loaded {
-            self.last_book = crate::settings::load_last_book(fs);
-            self.continue_label = self.last_book.as_deref().map(format_continue_label);
-            self.loaded = true;
-        }
+        self.ensure_loaded(fs);
 
         let bg_color = if settings.dark_mode {
             BinaryColor::On

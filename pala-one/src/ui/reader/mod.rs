@@ -179,35 +179,53 @@ impl ReaderScreen {
         self.bookmarks.iter().any(|b| b.offset == self.page_offset)
     }
 
-    fn menu_entries(&self) -> Vec<(MenuAction, String)> {
-        let bm_action = if self.is_bookmarked() {
-            String::from("Remove Bookmark")
-        } else {
-            String::from("Bookmark Page")
-        };
-        let mut items = alloc::vec![
-            (MenuAction::Resume, String::from("Resume")),
-            (MenuAction::ToggleBookmark, bm_action),
-            (
-                MenuAction::Bookmarks,
-                format!("Bookmarks ({})", self.bookmarks.len()),
-            ),
-        ];
+    fn menu_items(&self) -> ([MenuAction; 8], usize) {
+        let mut items = [MenuAction::Resume; 8];
+        let mut count = 0usize;
+        items[count] = MenuAction::Resume;
+        count += 1;
+        items[count] = MenuAction::ToggleBookmark;
+        count += 1;
+        items[count] = MenuAction::Bookmarks;
+        count += 1;
         if !self.chapters.is_empty() {
-            items.push((
-                MenuAction::Chapters,
-                format!("Chapters ({})", self.chapters.len()),
-            ));
+            items[count] = MenuAction::Chapters;
+            count += 1;
         } else if !self.toc_scanned && self.page_table.eof_reached() {
-            items.push((MenuAction::ScanChapters, String::from("Scan Chapters")));
+            items[count] = MenuAction::ScanChapters;
+            count += 1;
         }
-        items.push((MenuAction::JumpForward, String::from("Jump +10%")));
-        items.push((MenuAction::JumpBack, String::from("Jump -10%")));
+        items[count] = MenuAction::JumpForward;
+        count += 1;
+        items[count] = MenuAction::JumpBack;
+        count += 1;
         if !self.page_table.eof_reached() {
-            items.push((MenuAction::IndexBook, String::from("Index Book")));
+            items[count] = MenuAction::IndexBook;
+            count += 1;
         }
-        items.push((MenuAction::BackToBooks, String::from("Back to Books")));
-        items
+        items[count] = MenuAction::BackToBooks;
+        count += 1;
+        (items, count)
+    }
+
+    fn format_menu_label(&self, action: MenuAction) -> String {
+        match action {
+            MenuAction::Resume => String::from("Resume"),
+            MenuAction::ToggleBookmark => {
+                if self.is_bookmarked() {
+                    String::from("Remove Bookmark")
+                } else {
+                    String::from("Bookmark Page")
+                }
+            }
+            MenuAction::Bookmarks => format!("Bookmarks ({})", self.bookmarks.len()),
+            MenuAction::Chapters => format!("Chapters ({})", self.chapters.len()),
+            MenuAction::ScanChapters => String::from("Scan Chapters"),
+            MenuAction::JumpForward => String::from("Jump +10%"),
+            MenuAction::JumpBack => String::from("Jump -10%"),
+            MenuAction::IndexBook => String::from("Index Book"),
+            MenuAction::BackToBooks => String::from("Back to Books"),
+        }
     }
 
     /// Persist only the byte-offset checkpoint (`/.<book>.p`) for fast periodic saves.
@@ -439,6 +457,14 @@ impl ReaderScreen {
         show_indexing_notice(display, fg_color, bg_color);
         if let Some(ref mut stream) = self.stream {
             while !self.page_table.eof_reached() {
+                if self.page_table.len() >= pala_core::page_cache::MAX_CACHED_PAGES
+                    && self
+                        .page_table
+                        .offset_at(self.page_table.first_page() + 1)
+                        .is_some_and(|next_first| self.page_offset < next_first)
+                {
+                    break;
+                }
                 let last_off = self.page_table.last_offset();
                 let next_off = measure_page_at(
                     stream,
@@ -457,37 +483,21 @@ impl ReaderScreen {
             }
         }
         self.save_page_cache(fs);
-        if self.chapters.is_empty() && !self.toc_scanned {
-            self.chapters = scan_book_toc(&self.filename, fs);
+        if self.chapters.is_empty()
+            && !self.toc_scanned
+            && let Some(ref mut stream) = self.stream
+        {
+            self.chapters = layout::scan_book_toc_with_stream(&self.filename, stream, fs);
             self.toc_scanned = true;
         }
         display.clear_buffer(bg_color);
     }
-}
 
-impl Screen for ReaderScreen {
-    fn title(&self) -> &str {
-        &self.filename
-    }
-
-    fn draw(
+    fn ensure_loaded(
         &mut self,
-        display: &mut HeltecDisplay,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
         settings: &DeviceSettings,
-    ) -> Result<(), core::convert::Infallible> {
-        let bg_color = if settings.dark_mode {
-            BinaryColor::On
-        } else {
-            BinaryColor::Off
-        };
-        let fg_color = if settings.dark_mode {
-            BinaryColor::Off
-        } else {
-            BinaryColor::On
-        };
-        display.clear_buffer(bg_color);
-
+    ) {
         if !self.progress_loaded {
             self.progress_loaded = true;
             crate::settings::save_last_book(fs, &self.filename);
@@ -532,6 +542,60 @@ impl Screen for ReaderScreen {
             }
             self.bookmark_jump_pending = true;
         }
+        if self.stream.is_none() {
+            self.stream = BookStream::open(&self.filename, fs);
+            self.file_size = self.stream.as_ref().map_or(0, BookStream::logical_size);
+        }
+        if self.file_size > 0 {
+            let layout = PageCacheLayout::from_settings(settings);
+            if self.cached_layout != Some(layout) {
+                self.page_table = self
+                    .load_page_cache(fs, self.file_size, layout)
+                    .unwrap_or_default();
+                self.cached_layout = Some(layout);
+                self.cache_dirty = false;
+                if let Some(page) = self.page_table.page_for_offset(self.page_offset) {
+                    self.current_page = page;
+                    self.page_offset = self.page_table.offset_at(page).unwrap_or(0);
+                    self.bookmark_jump_pending = false;
+                }
+            }
+        }
+    }
+}
+
+impl Screen for ReaderScreen {
+    fn title(&self) -> &str {
+        &self.filename
+    }
+
+    fn init(
+        &mut self,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        settings: &DeviceSettings,
+    ) {
+        self.ensure_loaded(fs, settings);
+    }
+
+    fn draw(
+        &mut self,
+        display: &mut HeltecDisplay,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        settings: &DeviceSettings,
+    ) -> Result<(), core::convert::Infallible> {
+        let bg_color = if settings.dark_mode {
+            BinaryColor::On
+        } else {
+            BinaryColor::Off
+        };
+        let fg_color = if settings.dark_mode {
+            BinaryColor::Off
+        } else {
+            BinaryColor::On
+        };
+        display.clear_buffer(bg_color);
+
+        self.ensure_loaded(fs, settings);
 
         if self.overlay == ReaderOverlay::Bookmarks {
             let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
@@ -589,21 +653,28 @@ impl Screen for ReaderScreen {
         }
 
         if self.overlay == ReaderOverlay::Menu {
-            let items = self.menu_entries();
-            if self.menu_cursor >= items.len() {
-                self.menu_cursor = items.len().saturating_sub(1);
+            let (items, count) = self.menu_items();
+            if self.menu_cursor >= count {
+                self.menu_cursor = count.saturating_sub(1);
             }
             let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
             let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
             let offset = self.menu_cursor.saturating_sub(4);
-            for (i, (_, label)) in items.iter().enumerate().skip(offset).take(5) {
-                let y = 32 + ((i - offset) as i32 * 16);
+            for (row_idx, (i, &action)) in items[..count]
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(5)
+                .enumerate()
+            {
+                let label = self.format_menu_label(action);
+                let y = 32 + (row_idx as i32 * 16);
                 if i == self.menu_cursor {
                     let _ = Text::new(">", Point::new(4, y), selected_style.clone()).draw(display);
                     let _ =
-                        Text::new(label, Point::new(14, y), selected_style.clone()).draw(display);
+                        Text::new(&label, Point::new(14, y), selected_style.clone()).draw(display);
                 } else {
-                    let _ = Text::new(label, Point::new(14, y), style.clone()).draw(display);
+                    let _ = Text::new(&label, Point::new(14, y), style.clone()).draw(display);
                 }
             }
             let pct = pala_core::progress_percent(self.page_offset, self.file_size);
@@ -646,7 +717,9 @@ impl Screen for ReaderScreen {
         if self.pending_scan_toc {
             self.pending_scan_toc = false;
             show_status_notice(display, fg_color, bg_color, "Scanning chapters...");
-            self.chapters = scan_book_toc(&self.filename, fs);
+            if let Some(ref mut stream) = self.stream {
+                self.chapters = layout::scan_book_toc_with_stream(&self.filename, stream, fs);
+            }
             self.toc_scanned = true;
             display.clear_buffer(bg_color);
             if !self.chapters.is_empty() {
@@ -687,7 +760,7 @@ impl Screen for ReaderScreen {
         let Some(ref mut stream) = self.stream else {
             return Ok(());
         };
-        let at_para_start = starts_at_paragraph(stream, fs, self.page_offset);
+        let at_para_start = settings.para_indent && starts_at_paragraph(stream, fs, self.page_offset);
         let (skip, valid_str, read_len) =
             read_aligned_utf8_slice(stream, fs, &mut self.text_buf, self.page_offset);
         let at_eof = self.page_offset + read_len >= self.file_size;
@@ -873,15 +946,14 @@ impl Screen for ReaderScreen {
         }
 
         if self.overlay == ReaderOverlay::Menu {
-            let entries = self.menu_entries();
-            let count = entries.len();
+            let (entries, count) = self.menu_items();
             match event {
                 ButtonEvent::ShortPress => {
                     self.menu_cursor = (self.menu_cursor + 1) % count;
                     return ButtonAction::Redraw;
                 }
                 ButtonEvent::DoublePress => {
-                    let Some((action, _)) = entries.get(self.menu_cursor) else {
+                    let Some(&action) = entries[..count].get(self.menu_cursor) else {
                         return ButtonAction::None;
                     };
                     match action {

@@ -82,7 +82,7 @@ impl StatusBar<'_> {
             .into_styled(fill)
             .draw(display)?;
 
-        let fill_w = (u32::from(self.battery.percent) * ((batt_w - 2) as u32)) / 100;
+        let fill_w = (u32::from(pct) * ((batt_w - 2) as u32)) / 100;
         if fill_w > 0 {
             Rectangle::new(
                 Point::new(batt_x + 1, batt_y + 1),

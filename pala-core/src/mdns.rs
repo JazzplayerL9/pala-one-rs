@@ -19,6 +19,7 @@ const TYPE_ANY: u16 = 255;
 
 const CLASS_IN: u16 = 1;
 const CLASS_IN_FLUSH: u16 = 0x8001;
+const CLASS_ANY: u16 = 255;
 const MDNS_TTL: u32 = 120;
 
 /// Encoded mDNS reply metadata produced by [`handle_query`].
@@ -28,7 +29,7 @@ pub struct MdnsReply {
     pub unicast: bool,
 }
 
-fn decode_name(packet: &[u8], start: usize, out: &mut [u8; 128]) -> Option<(usize, usize)> {
+fn decode_name(packet: &[u8], start: usize, out: &mut [u8; 255]) -> Option<(usize, usize)> {
     let mut pos = start;
     let mut out_len = 0usize;
     let mut next_offset = None;
@@ -218,7 +219,7 @@ pub fn handle_query(packet: &[u8], ipv4: [u8; 4], out: &mut [u8; 512]) -> Option
     let mut unicast = false;
 
     let mut pos = 12usize;
-    let mut name_buf = [0u8; 128];
+    let mut name_buf = [0u8; 255];
     for _ in 0..qdcount {
         let (name_len, after_name) = decode_name(packet, pos, &mut name_buf)?;
         if after_name + 4 > packet.len() {
@@ -229,7 +230,7 @@ pub fn handle_query(packet: &[u8], ipv4: [u8; 4], out: &mut [u8; 512]) -> Option
         pos = after_name + 4;
 
         let class_base = qclass & 0x7FFF;
-        if class_base != CLASS_IN && class_base != TYPE_ANY {
+        if class_base != CLASS_IN && class_base != CLASS_ANY {
             continue;
         }
         let name = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
@@ -388,9 +389,30 @@ mod tests {
         loop_pkt[4..6].copy_from_slice(&1u16.to_be_bytes());
         loop_pkt[12] = 0xC0;
         loop_pkt[13] = 12;
-        let mut name_buf = [0u8; 128];
+        let mut name_buf = [0u8; 255];
         assert_eq!(decode_name(&loop_pkt, 12, &mut name_buf), None);
         assert_eq!(handle_query(&loop_pkt, [10, 0, 0, 5], &mut out), None);
+    }
+
+    #[test]
+    fn handles_long_unrelated_question_before_pala_one() {
+        let long_name = alloc::format!(
+            "{}.{}.{}.local",
+            "a".repeat(50),
+            "b".repeat(50),
+            "c".repeat(40)
+        );
+        assert!(long_name.len() > 128);
+        let q = make_query(
+            0x0010,
+            &[
+                (&long_name, TYPE_PTR, CLASS_IN),
+                (MDNS_HOSTNAME, TYPE_A, CLASS_IN),
+            ],
+        );
+        let mut out = [0u8; 512];
+        let reply = handle_query(&q, [192, 168, 1, 77], &mut out).unwrap();
+        assert_eq!(&out[reply.len - 4..reply.len], &[192, 168, 1, 77]);
     }
 
     #[test]

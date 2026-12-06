@@ -96,61 +96,55 @@ pub fn current_chapter_index(entries: &[TocEntry], offset: usize) -> Option<usiz
     if idx == 0 { Some(0) } else { Some(idx - 1) }
 }
 
-fn roman_value(b: u8) -> Option<u16> {
-    match b {
-        b'I' => Some(1),
-        b'V' => Some(5),
-        b'X' => Some(10),
-        b'L' => Some(50),
-        b'C' => Some(100),
-        _ => None,
-    }
-}
-
 fn is_valid_roman_numeral(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 8 {
+    if bytes.is_empty() || bytes.len() > 9 {
         return false;
     }
-    let mut idx = 0usize;
-    let mut total: u16 = 0;
-    let mut prev_term: u16 = u16::MAX;
-    let mut repeat = 0u8;
-    while idx < bytes.len() {
-        let Some(v) = roman_value(bytes[idx]) else {
-            return false;
-        };
-        let next_v = bytes.get(idx + 1).copied().and_then(roman_value);
-        let term = if let Some(nv) = next_v
-            && nv > v
-        {
-            let valid_sub = matches!((v, nv), (1, 5 | 10) | (10, 50 | 100));
-            if !valid_sub {
-                return false;
-            }
-            idx += 2;
-            repeat = 0;
-            nv - v
-        } else {
-            idx += 1;
-            if v == prev_term {
-                repeat += 1;
-                let max_rep = if matches!(v, 5 | 50) { 1 } else { 3 };
-                if repeat >= max_rep {
-                    return false;
-                }
-            } else {
-                repeat = 0;
-            }
-            v
-        };
-        if term > prev_term {
-            return false;
-        }
-        prev_term = term;
-        total = total.saturating_add(term);
+    let mut i = 0usize;
+
+    // Hundreds: C{0,3} (note: no D/M supported -> max 399)
+    let mut c_count = 0u8;
+    while c_count < 3 && bytes.get(i) == Some(&b'C') {
+        i += 1;
+        c_count += 1;
     }
-    (1..=399).contains(&total)
+
+    // Tens: XC | XL | L?X{0,3}
+    if bytes.get(i..i + 2) == Some(b"XC") || bytes.get(i..i + 2) == Some(b"XL") {
+        i += 2;
+    } else {
+        if bytes.get(i) == Some(&b'L') {
+            i += 1;
+        }
+        let mut x_count = 0u8;
+        while x_count < 3 && bytes.get(i) == Some(&b'X') {
+            i += 1;
+            x_count += 1;
+        }
+    }
+
+    // Ones: IX | IV | V?I{0,3}
+    if bytes.get(i..i + 2) == Some(b"IX") || bytes.get(i..i + 2) == Some(b"IV") {
+        i += 2;
+    } else {
+        if bytes.get(i) == Some(&b'V') {
+            i += 1;
+        }
+        let mut i_count = 0u8;
+        while i_count < 3 && bytes.get(i) == Some(&b'I') {
+            i += 1;
+            i_count += 1;
+        }
+    }
+
+    i > 0 && i == bytes.len()
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 fn is_roman_heading(trimmed: &str) -> bool {
@@ -173,28 +167,30 @@ pub fn detect_txt_chapter_heading(line: &str) -> Option<&str> {
     if trimmed.is_empty() || trimmed.len() > 64 {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let matches_prefix = lower.starts_with("chapter ")
-        || lower.starts_with("part ")
-        || lower.starts_with("book ")
-        || lower.starts_with("act ")
-        || lower.starts_with("section ")
-        || lower.starts_with("appendix ")
-        || matches!(
-            lower.as_str(),
-            "prologue"
-                | "epilogue"
-                | "introduction"
-                | "preface"
-                | "afterword"
-                | "foreword"
-                | "interlude"
-        )
-        || lower.starts_with("prologue:")
-        || lower.starts_with("epilogue:")
-        || lower.starts_with("preface:")
-        || lower.starts_with("foreword:")
-        || lower.starts_with("interlude:")
+    let matches_prefix = starts_with_ignore_ascii_case(trimmed, "chapter ")
+        || starts_with_ignore_ascii_case(trimmed, "part ")
+        || starts_with_ignore_ascii_case(trimmed, "book ")
+        || starts_with_ignore_ascii_case(trimmed, "act ")
+        || starts_with_ignore_ascii_case(trimmed, "section ")
+        || starts_with_ignore_ascii_case(trimmed, "appendix ")
+        || [
+            "prologue",
+            "epilogue",
+            "introduction",
+            "preface",
+            "afterword",
+            "foreword",
+            "interlude",
+        ]
+        .iter()
+        .any(|kw| trimmed.eq_ignore_ascii_case(kw))
+        || starts_with_ignore_ascii_case(trimmed, "prologue:")
+        || starts_with_ignore_ascii_case(trimmed, "epilogue:")
+        || starts_with_ignore_ascii_case(trimmed, "introduction:")
+        || starts_with_ignore_ascii_case(trimmed, "preface:")
+        || starts_with_ignore_ascii_case(trimmed, "afterword:")
+        || starts_with_ignore_ascii_case(trimmed, "foreword:")
+        || starts_with_ignore_ascii_case(trimmed, "interlude:")
         || is_roman_heading(trimmed);
     matches_prefix.then_some(trimmed)
 }
@@ -275,5 +271,13 @@ mod tests {
             None
         );
         assert_eq!(detect_txt_chapter_heading("It was a dark night."), None);
+        assert_eq!(detect_txt_chapter_heading("Introduction: How It Began"), Some("Introduction: How It Began"));
+        assert_eq!(detect_txt_chapter_heading("Afterword: Looking Back"), Some("Afterword: Looking Back"));
+        assert_eq!(detect_txt_chapter_heading("XLII"), Some("XLII"));
+        assert_eq!(detect_txt_chapter_heading("XCIX"), Some("XCIX"));
+        assert_eq!(detect_txt_chapter_heading("CCCXCIX"), Some("CCCXCIX"));
+        for bad in ["IVI", "IXI", "IVIV", "VIV", "LXL", "XLX", "XCX"] {
+            assert_eq!(detect_txt_chapter_heading(bad), None, "should reject {bad}");
+        }
     }
 }

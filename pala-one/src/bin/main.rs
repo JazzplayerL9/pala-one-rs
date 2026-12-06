@@ -24,12 +24,11 @@ use embedded_graphics::prelude::*;
 use heltec_wireless_paper::{HeltecDisplay, HeltecWirelessPaper};
 use pala_core::battery::{BatteryMonitor, BatteryStatus, trimmed_mean_mv};
 
-fn draw_mono_image(display: &mut HeltecDisplay, data: &[u8]) {
-    let mut buf = alloc::vec::Vec::from(data);
-    for b in &mut buf {
+fn draw_mono_image(display: &mut HeltecDisplay, buf: &mut [u8]) {
+    for b in &mut *buf {
         *b = !b.reverse_bits();
     }
-    let raw_img = embedded_graphics::image::ImageRawLE::new(&buf, 250);
+    let raw_img = embedded_graphics::image::ImageRawLE::new(buf, 250);
     let _ = embedded_graphics::image::Image::new(
         &raw_img,
         embedded_graphics::geometry::Point::zero(),
@@ -42,7 +41,6 @@ fn draw_screensaver(
     display: &mut HeltecDisplay,
     fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
 ) {
-    let mut drawn_custom = false;
     let _ = fs.open_file_and_then(littlefs2::path!("/sleep.bin"), |file| {
         let mut buf = alloc::vec![0u8; 3904];
         let mut total = 0;
@@ -53,15 +51,10 @@ fn draw_screensaver(
             }
         }
         if total == 3904 {
-            draw_mono_image(display, &buf);
-            drawn_custom = true;
+            draw_mono_image(display, &mut buf);
         }
         Ok(())
     });
-
-    if !drawn_custom {
-        draw_mono_image(display, &pala_one::ui::sleep_icon::SLEEP_ICON);
-    }
 }
 
 /// Draw a compact 15x13 white-on-black padlock pill in the top-right corner
@@ -160,6 +153,7 @@ fn enter_deep_sleep(
     rtc: &mut esp_hal::rtc_cntl::Rtc<'_>,
     draw_screen: bool,
     locked: bool,
+    save_stats: bool,
     keep_page: Option<(
         &mut ActiveScreen,
         &pala_one::settings::DeviceSettings,
@@ -195,7 +189,9 @@ fn enter_deep_sleep(
         burst.restore();
         let _ = board.display.refresh();
     }
-    stats.save(fs);
+    if save_stats {
+        stats.save(fs);
+    }
 
     board.button.unlisten();
     board.button.clear_interrupt();
@@ -332,6 +328,22 @@ enum ActiveScreen {
 }
 
 impl Screen for ActiveScreen {
+    fn init(
+        &mut self,
+        fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
+        settings: &pala_one::settings::DeviceSettings,
+    ) {
+        match self {
+            ActiveScreen::Library(screen) => screen.init(fs, settings),
+            ActiveScreen::BookList(screen) => screen.init(fs, settings),
+            ActiveScreen::Reader(screen) => screen.init(fs, settings),
+            ActiveScreen::Upload(screen) => screen.init(fs, settings),
+            ActiveScreen::Settings(screen) => screen.init(fs, settings),
+            ActiveScreen::Statistics(screen) => screen.init(fs, settings),
+            ActiveScreen::About(screen) => screen.init(fs, settings),
+        }
+    }
+
     fn draw(
         &mut self,
         display: &mut heltec_wireless_paper::HeltecDisplay,
@@ -424,7 +436,7 @@ async fn main(_spawner: Spawner) -> ! {
     let mut storage = PalaStorage::new();
     let mut alloc = Allocation::new();
     let mut button_state = ButtonState::new();
-    while Filesystem::mount(&mut alloc, &mut storage).is_err() {
+    let mut fs = Filesystem::mount_or_else(&mut alloc, &mut storage, |_err, storage, _alloc| {
         let mut recovery = pala_one::ui::storage_recovery::StorageRecoveryScreen::new();
         let mut recovery_redraw = true;
         let mut first_draw = true;
@@ -445,26 +457,29 @@ async fn main(_spawner: Spawner) -> ! {
                 if let Some(action) = recovery.on_button(event) {
                     match action {
                         pala_one::ui::storage_recovery::RecoveryAction::Retry => {
-                            if Filesystem::mount(&mut alloc, &mut storage).is_ok() {
-                                break;
+                            if Filesystem::is_mountable(storage) {
+                                return Ok(());
                             }
                             recovery.status_msg = Some("Still unable to mount.");
                         }
                         pala_one::ui::storage_recovery::RecoveryAction::Erase => {
-                            if Filesystem::mount(&mut alloc, &mut storage).is_err() {
-                                Filesystem::format(&mut storage)
+                            if !Filesystem::is_mountable(storage) {
+                                Filesystem::format(storage)
                                     .expect("Failed to format filesystem");
                             }
-                            break;
+                            return Ok(());
                         }
                     }
                 }
                 recovery_redraw = true;
             }
-            embassy_time::Timer::after(embassy_time::Duration::from_millis(10)).await;
+            let wait_start = embassy_time::Instant::now();
+            while wait_start.elapsed() < embassy_time::Duration::from_millis(10) {
+                core::hint::spin_loop();
+            }
         }
-    }
-    let mut fs = Filesystem::mount(&mut alloc, &mut storage).expect("Failed to mount filesystem");
+    })
+    .expect("Failed to mount filesystem");
     let mut web_manager: Option<pala_one::web::WebManager> = None;
 
     let mut global_settings = pala_one::settings::load_settings(&fs);
@@ -507,6 +522,7 @@ async fn main(_spawner: Spawner) -> ! {
                 &mut rtc,
                 false,
                 true,
+                false,
                 None,
             );
         }
@@ -521,6 +537,7 @@ async fn main(_spawner: Spawner) -> ! {
     } else {
         ActiveScreen::Library(LibraryScreen::new())
     };
+    current_screen.init(&mut fs, &global_settings);
     global_stats.total_sessions = global_stats.total_sessions.saturating_add(1);
     global_stats.save(&fs);
     let mut needs_redraw = true;
@@ -611,7 +628,7 @@ async fn main(_spawner: Spawner) -> ! {
                 global_settings.is_locked = true;
                 pala_one::settings::save_settings(&global_settings, &fs);
                 if let Some(wm) = web_manager.take() {
-                    wm.shutdown().await;
+                    wm.shutdown(&mut fs).await;
                 }
                 info!("Screen locked -> entering deep sleep");
                 let keep_page = matches!(
@@ -628,6 +645,7 @@ async fn main(_spawner: Spawner) -> ! {
                     &mut fs,
                     &global_stats,
                     &mut rtc,
+                    true,
                     true,
                     true,
                     keep_arg,
@@ -675,7 +693,7 @@ async fn main(_spawner: Spawner) -> ! {
                     if let ActiveScreen::Upload(_) = current_screen {
                         info!("Stopping WiFi radio...");
                         if let Some(wm) = web_manager.take() {
-                            wm.shutdown().await;
+                            wm.shutdown(&mut fs).await;
                         }
                         pala_one::power::set_cpu_freq(pala_one::power::CpuFreq::Low80);
                         board.display.set_rotated(global_settings.rotate_180);
@@ -756,12 +774,14 @@ async fn main(_spawner: Spawner) -> ! {
                                     .await
                                     {
                                         embassy_futures::select::Either::First(Ok(())) => {
+                                            button_state.discard_wake_press(board.button.is_low());
                                             web_manager = Some(wm);
                                             next_needs_redraw = false;
                                             ActiveScreen::Upload(upload_screen)
                                         }
                                         embassy_futures::select::Either::First(Err(())) => {
-                                            wm.setup_ap(Some(&mut uart));
+                                            button_state.discard_wake_press(board.button.is_low());
+                                            wm.setup_ap(&mut fs, Some(&mut uart));
                                             upload_screen.is_ap = true;
                                             upload_screen.ssid = None;
                                             upload_screen.ip = None;
@@ -770,7 +790,7 @@ async fn main(_spawner: Spawner) -> ! {
                                             ActiveScreen::Upload(upload_screen)
                                         }
                                         embassy_futures::select::Either::Second(()) => {
-                                            wm.shutdown().await;
+                                            wm.shutdown(&mut fs).await;
                                             pala_one::power::set_cpu_freq(
                                                 pala_one::power::CpuFreq::Low80,
                                             );
@@ -801,6 +821,7 @@ async fn main(_spawner: Spawner) -> ! {
                             ActiveScreen::About(pala_one::ui::about::AboutScreen::new())
                         }
                     };
+                    current_screen.init(&mut fs, &global_settings);
                     needs_redraw = next_needs_redraw;
                 }
             }
@@ -811,7 +832,7 @@ async fn main(_spawner: Spawner) -> ! {
                 upload_screen.reset_requested = false;
                 if let Some(wm) = &mut web_manager {
                     wm.clear_error();
-                    wm.setup_ap(Some(&mut uart));
+                    wm.setup_ap(&mut fs, Some(&mut uart));
                 }
                 upload_screen.is_ap = true;
                 upload_screen.ssid = None;
@@ -925,7 +946,7 @@ async fn main(_spawner: Spawner) -> ! {
                     pala_one::settings::save_wake_book(&fs, reader.filename());
                 }
                 if let Some(wm) = web_manager.take() {
-                    wm.shutdown().await;
+                    wm.shutdown(&mut fs).await;
                 }
                 let keep_page = matches!(
                     &current_screen,
@@ -943,6 +964,7 @@ async fn main(_spawner: Spawner) -> ! {
                     &mut rtc,
                     true,
                     global_settings.is_locked,
+                    true,
                     keep_arg,
                 );
             }

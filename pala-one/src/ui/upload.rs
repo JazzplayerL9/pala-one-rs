@@ -84,12 +84,9 @@ impl Screen for UploadScreen {
 
     fn on_button(&mut self, event: crate::input::ButtonEvent, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, _stats: &mut crate::statistics::Statistics) -> ButtonAction {
         match event {
-            ButtonEvent::LongPress | ButtonEvent::TriplePress => {
-                ButtonAction::Switch(ScreenType::Library)
-            }
-            ButtonEvent::DoublePress => {
-                let _ = fs.remove(littlefs2::path!(".wifi_ssid"));
-                let _ = fs.remove(littlefs2::path!(".wifi_pass"));
+            ButtonEvent::TriplePress => ButtonAction::Switch(ScreenType::Library),
+            ButtonEvent::DoublePress if !self.is_ap => {
+                crate::settings::clear_wifi_credentials(fs);
                 self.reset_requested = true;
                 ButtonAction::Redraw
             }

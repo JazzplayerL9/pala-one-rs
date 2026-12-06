@@ -164,8 +164,10 @@ impl PbtHeader {
     }
 }
 
-/// Decode and CRC-verify one physical PBT1 block record (`[len_word:4][crc:4][payload]`).
-pub fn decode_block(record: &[u8], expected_len: usize) -> Result<Vec<u8>, PbtError> {
+fn parse_record_header(record: &[u8], expected_len: usize) -> Result<(bool, u32, &[u8]), PbtError> {
+    if expected_len > PBT_BLOCK_SIZE as usize {
+        return Err(PbtError::LengthMismatch);
+    }
     if record.len() < 8 {
         return Err(PbtError::Truncated);
     }
@@ -176,27 +178,14 @@ pub fn decode_block(record: &[u8], expected_len: usize) -> Result<Vec<u8>, PbtEr
     if record.len() != 8 + payload_len {
         return Err(PbtError::LengthMismatch);
     }
-    let payload = &record[8..];
+    Ok((is_raw, expected_crc, &record[8..]))
+}
 
-    let decoded = if is_raw {
-        if payload.len() != expected_len {
-            return Err(PbtError::LengthMismatch);
-        }
-        payload.to_vec()
-    } else {
-        let out = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(payload, expected_len)
-            .map_err(|_| PbtError::DecompressFailed)?;
-        if out.len() != expected_len {
-            return Err(PbtError::LengthMismatch);
-        }
-        out
-    };
-
-    if crc32(&decoded) != expected_crc {
-        return Err(PbtError::CrcMismatch);
-    }
-
-    Ok(decoded)
+/// Decode and CRC-verify one physical PBT1 block record (`[len_word:4][crc:4][payload]`).
+pub fn decode_block(record: &[u8], expected_len: usize) -> Result<Vec<u8>, PbtError> {
+    PbtDecoder::new()
+        .decode_block(record, expected_len)
+        .map(<[u8]>::to_vec)
 }
 
 /// Reusable PBT1 block decoder that allocates its `DecompressorOxide` and 4 KiB output
@@ -228,20 +217,7 @@ impl PbtDecoder {
         record: &[u8],
         expected_len: usize,
     ) -> Result<&[u8], PbtError> {
-        if expected_len > PBT_BLOCK_SIZE as usize {
-            return Err(PbtError::LengthMismatch);
-        }
-        if record.len() < 8 {
-            return Err(PbtError::Truncated);
-        }
-        let len_word = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
-        let expected_crc = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
-        let is_raw = (len_word & PBT_RAW_FLAG) != 0;
-        let payload_len = (len_word & !PBT_RAW_FLAG) as usize;
-        if record.len() != 8 + payload_len {
-            return Err(PbtError::LengthMismatch);
-        }
-        let payload = &record[8..];
+        let (is_raw, expected_crc, payload) = parse_record_header(record, expected_len)?;
 
         if is_raw {
             if payload.len() != expected_len {

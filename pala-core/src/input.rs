@@ -139,6 +139,13 @@ impl ButtonClassifier {
 
             let _ = pop();
 
+            if self
+                .last_stable_change_ms
+                .is_some_and(|t| edge.time_ms.saturating_sub(t) <= DEBOUNCE_MS)
+            {
+                continue;
+            }
+
             if self.discard_wake_release {
                 if !edge.pressed {
                     self.discard_wake_release = false;
@@ -146,13 +153,6 @@ impl ButtonClassifier {
                     self.last_stable_change_ms = Some(edge.time_ms);
                     self.press_armed = false;
                 }
-                continue;
-            }
-
-            if self
-                .last_stable_change_ms
-                .is_some_and(|t| edge.time_ms.saturating_sub(t) <= DEBOUNCE_MS)
-            {
                 continue;
             }
 
@@ -211,10 +211,11 @@ impl ButtonClassifier {
         {
             self.press_armed = false;
             self.press_start_ms = None;
-            self.click_count = 0;
-            self.first_release_ms = None;
-            self.last_release_ms = None;
-            return ButtonEvent::LongPress;
+            if self.click_count == 0 {
+                self.first_release_ms = None;
+                self.last_release_ms = None;
+                return ButtonEvent::LongPress;
+            }
         }
 
         // Trailing-silence commit when no press is currently active.
@@ -447,5 +448,57 @@ mod tests {
         ]);
         assert_eq!(poll_queue(&mut c, &mut q, 280), ButtonEvent::None);
         assert_eq!(poll_queue(&mut c, &mut q, 460), ButtonEvent::ShortPress);
+    }
+
+    #[test]
+    fn discard_wake_press_ignores_bounce_within_debounce_window() {
+        let mut c = ButtonClassifier::new();
+        c.discard_wake_press(true, 10);
+        let mut q = VecDeque::from([
+            // Brief contact bounce on wake press within DEBOUNCE_MS must not disarm discard_wake_release
+            ButtonEdge {
+                pressed: false,
+                time_ms: 15,
+            },
+            ButtonEdge {
+                pressed: true,
+                time_ms: 18,
+            },
+            // Real release later should be discarded cleanly without firing ShortPress
+            ButtonEdge {
+                pressed: false,
+                time_ms: 80,
+            },
+        ]);
+        assert_eq!(poll_queue(&mut c, &mut q, 100), ButtonEvent::None);
+        assert_eq!(poll_queue(&mut c, &mut q, 300), ButtonEvent::None);
+        assert!(c.is_idle());
+    }
+
+    #[test]
+    fn click_then_hold_matches_between_live_and_queued_paths() {
+        // Path A: live hold polled across LONG_PRESS_MS before release
+        let mut c_live = ButtonClassifier::new();
+        let mut q_live = VecDeque::from([
+            ButtonEdge { pressed: true, time_ms: 100 },
+            ButtonEdge { pressed: false, time_ms: 150 },
+            ButtonEdge { pressed: true, time_ms: 220 },
+        ]);
+        assert_eq!(poll_queue(&mut c_live, &mut q_live, 250), ButtonEvent::None);
+        assert_eq!(poll_queue(&mut c_live, &mut q_live, 1150), ButtonEvent::None);
+        q_live.push_back(ButtonEdge { pressed: false, time_ms: 1200 });
+        assert_eq!(poll_queue(&mut c_live, &mut q_live, 1210), ButtonEvent::ShortPress);
+        assert!(c_live.is_idle());
+
+        // Path B: queued release polled after LONG_PRESS_MS
+        let mut c_queued = ButtonClassifier::new();
+        let mut q_queued = VecDeque::from([
+            ButtonEdge { pressed: true, time_ms: 100 },
+            ButtonEdge { pressed: false, time_ms: 150 },
+            ButtonEdge { pressed: true, time_ms: 220 },
+            ButtonEdge { pressed: false, time_ms: 1200 },
+        ]);
+        assert_eq!(poll_queue(&mut c_queued, &mut q_queued, 1210), ButtonEvent::ShortPress);
+        assert!(c_queued.is_idle());
     }
 }

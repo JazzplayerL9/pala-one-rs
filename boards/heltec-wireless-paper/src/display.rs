@@ -330,6 +330,11 @@ impl DrawTarget for HeltecDisplay<'_> {
         }
         Ok(())
     }
+
+    fn clear(&mut self, color: Self::Color) -> Result<(), Self::Error> {
+        self.clear_buffer(color);
+        Ok(())
+    }
 }
 
 impl OriginDimensions for HeltecDisplay<'_> {

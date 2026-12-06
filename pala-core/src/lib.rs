@@ -45,7 +45,14 @@ pub const fn progress_percent(offset: usize, total: usize) -> u8 {
     if offset >= total {
         return 100;
     }
-    (((offset as u128) * 100) / (total as u128)) as u8
+    #[cfg(target_pointer_width = "64")]
+    {
+        (((offset as u128) * 100) / (total as u128)) as u8
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        (((offset as u64) * 100) / (total as u64)) as u8
+    }
 }
 
 #[cfg(test)]

@@ -83,6 +83,12 @@ pub fn validate_rename_names<'a>(
     if old_clean == "sleep.bin" || new_clean == "sleep.bin" {
         return Err(("400 Bad Request", "Cannot rename sleep.bin."));
     }
+    if !crate::pbt::is_book_filename(old_clean) || !crate::pbt::is_book_filename(new_clean) {
+        return Err((
+            "400 Bad Request",
+            "Only .txt and .pbt books can be renamed.",
+        ));
+    }
     if crate::pbt::is_pbt_filename(old_clean) != crate::pbt::is_pbt_filename(new_clean) {
         return Err((
             "400 Bad Request",
@@ -326,6 +332,8 @@ mod tests {
             Ok(("Dune.pbt", "Dune 1.PBT"))
         );
         assert!(validate_rename_names("Dune.pbt", "Dune.txt").is_err());
+        assert!(validate_rename_names("Dune.txt", "Dune.exe").is_err());
+        assert!(validate_rename_names("foo.bin", "bar.txt").is_err());
         assert!(validate_rename_names("sleep.bin", "other.bin").is_err());
         assert!(validate_rename_names("a.txt", "sleep.bin").is_err());
         assert!(validate_rename_names("../bad.txt", "good.txt").is_err());

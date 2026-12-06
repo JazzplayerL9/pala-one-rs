@@ -14,6 +14,8 @@ use pala_core::toc::{TocEntry, decode_toc, encode_toc};
 use crate::book_stream::{BookStream, logical_book_size};
 
 const SIDECAR_EXTS: [&[u8]; 5] = [b"p", b"h", b"bm", b"pc", b"toc"];
+const MAX_BOOKMARKS: usize = 48;
+const MAX_BOOKMARK_LABEL_BYTES: usize = 64;
 
 pub(super) fn build_lfs_path<'a>(
     filename: &str,
@@ -361,13 +363,22 @@ pub(super) fn add_book_bookmark(
     }
     let clamped_off = offset.min(logical_size - 1);
     let pct = pala_core::progress_percent(clamped_off, logical_size);
-    let resolved_label = match label.map(str::trim).filter(|s| !s.is_empty()) {
+    let mut resolved_label = match label.map(str::trim).filter(|s| !s.is_empty()) {
         Some(l) => String::from(l),
         None => format!("Saved ({pct}%)"),
     };
+    if resolved_label.len() > MAX_BOOKMARK_LABEL_BYTES {
+        let mut cut = MAX_BOOKMARK_LABEL_BYTES;
+        while cut > 0 && !resolved_label.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        resolved_label.truncate(cut);
+    }
     let mut marks = read_book_bookmarks(fs, filename);
     if let Some(existing) = marks.iter_mut().find(|b| b.offset == clamped_off) {
         existing.label = resolved_label;
+    } else if marks.len() >= MAX_BOOKMARKS {
+        return false;
     } else {
         let pos = marks
             .iter()
@@ -463,18 +474,13 @@ fn read_book_toc(fs: &Filesystem<'_, crate::storage::PalaStorage>, filename: &st
     chapters
 }
 
-pub(super) fn read_toc_json(
-    fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
-    filename: &str,
-) -> String {
-    let total = logical_book_size(filename, fs).unwrap_or(0);
-    let chapters = read_book_toc(fs, filename);
+pub(super) fn format_toc_json(chapters: &[TocEntry], logical_size: usize) -> String {
     let mut out = String::from("[");
     for (idx, ch) in chapters.iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
-        let pct = pala_core::progress_percent(ch.offset, total);
+        let pct = pala_core::progress_percent(ch.offset, logical_size);
         let esc = escape_json_str(&ch.title);
         let _ = write!(
             out,
@@ -486,27 +492,42 @@ pub(super) fn read_toc_json(
     out
 }
 
+pub(super) fn read_toc_json(
+    fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
+    filename: &str,
+) -> String {
+    let total = logical_book_size(filename, fs).unwrap_or(0);
+    let chapters = read_book_toc(fs, filename);
+    format_toc_json(&chapters, total)
+}
+
 pub(super) fn save_book_toc(
     fs: &mut Filesystem<'_, crate::storage::PalaStorage>,
     filename: &str,
     raw_body: &[u8],
 ) -> Result<usize, (&'static str, &'static str)> {
-    let mut book_buf = [0u8; 64];
-    let Some(book_path) = build_lfs_path(filename, &mut book_buf) else {
-        return Err(("400 Bad Request", "Invalid filename."));
-    };
-    if fs.metadata(book_path).is_err() {
+    let Some(logical_size) = logical_book_size(filename, fs) else {
         return Err(("404 Not Found", "Book not found."));
-    }
+    };
     let mut toc_buf = [0u8; 64];
     let Some(toc_path) = build_meta_path(filename, b"toc", &mut toc_buf) else {
         return Err(("400 Bad Request", "Filename too long."));
     };
-    let entries = decode_toc(raw_body);
+    let mut entries = decode_toc(raw_body);
     if entries.is_empty() {
-        let _ = fs.remove(toc_path);
-        return Ok(0);
+        if raw_body.iter().all(u8::is_ascii_whitespace) {
+            let _ = fs.remove(toc_path);
+            return Ok(0);
+        }
+        return Err(("400 Bad Request", "No valid chapter entries found."));
     }
+    let max_off = logical_size.saturating_sub(1);
+    for entry in &mut entries {
+        if entry.offset > max_off {
+            entry.offset = max_off;
+        }
+    }
+    entries.dedup_by_key(|e| e.offset);
     let encoded = encode_toc(&entries);
     fs.open_file_with_options_and_then(
         |opts| opts.write(true).create(true).truncate(true),
@@ -575,19 +596,19 @@ pub(super) fn build_book_list(
             let current_page_attr = page_info.map_or(0, |(cur, _, _)| cur);
             let reset_btn = if offset > 0 {
                 format!(
-                    "<button class='btn-delete' style='color:#94a3b8;border-color:rgba(148,163,184,0.35);' data-file=\"{escaped}\" onclick=\"resetProgress(this.dataset.file)\">Reset</button>"
+                    "<button class='btn-act btn-reset' data-file=\"{escaped}\" onclick=\"resetProgress(this.dataset.file)\">Reset</button>"
                 )
             } else {
                 String::new()
             };
             let ch_btn = format!(
-                "<button class='btn-delete' style='color:#f472b6;border-color:rgba(244,114,182,0.35);' data-file=\"{escaped}\" onclick=\"openChapters(this.dataset.file)\">Ch</button>"
+                "<button class='btn-act btn-ch' data-file=\"{escaped}\" onclick=\"openChapters(this.dataset.file)\">Ch</button>"
             );
             let idx_btn = if matches!(page_info, Some((_, _, true))) {
                 String::new()
             } else {
                 format!(
-                    "<button class='btn-delete' style='color:#2dd4bf;border-color:rgba(45,212,191,0.35);' data-file=\"{escaped}\" onclick=\"indexBook(this.dataset.file, this)\">Index</button>"
+                    "<button class='btn-act btn-idx' data-file=\"{escaped}\" onclick=\"indexBook(this.dataset.file, this)\">Index</button>"
                 )
             };
             let tag = if is_pbt_filename(&name) {
@@ -597,7 +618,7 @@ pub(super) fn build_book_list(
             };
             let _ = write!(
                 book_list,
-                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str}{tag} &middot; {progress_meta}</span></div><div style='display:flex;gap:0.35rem;flex-wrap:wrap;'><button class='btn-delete' style='color:#a78bfa;border-color:rgba(167,139,250,0.35);' data-file=\"{escaped}\" onclick=\"openSearch(this.dataset.file)\">Find</button><button class='btn-delete' style='color:var(--accent);border-color:rgba(56,189,248,0.35);' data-file=\"{escaped}\" data-pct=\"{pct}\" data-page=\"{current_page_attr}\" onclick=\"setProgress(this.dataset.file, Number(this.dataset.pct), Number(this.dataset.page))\">Jump</button>{ch_btn}{idx_btn}{reset_btn}<button class='btn-delete' style='color:#60a5fa;border-color:rgba(96,165,250,0.35);' data-file=\"{escaped}\" onclick=\"renameBook(this.dataset.file)\">Rename</button><button class='btn-delete' style='color:#34d399;border-color:rgba(52,211,153,0.35);' data-file=\"{escaped}\" onclick=\"downloadBook(this.dataset.file)\">Save</button><button class='btn-delete' style='color:#fbbf24;border-color:rgba(251,191,36,0.35);' data-file=\"{escaped}\" data-offset=\"{offset}\" data-pct=\"{pct}\" onclick=\"openBookmarks(this.dataset.file, Number(this.dataset.offset), Number(this.dataset.pct))\">BM</button><button class='btn-delete' data-file=\"{escaped}\" onclick=\"deleteBook(this.dataset.file)\">Delete</button></div></li>"
+                "<li class='book-item'><div class='book-info'><span class='book-title'>{escaped}</span><span class='book-meta'>{size_str}{tag} &middot; {progress_meta}</span></div><div class='book-actions'><button class='btn-act btn-find' data-file=\"{escaped}\" onclick=\"openSearch(this.dataset.file)\">Find</button><button class='btn-act btn-jump' data-file=\"{escaped}\" data-pct=\"{pct}\" data-page=\"{current_page_attr}\" onclick=\"setProgress(this.dataset.file, Number(this.dataset.pct), Number(this.dataset.page))\">Jump</button>{ch_btn}{idx_btn}{reset_btn}<button class='btn-act btn-rename' data-file=\"{escaped}\" onclick=\"renameBook(this.dataset.file)\">Rename</button><button class='btn-act btn-save' data-file=\"{escaped}\" onclick=\"downloadBook(this.dataset.file)\">Save</button><button class='btn-act btn-bm' data-file=\"{escaped}\" data-offset=\"{offset}\" data-pct=\"{pct}\" onclick=\"openBookmarks(this.dataset.file, Number(this.dataset.offset), Number(this.dataset.pct))\">BM</button><button class='btn-delete' data-file=\"{escaped}\" onclick=\"deleteBook(this.dataset.file)\">Delete</button></div></li>"
             );
         }
     }

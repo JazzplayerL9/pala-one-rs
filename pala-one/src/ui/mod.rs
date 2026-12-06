@@ -17,6 +17,14 @@ pub trait Screen {
     /// Return the title of the screen to be displayed in the status bar
     fn title(&self) -> &str;
 
+    /// Perform any initial filesystem loading right after entering the screen.
+    fn init(
+        &mut self,
+        _fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        _settings: &crate::settings::DeviceSettings,
+    ) {
+    }
+
     /// Draw the screen to the display.
     fn draw(&mut self, display: &mut HeltecDisplay, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>, settings: &crate::settings::DeviceSettings) -> Result<(), core::convert::Infallible>;
     

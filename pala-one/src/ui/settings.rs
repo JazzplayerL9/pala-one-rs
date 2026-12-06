@@ -34,6 +34,75 @@ impl SettingsScreen {
         self.settings
     }
 
+    fn format_row(&self, idx: usize) -> String {
+        let on_off = |v: bool| if v { "On" } else { "Off" };
+        match idx {
+            0 => {
+                let font_str = match self.settings.font_size {
+                    0 => "8pt",
+                    1 => "10pt",
+                    2 => "12pt",
+                    _ => "14pt",
+                };
+                format!("Font Size: {font_str}")
+            }
+            1 => {
+                let family_str = if self.settings.font_family == 1 {
+                    "OpenDyslexic"
+                } else {
+                    "Helvetica"
+                };
+                format!("Font: {family_str}")
+            }
+            2 => format!("Line Gap: +{}px", self.settings.line_spacing),
+            3 => format!("Half Para Gap: {}", on_off(self.settings.half_para_gaps)),
+            4 => format!("Bionic Text: {}", on_off(self.settings.bionic_reading)),
+            5 => {
+                let mode = match self.settings.status_bar_mode {
+                    0 => "Full",
+                    1 => "Minimal",
+                    _ => "Hidden",
+                };
+                format!("Status Bar: {mode}")
+            }
+            6 => format!("Dark Mode: {}", on_off(self.settings.dark_mode)),
+            7 => {
+                let margin_str = match self.settings.margins {
+                    0 => "Narrow",
+                    1 => "Normal",
+                    _ => "Wide",
+                };
+                format!("Margins: {margin_str}")
+            }
+            8 => match self.settings.sleep_timeout {
+                0 => String::from("Sleep Timer: Never"),
+                x => format!("Sleep Timer: {x} min"),
+            },
+            9 => format!(
+                "Sleep View: {}",
+                if self.settings.keep_page_on_sleep {
+                    "Keep Page"
+                } else {
+                    "Screensaver"
+                }
+            ),
+            10 => match self.settings.full_refresh_every {
+                0 => String::from("Full Refresh: Off"),
+                x => format!("Full Refresh: {x} pg"),
+            },
+            11 => format!(
+                "Rotation: {}",
+                if self.settings.rotate_180 {
+                    "180 deg"
+                } else {
+                    "Normal"
+                }
+            ),
+            12 => format!("Para Indent: {}", on_off(self.settings.para_indent)),
+            _ => format!("Justify Text: {}", on_off(self.settings.justify)),
+        }
+    }
+
     pub fn handle_short_press(&mut self) {
         self.cursor = (self.cursor + 1) % SETTINGS_COUNT;
     }
@@ -124,96 +193,19 @@ impl Screen for SettingsScreen {
         let style = U8g2TextStyle::new(fonts::u8g2_font_helvR12_te, fg_color);
         let selected_style = U8g2TextStyle::new(fonts::u8g2_font_helvB12_te, fg_color);
 
-        let font_str = match self.settings.font_size {
-            0 => "8pt",
-            1 => "10pt",
-            2 => "12pt",
-            _ => "14pt",
-        };
-        let family_str = if self.settings.font_family == 1 {
-            "OpenDyslexic"
-        } else {
-            "Helvetica"
-        };
-        let status_bar_str = match self.settings.status_bar_mode {
-            0 => "Full",
-            1 => "Minimal",
-            _ => "Hidden",
-        };
-        let margin_str = match self.settings.margins {
-            0 => "Narrow",
-            1 => "Normal",
-            _ => "Wide",
-        };
-        let sleep_str = match self.settings.sleep_timeout {
-            0 => String::from("Never"),
-            x => format!("{x} min"),
-        };
-        let refresh_str = match self.settings.full_refresh_every {
-            0 => String::from("Off"),
-            x => format!("{x} pg"),
-        };
-
-        let items = [
-            format!("Font Size: {font_str}"),
-            format!("Font: {family_str}"),
-            format!("Line Gap: +{}px", self.settings.line_spacing),
-            format!(
-                "Half Para Gap: {}",
-                if self.settings.half_para_gaps { "On" } else { "Off" }
-            ),
-            format!(
-                "Bionic Text: {}",
-                if self.settings.bionic_reading { "On" } else { "Off" }
-            ),
-            format!("Status Bar: {status_bar_str}"),
-            format!(
-                "Dark Mode: {}",
-                if self.settings.dark_mode { "On" } else { "Off" }
-            ),
-            format!("Margins: {margin_str}"),
-            format!("Sleep Timer: {sleep_str}"),
-            format!(
-                "Sleep View: {}",
-                if self.settings.keep_page_on_sleep {
-                    "Keep Page"
-                } else {
-                    "Screensaver"
-                }
-            ),
-            format!("Full Refresh: {refresh_str}"),
-            format!(
-                "Rotation: {}",
-                if self.settings.rotate_180 {
-                    "180 deg"
-                } else {
-                    "Normal"
-                }
-            ),
-            format!(
-                "Para Indent: {}",
-                if self.settings.para_indent { "On" } else { "Off" }
-            ),
-            format!(
-                "Justify Text: {}",
-                if self.settings.justify { "On" } else { "Off" }
-            ),
-        ];
-
         let offset = self.cursor.saturating_sub(VISIBLE_ROWS - 1);
-        for (row_idx, (i, item)) in items
-            .iter()
-            .enumerate()
-            .skip(offset)
-            .take(VISIBLE_ROWS)
-            .enumerate()
-        {
+        for row_idx in 0..VISIBLE_ROWS {
+            let i = offset + row_idx;
+            if i >= SETTINGS_COUNT {
+                break;
+            }
+            let item = self.format_row(i);
             let y = 34 + (row_idx as i32 * 19);
             if i == self.cursor {
                 Text::new(">", Point::new(4, y), selected_style.clone()).draw(display)?;
-                Text::new(item, Point::new(14, y), selected_style.clone()).draw(display)?;
+                Text::new(&item, Point::new(14, y), selected_style.clone()).draw(display)?;
             } else {
-                Text::new(item, Point::new(14, y), style.clone()).draw(display)?;
+                Text::new(&item, Point::new(14, y), style.clone()).draw(display)?;
             }
         }
 

@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use littlefs2::fs::Filesystem;
 use littlefs2::io::SeekFrom;
 use littlefs2::path::Path;
-use pala_core::pbt::{PBT_BLOCK_SIZE, PbtDecoder, PbtError, PbtHeader, decode_block, is_pbt_filename};
+use pala_core::pbt::{PBT_BLOCK_SIZE, PbtDecoder, PbtError, PbtHeader, is_pbt_filename};
 
 use crate::storage::PalaStorage;
 
@@ -193,6 +193,8 @@ struct CachedChunk {
 pub struct BookStream {
     filename: String,
     pbt_header: Option<PbtHeader>,
+    pbt_decoder: Option<PbtDecoder>,
+    pbt_rec_buf: Vec<u8>,
     slots: [Option<CachedChunk>; 2],
     logical_size: usize,
 }
@@ -236,6 +238,8 @@ impl BookStream {
         Some(Self {
             filename: String::from(filename),
             pbt_header,
+            pbt_decoder: None,
+            pbt_rec_buf: Vec::new(),
             slots: [None, None],
             logical_size,
         })
@@ -270,48 +274,59 @@ impl BookStream {
             return false;
         };
 
+        let mut data = self.slots[1].take().map_or_else(Vec::new, |c| c.data);
+
         let loaded = if let Some(ref header) = self.pbt_header {
             let Some((phys_start, phys_len)) = header.block_physical_range(chunk_idx) else {
                 return false;
             };
             let expected_len = header.expected_block_len(chunk_idx);
-            let mut decoded_opt = None;
+            self.pbt_rec_buf.resize(phys_len, 0);
+            let mut read_ok = false;
+            let rec_buf = &mut self.pbt_rec_buf[..phys_len];
             let _ = fs.open_file_and_then(path, |file| {
-                if file.seek(SeekFrom::Start(phys_start)).is_ok() {
-                    let mut rec = vec![0u8; phys_len];
-                    if read_exact_file(file, &mut rec) == phys_len
-                        && let Ok(dec) = decode_block(&rec, expected_len)
-                    {
-                        decoded_opt = Some(dec);
-                    }
+                if file.seek(SeekFrom::Start(phys_start)).is_ok()
+                    && read_exact_file(file, rec_buf) == phys_len
+                {
+                    read_ok = true;
                 }
                 Ok(())
             });
-            decoded_opt
+            if read_ok
+                && let Ok(dec) = self
+                    .pbt_decoder
+                    .get_or_insert_with(PbtDecoder::new)
+                    .decode_block(&self.pbt_rec_buf[..phys_len], expected_len)
+            {
+                data.clear();
+                data.extend_from_slice(dec);
+                true
+            } else {
+                false
+            }
         } else {
             let start = chunk_idx.saturating_mul(TXT_CACHE_BYTES);
             if start >= self.logical_size {
                 return false;
             }
             let to_read = core::cmp::min(self.logical_size - start, TXT_CACHE_BYTES);
-            let mut buf = vec![0u8; to_read];
+            data.resize(to_read, 0);
             let mut got = 0;
             let _ = fs.open_file_and_then(path, |file| {
                 if file.seek(SeekFrom::Start(start as u32)).is_ok() {
-                    got = read_exact_file(file, &mut buf);
+                    got = read_exact_file(file, &mut data);
                 }
                 Ok(())
             });
-            buf.truncate(got);
-            (got > 0).then_some(buf)
+            data.truncate(got);
+            got > 0
         };
 
-        let Some(data) = loaded else {
+        if !loaded {
             return false;
-        };
+        }
 
-        let prev = self.slots[0].take();
-        self.slots[1] = prev;
+        self.slots[1] = self.slots[0].take();
         self.slots[0] = Some(CachedChunk {
             index: chunk_idx,
             data,

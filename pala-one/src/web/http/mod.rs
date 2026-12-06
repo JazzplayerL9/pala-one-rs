@@ -68,7 +68,7 @@ pub enum HttpState {
     StreamingBookText {
         headers: String,
         header_offset: usize,
-        stream: BookStream,
+        stream: Box<BookStream>,
         text_offset: usize,
         chunk: Vec<u8>,
         chunk_pos: usize,
@@ -108,6 +108,40 @@ pub struct HttpServer {
 }
 
 const INDEX_HTML: &str = include_str!("../index.html");
+
+const fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + needle.len() <= haystack.len() {
+        let mut j = 0;
+        while j < needle.len() && haystack[i + j] == needle[j] {
+            j += 1;
+        }
+        if j == needle.len() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+const HTML_PARTS: (&[u8], &[u8], &[u8]) = {
+    let bytes = INDEX_HTML.as_bytes();
+    let b1 = match find_subslice(bytes, b"{BOOK_LIST}", 0) {
+        Some(i) => i,
+        None => 0,
+    };
+    let p2_start = b1 + b"{BOOK_LIST}".len();
+    let b2 = match find_subslice(bytes, b"{FREE_SPACE}", p2_start) {
+        Some(i) => i,
+        None => p2_start,
+    };
+    let (p1, rest1) = bytes.split_at(b1);
+    let (_, tail2) = rest1.split_at(b"{BOOK_LIST}".len());
+    let (p2, rest2) = tail2.split_at(b2 - p2_start);
+    let (_, p3) = rest2.split_at(b"{FREE_SPACE}".len());
+    (p1, p2, p3)
+};
+
 const UPLOAD_BUF_SIZE: usize = 8192;
 const MAX_TOC_BODY_BYTES: usize = 16_384;
 const PBT_VALIDATE_BLOCKS_PER_TICK: usize = 4;
@@ -217,6 +251,15 @@ fn finalize_toc_response(
     }
 }
 
+fn parse_request_target(req: &str) -> (&str, &str) {
+    let first_line = req.lines().next().unwrap_or("");
+    let mut parts = first_line.split_ascii_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let path = target.split('?').next().unwrap_or(target);
+    (method, path)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn dispatch_request(
     req_data: &[u8],
@@ -230,477 +273,532 @@ fn dispatch_request(
     let header_bytes = &req_data[..headers_end];
     let body_prefix = &req_data[headers_end + 4..];
     let req = core::str::from_utf8(header_bytes).unwrap_or("");
+    let route = parse_request_target(req);
 
-    if req.starts_with("GET / ") || req.starts_with("GET /?") {
-        let book_list = books::build_book_list(fs, settings);
-        let free_space = books::free_space_str(fs);
+    match route {
+        ("GET", "/") => {
+            let book_list = books::build_book_list(fs, settings);
+            let free_space = books::free_space_str(fs);
 
-        let part1_len = INDEX_HTML.find("{BOOK_LIST}").unwrap_or(0);
-        let part2_start = part1_len + "{BOOK_LIST}".len();
-        let part2_end = INDEX_HTML[part2_start..]
-            .find("{FREE_SPACE}")
-            .map_or(part2_start, |i| part2_start + i);
-        let part3_start = part2_end + "{FREE_SPACE}".len();
+            let content_length = HTML_PARTS.0.len()
+                + book_list.len()
+                + HTML_PARTS.1.len()
+                + free_space.len()
+                + HTML_PARTS.2.len();
 
-        let content_length = part1_len
-            + book_list.len()
-            + (part2_end - part2_start)
-            + free_space.len()
-            + (INDEX_HTML.len() - part3_start);
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {content_length}\r\n\r\n"
+            );
 
-        let headers = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {content_length}\r\n\r\n"
-        );
-
-        HttpState::SendingHeaders {
-            headers,
-            book_list,
-            free_space,
-            offset: 0,
+            HttpState::SendingHeaders {
+                headers,
+                book_list,
+                free_space,
+                offset: 0,
+            }
         }
-    } else if req.starts_with("GET /favicon.ico") {
-        HttpState::SendingResponse {
+        ("GET", "/favicon.ico") => HttpState::SendingResponse {
             response: String::from("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
             offset: 0,
-        }
-    } else if req.starts_with("GET /book-text") {
-        if let Some(filename) = extract_query_param(req, "file")
-            && sanitize_flat_filename(&filename).is_some()
-            && let Some(stream) = BookStream::open(&filename, fs)
-        {
-            let download = extract_query_param(req, "download").as_deref() == Some("1");
-            let disp = if download {
-                let stem = books::safe_disposition_stem(&filename);
-                format!("Content-Disposition: attachment; filename=\"{stem}.txt\"\r\n")
-            } else {
-                String::new()
-            };
-            let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n{disp}Connection: close\r\nContent-Length: {}\r\n\r\n",
-                stream.logical_size()
-            );
-            HttpState::StreamingBookText {
-                headers,
-                header_offset: 0,
-                stream,
-                text_offset: 0,
-                chunk: Vec::new(),
-                chunk_pos: 0,
-            }
-        } else {
-            HttpState::SendingResponse {
-                response: text_response("404 Not Found", "Book not found."),
-                offset: 0,
-            }
-        }
-    } else if req.starts_with("GET /bookmarks") {
-        if let Some(filename) = extract_query_param(req, "file")
-            && sanitize_flat_filename(&filename).is_some()
-        {
-            if extract_query_param(req, "format").as_deref() == Some("json") {
-                let json = books::read_bookmarks_json(fs, &filename);
-                HttpState::SendingResponse {
-                    response: json_response(&json),
-                    offset: 0,
-                }
-            } else {
-                let body = books::export_bookmarks_text(fs, &filename);
-                let stem = books::safe_disposition_stem(&filename);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: attachment; filename=\"{stem}_bookmarks.txt\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
+        },
+        ("GET", "/book-text") => {
+            if let Some(filename) = extract_query_param(req, "file")
+                && sanitize_flat_filename(&filename).is_some()
+                && let Some(stream) = BookStream::open(&filename, fs)
+            {
+                let download = extract_query_param(req, "download").as_deref() == Some("1");
+                let disp = if download {
+                    let stem = books::safe_disposition_stem(&filename);
+                    format!("Content-Disposition: attachment; filename=\"{stem}.txt\"\r\n")
+                } else {
+                    String::new()
+                };
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n{disp}Connection: close\r\nContent-Length: {}\r\n\r\n",
+                    stream.logical_size()
                 );
+                HttpState::StreamingBookText {
+                    headers,
+                    header_offset: 0,
+                    stream: Box::new(stream),
+                    text_offset: 0,
+                    chunk: Vec::new(),
+                    chunk_pos: 0,
+                }
+            } else {
                 HttpState::SendingResponse {
-                    response,
+                    response: text_response("404 Not Found", "Book not found."),
                     offset: 0,
                 }
             }
-        } else {
-            HttpState::SendingResponse {
-                response: text_response("400 Bad Request", "Invalid filename."),
-                offset: 0,
-            }
         }
-    } else if req.starts_with("POST /bookmarks/add") {
-        let filename = extract_query_param(req, "file");
-        if conflict_if_uploading(filename.as_deref(), active_upload_files) {
-            return HttpState::SendingResponse {
-                response: text_response("409 Conflict", "File is currently being uploaded."),
-                offset: 0,
-            };
-        }
-        let offset = extract_query_param(req, "offset").and_then(|s| s.parse::<usize>().ok());
-        let label = extract_query_param(req, "label");
-        let ok = filename.is_some_and(|name| {
-            offset.is_some_and(|off| books::add_book_bookmark(fs, &name, off, label.as_deref()))
-        });
-        HttpState::SendingResponse {
-            response: if ok {
-                text_response("200 OK", "Bookmark added!")
-            } else {
-                text_response("400 Bad Request", "Invalid book or bookmark offset.")
-            },
-            offset: 0,
-        }
-    } else if req.starts_with("POST /bookmarks/del") {
-        let filename = extract_query_param(req, "file");
-        if conflict_if_uploading(filename.as_deref(), active_upload_files) {
-            return HttpState::SendingResponse {
-                response: text_response("409 Conflict", "File is currently being uploaded."),
-                offset: 0,
-            };
-        }
-        let offset = extract_query_param(req, "offset").and_then(|s| s.parse::<usize>().ok());
-        let ok = filename
-            .is_some_and(|name| offset.is_some_and(|off| books::delete_book_bookmark(fs, &name, off)));
-        HttpState::SendingResponse {
-            response: if ok {
-                text_response("200 OK", "Bookmark deleted!")
-            } else {
-                text_response("404 Not Found", "Bookmark not found.")
-            },
-            offset: 0,
-        }
-    } else if req.starts_with("GET /toc") {
-        if let Some(filename) = extract_query_param(req, "file")
-            && sanitize_flat_filename(&filename).is_some()
-        {
-            let json = books::read_toc_json(fs, &filename);
-            HttpState::SendingResponse {
-                response: json_response(&json),
-                offset: 0,
-            }
-        } else {
-            HttpState::SendingResponse {
-                response: text_response("400 Bad Request", "Invalid filename."),
-                offset: 0,
-            }
-        }
-    } else if req.starts_with("POST /toc/scan") {
-        let filename = extract_query_param(req, "file");
-        if conflict_if_uploading(filename.as_deref(), active_upload_files) {
-            return HttpState::SendingResponse {
-                response: text_response("409 Conflict", "File is currently being uploaded."),
-                offset: 0,
-            };
-        }
-        if let Some(name) = filename
-            && sanitize_flat_filename(&name).is_some()
-        {
-            let _ = crate::ui::reader::scan_book_toc(&name, fs);
-            let json = books::read_toc_json(fs, &name);
-            HttpState::SendingResponse {
-                response: json_response(&json),
-                offset: 0,
-            }
-        } else {
-            HttpState::SendingResponse {
-                response: text_response("400 Bad Request", "Invalid filename."),
-                offset: 0,
-            }
-        }
-    } else if req.starts_with("POST /toc") {
-        let Some(filename) = extract_query_param(req, "file") else {
-            return HttpState::SendingResponse {
-                response: text_response("400 Bad Request", "Missing filename."),
-                offset: 0,
-            };
-        };
-        if conflict_if_uploading(Some(&filename), active_upload_files) {
-            return HttpState::SendingResponse {
-                response: text_response("409 Conflict", "File is currently being uploaded."),
-                offset: 0,
-            };
-        }
-        let Some(content_length) = parse_content_length(req) else {
-            return HttpState::SendingResponse {
-                response: text_response("411 Length Required", "Missing Content-Length header."),
-                offset: 0,
-            };
-        };
-        if content_length > MAX_TOC_BODY_BYTES {
-            return HttpState::SendingResponse {
-                response: text_response("413 Payload Too Large", "TOC exceeds 16 KB limit."),
-                offset: 0,
-            };
-        }
-        let initial_len = core::cmp::min(body_prefix.len(), content_length);
-        let mut buffer = Vec::with_capacity(content_length);
-        buffer.extend_from_slice(&body_prefix[..initial_len]);
-        let remaining = content_length.saturating_sub(initial_len);
-        if remaining == 0 {
-            finalize_toc_response(&filename, &buffer, fs)
-        } else {
-            HttpState::ReceivingToc {
-                filename,
-                remaining,
-                buffer,
-            }
-        }
-    } else if req.starts_with("POST /index") {
-        let filename = extract_query_param(req, "file");
-        if conflict_if_uploading(filename.as_deref(), active_upload_files) {
-            return HttpState::SendingResponse {
-                response: text_response("409 Conflict", "File is currently being uploaded."),
-                offset: 0,
-            };
-        }
-        let response = if let Some(name) = filename
-            && sanitize_flat_filename(&name).is_some()
-            && let Some(pages) = crate::ui::reader::index_entire_book(&name, fs, settings)
-        {
-            text_response("200 OK", &format!("Indexed {pages} pages!"))
-        } else {
-            text_response("400 Bad Request", "Unable to index book.")
-        };
-        HttpState::SendingResponse {
-            response,
-            offset: 0,
-        }
-    } else if req.starts_with("POST /clear-caches") {
-        if !active_upload_files.is_empty() {
-            return HttpState::SendingResponse {
-                response: text_response("409 Conflict", "Upload in progress. Wait before clearing."),
-                offset: 0,
-            };
-        }
-        let count = books::clear_all_page_caches(fs);
-        HttpState::SendingResponse {
-            response: text_response("200 OK", &format!("Cleared {count} cached page indices.")),
-            offset: 0,
-        }
-    } else if req.starts_with("POST /upload") {
-        let filename =
-            extract_query_param(req, "file").unwrap_or_else(|| String::from("upload.txt"));
-        let allow_overwrite = extract_query_param(req, "overwrite").as_deref() == Some("1");
-        let Some(mut content_length) = parse_content_length(req) else {
-            return HttpState::SendingResponse {
-                response: text_response("411 Length Required", "Missing Content-Length header."),
-                offset: 0,
-            };
-        };
-
-        if active_upload_files.iter().any(|f| f == &filename) {
-            return HttpState::SendingResponse {
-                response: text_response("409 Conflict", "Upload already in progress for this file."),
-                offset: 0,
-            };
-        }
-
-        let mut path_buf = [0u8; 64];
-        if let Some(path) = books::build_lfs_path(&filename, &mut path_buf) {
-            let existing_meta = fs.metadata(path).ok();
-            if !allow_overwrite && existing_meta.is_some() {
-                return HttpState::SendingResponse {
-                    response: text_response("409 Conflict", "File already exists. Delete it first."),
-                    offset: 0,
-                };
-            }
-
-            // Check free space (accounting for active uploads & reclaimable overwrite size) BEFORE deleting existing file
-            let reclaimable = if allow_overwrite {
-                existing_meta.map_or(0, |m| m.len())
-            } else {
-                0
-            };
-            let usable_space = books::free_space_bytes(fs)
-                .saturating_add(reclaimable)
-                .saturating_sub(reserved_upload_bytes)
-                .saturating_sub(8192);
-            if content_length > usable_space {
-                return HttpState::SendingResponse {
-                    response: text_response("507 Insufficient Storage", "Not enough free space."),
-                    offset: 0,
-                };
-            }
-
-            if allow_overwrite {
-                let _ = fs.remove(path);
-                if filename != "sleep.bin" {
-                    books::remove_book_sidecars(fs, &filename);
-                }
-            }
-
-            let initial_len = core::cmp::min(body_prefix.len(), content_length);
-            let initial_chunk = &body_prefix[..initial_len];
-            let write_res = fs.open_file_with_options_and_then(
-                |opts| opts.write(true).create(true).truncate(true),
-                path,
-                |file| {
-                    if !initial_chunk.is_empty() {
-                        file.write_all(initial_chunk)?;
+        ("GET", "/bookmarks") => {
+            if let Some(filename) = extract_query_param(req, "file")
+                && sanitize_flat_filename(&filename).is_some()
+            {
+                if extract_query_param(req, "format").as_deref() == Some("json") {
+                    let json = books::read_bookmarks_json(fs, &filename);
+                    HttpState::SendingResponse {
+                        response: json_response(&json),
+                        offset: 0,
                     }
-                    Ok(())
-                },
-            );
-            if write_res.is_err() {
-                let _ = fs.remove(path);
-                return HttpState::SendingResponse {
-                    response: text_response(
-                        "507 Insufficient Storage",
-                        "Write failed: storage full or I/O error.",
-                    ),
-                    offset: 0,
-                };
-            }
-            content_length = content_length.saturating_sub(initial_chunk.len());
-
-            if content_length > 0 {
-                HttpState::ReceivingUpload {
-                    filename,
-                    remaining: content_length,
-                    buffer: Vec::with_capacity(UPLOAD_BUF_SIZE),
+                } else {
+                    let body = books::export_bookmarks_text(fs, &filename);
+                    let stem = books::safe_disposition_stem(&filename);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: attachment; filename=\"{stem}_bookmarks.txt\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    HttpState::SendingResponse {
+                        response,
+                        offset: 0,
+                    }
                 }
             } else {
-                start_finalize_upload(filename, fs)
-            }
-        } else {
-            HttpState::SendingResponse {
-                response: text_response("400 Bad Request", "Invalid filename"),
-                offset: 0,
+                HttpState::SendingResponse {
+                    response: text_response("400 Bad Request", "Invalid filename."),
+                    offset: 0,
+                }
             }
         }
-    } else if req.starts_with("POST /del") {
-        if let Some(filename) = extract_query_param(req, "file") {
-            if active_upload_files.iter().any(|f| f == &filename) {
+        ("POST", "/bookmarks/add") => {
+            let filename = extract_query_param(req, "file");
+            let clean_name = filename.as_deref().and_then(sanitize_flat_filename);
+            if conflict_if_uploading(clean_name, active_upload_files) {
                 return HttpState::SendingResponse {
                     response: text_response("409 Conflict", "File is currently being uploaded."),
                     offset: 0,
                 };
             }
+            let offset = extract_query_param(req, "offset").and_then(|s| s.parse::<usize>().ok());
+            let label = extract_query_param(req, "label");
+            let ok = clean_name.is_some_and(|name| {
+                offset.is_some_and(|off| books::add_book_bookmark(fs, name, off, label.as_deref()))
+            });
+            HttpState::SendingResponse {
+                response: if ok {
+                    text_response("200 OK", "Bookmark added!")
+                } else {
+                    text_response("400 Bad Request", "Invalid book or bookmark offset.")
+                },
+                offset: 0,
+            }
+        }
+        ("POST", "/bookmarks/del") => {
+            let filename = extract_query_param(req, "file");
+            let clean_name = filename.as_deref().and_then(sanitize_flat_filename);
+            if conflict_if_uploading(clean_name, active_upload_files) {
+                return HttpState::SendingResponse {
+                    response: text_response("409 Conflict", "File is currently being uploaded."),
+                    offset: 0,
+                };
+            }
+            let offset = extract_query_param(req, "offset").and_then(|s| s.parse::<usize>().ok());
+            let ok = clean_name
+                .is_some_and(|name| offset.is_some_and(|off| books::delete_book_bookmark(fs, name, off)));
+            HttpState::SendingResponse {
+                response: if ok {
+                    text_response("200 OK", "Bookmark deleted!")
+                } else {
+                    text_response("404 Not Found", "Bookmark not found.")
+                },
+                offset: 0,
+            }
+        }
+        ("GET", "/toc") => {
+            if let Some(filename) = extract_query_param(req, "file")
+                && sanitize_flat_filename(&filename).is_some()
+            {
+                let json = books::read_toc_json(fs, &filename);
+                HttpState::SendingResponse {
+                    response: json_response(&json),
+                    offset: 0,
+                }
+            } else {
+                HttpState::SendingResponse {
+                    response: text_response("400 Bad Request", "Invalid filename."),
+                    offset: 0,
+                }
+            }
+        }
+        ("POST", "/toc/scan") => {
+            let filename = extract_query_param(req, "file");
+            let clean_name = filename.as_deref().and_then(sanitize_flat_filename);
+            if conflict_if_uploading(clean_name, active_upload_files) {
+                return HttpState::SendingResponse {
+                    response: text_response("409 Conflict", "File is currently being uploaded."),
+                    offset: 0,
+                };
+            }
+            if let Some(name) = clean_name {
+                let mut book_buf = [0u8; 64];
+                if let Some(book_path) = books::build_lfs_path(name, &mut book_buf)
+                    && fs.metadata(book_path).is_ok()
+                {
+                    let total = crate::book_stream::logical_book_size(name, fs).unwrap_or(0);
+                    let chapters = crate::ui::reader::scan_book_toc(name, fs);
+                    let json = books::format_toc_json(&chapters, total);
+                    HttpState::SendingResponse {
+                        response: json_response(&json),
+                        offset: 0,
+                    }
+                } else {
+                    HttpState::SendingResponse {
+                        response: text_response("404 Not Found", "Book not found."),
+                        offset: 0,
+                    }
+                }
+            } else {
+                HttpState::SendingResponse {
+                    response: text_response("400 Bad Request", "Invalid filename."),
+                    offset: 0,
+                }
+            }
+        }
+        ("POST", "/toc") => {
+            let Some(raw_name) = extract_query_param(req, "file") else {
+                return HttpState::SendingResponse {
+                    response: text_response("400 Bad Request", "Missing filename."),
+                    offset: 0,
+                };
+            };
+            let Some(clean_name) = sanitize_flat_filename(&raw_name) else {
+                return HttpState::SendingResponse {
+                    response: text_response("400 Bad Request", "Invalid filename."),
+                    offset: 0,
+                };
+            };
+            let filename = String::from(clean_name);
+            if conflict_if_uploading(Some(&filename), active_upload_files) {
+                return HttpState::SendingResponse {
+                    response: text_response("409 Conflict", "File is currently being uploaded."),
+                    offset: 0,
+                };
+            }
+            let mut book_buf = [0u8; 64];
+            let Some(book_path) = books::build_lfs_path(&filename, &mut book_buf) else {
+                return HttpState::SendingResponse {
+                    response: text_response("400 Bad Request", "Invalid filename."),
+                    offset: 0,
+                };
+            };
+            if fs.metadata(book_path).is_err() {
+                return HttpState::SendingResponse {
+                    response: text_response("404 Not Found", "Book not found."),
+                    offset: 0,
+                };
+            }
+            let Some(content_length) = parse_content_length(req) else {
+                return HttpState::SendingResponse {
+                    response: text_response("411 Length Required", "Missing Content-Length header."),
+                    offset: 0,
+                };
+            };
+            if content_length > MAX_TOC_BODY_BYTES {
+                return HttpState::SendingResponse {
+                    response: text_response("413 Payload Too Large", "TOC exceeds 16 KB limit."),
+                    offset: 0,
+                };
+            }
+            let initial_len = core::cmp::min(body_prefix.len(), content_length);
+            let mut buffer = Vec::with_capacity(content_length);
+            buffer.extend_from_slice(&body_prefix[..initial_len]);
+            let remaining = content_length.saturating_sub(initial_len);
+            if remaining == 0 {
+                finalize_toc_response(&filename, &buffer, fs)
+            } else {
+                HttpState::ReceivingToc {
+                    filename,
+                    remaining,
+                    buffer,
+                }
+            }
+        }
+        ("POST", "/index") => {
+            let filename = extract_query_param(req, "file");
+            let clean_name = filename.as_deref().and_then(sanitize_flat_filename);
+            if conflict_if_uploading(clean_name, active_upload_files) {
+                return HttpState::SendingResponse {
+                    response: text_response("409 Conflict", "File is currently being uploaded."),
+                    offset: 0,
+                };
+            }
+            let response = if let Some(name) = clean_name
+                && let Some(pages) = crate::ui::reader::index_entire_book(name, fs, settings)
+            {
+                text_response("200 OK", &format!("Indexed {pages} pages!"))
+            } else {
+                text_response("400 Bad Request", "Unable to index book.")
+            };
+            HttpState::SendingResponse {
+                response,
+                offset: 0,
+            }
+        }
+        ("POST", "/clear-caches") => {
+            if !active_upload_files.is_empty() {
+                return HttpState::SendingResponse {
+                    response: text_response("409 Conflict", "Upload in progress. Wait before clearing."),
+                    offset: 0,
+                };
+            }
+            let count = books::clear_all_page_caches(fs);
+            HttpState::SendingResponse {
+                response: text_response("200 OK", &format!("Cleared {count} cached page indices.")),
+                offset: 0,
+            }
+        }
+        ("POST", "/upload") => {
+            let raw_name =
+                extract_query_param(req, "file").unwrap_or_else(|| String::from("upload.txt"));
+            let Some(clean_name) = sanitize_flat_filename(&raw_name) else {
+                return HttpState::SendingResponse {
+                    response: text_response("400 Bad Request", "Invalid filename"),
+                    offset: 0,
+                };
+            };
+            let filename = String::from(clean_name);
+            let allow_overwrite = extract_query_param(req, "overwrite").as_deref() == Some("1");
+            let Some(mut content_length) = parse_content_length(req) else {
+                return HttpState::SendingResponse {
+                    response: text_response("411 Length Required", "Missing Content-Length header."),
+                    offset: 0,
+                };
+            };
+
+            if active_upload_files.iter().any(|f| f == &filename) {
+                return HttpState::SendingResponse {
+                    response: text_response("409 Conflict", "Upload already in progress for this file."),
+                    offset: 0,
+                };
+            }
+
             let mut path_buf = [0u8; 64];
             if let Some(path) = books::build_lfs_path(&filename, &mut path_buf) {
-                let _ = fs.remove(path);
-            }
-            books::remove_book_sidecars(fs, &filename);
-            crate::settings::clear_last_book_if_matches(fs, &filename);
-        }
-        HttpState::SendingResponse {
-            response: text_response("200 OK", "OK"),
-            offset: 0,
-        }
-    } else if req.starts_with("POST /progress") {
-        let filename = extract_query_param(req, "file");
-        if conflict_if_uploading(filename.as_deref(), active_upload_files) {
-            return HttpState::SendingResponse {
-                response: text_response("409 Conflict", "File is currently being uploaded."),
-                offset: 0,
-            };
-        }
-        let reset = parse_query_bool(req, "reset").unwrap_or(false);
-        let ok = if reset {
-            filename.is_some_and(|filename| books::reset_book_progress(fs, &filename))
-        } else {
-            let pct = extract_query_param(req, "pct").and_then(|s| s.parse::<usize>().ok());
-            let offset = extract_query_param(req, "offset").and_then(|s| s.parse::<usize>().ok());
-            let page = extract_query_param(req, "page").and_then(|s| s.parse::<usize>().ok());
-            filename.is_some_and(|filename| {
-                books::set_book_progress(fs, settings, &filename, pct, offset, page)
-            })
-        };
-        HttpState::SendingResponse {
-            response: if ok {
-                text_response("200 OK", "Progress updated!")
-            } else {
-                text_response("400 Bad Request", "Invalid book or target position.")
-            },
-            offset: 0,
-        }
-    } else if req.starts_with("POST /rename") {
-        let from = extract_query_param(req, "from");
-        let to = extract_query_param(req, "to");
-        if conflict_if_uploading(from.as_deref(), active_upload_files)
-            || conflict_if_uploading(to.as_deref(), active_upload_files)
-        {
-            return HttpState::SendingResponse {
-                response: text_response("409 Conflict", "File is currently being uploaded."),
-                offset: 0,
-            };
-        }
-        let response = match (from, to) {
-            (Some(old_name), Some(new_name)) => match books::rename_book(fs, &old_name, &new_name) {
-                Ok(()) => text_response("200 OK", "Renamed!"),
-                Err((status, msg)) => text_response(status, msg),
-            },
-            _ => text_response("400 Bad Request", "Missing source or target filename."),
-        };
-        HttpState::SendingResponse {
-            response,
-            offset: 0,
-        }
-    } else if req.starts_with("GET /info") {
-        let free_bytes = books::free_space_bytes(fs);
-        let json = settings::format_info_json(fs, battery, free_bytes);
-        HttpState::SendingResponse {
-            response: json_response(&json),
-            offset: 0,
-        }
-    } else if req.starts_with("GET /settings") {
-        let json = settings::format_settings_json(settings);
-        HttpState::SendingResponse {
-            response: json_response(&json),
-            offset: 0,
-        }
-    } else if req.starts_with("POST /settings") {
-        let ok = settings::apply_settings_query(req, settings);
-        if ok {
-            crate::settings::save_settings(settings, fs);
-        }
-        HttpState::SendingResponse {
-            response: if ok {
-                text_response("200 OK", "Settings saved!")
-            } else {
-                text_response("400 Bad Request", "No valid settings provided.")
-            },
-            offset: 0,
-        }
-    } else if req.starts_with("GET /wifi/scan") {
-        if active_upload_files.is_empty() {
-            HttpState::WaitingWifiScan
-        } else {
-            HttpState::SendingResponse {
-                response: text_response("409 Conflict", "Upload in progress. Wait before scanning."),
-                offset: 0,
-            }
-        }
-    } else if req.starts_with("POST /wifi/clear") {
-        crate::settings::clear_wifi_credentials(fs);
-        HttpState::SendingResponse {
-            response: text_response(
-                "200 OK",
-                "Saved Wi-Fi cleared! Re-enter Upload mode to use AP mode.",
-            ),
-            offset: 0,
-        }
-    } else if req.starts_with("POST /wifi") {
-        if let Some(ssid) = extract_query_param(req, "ssid") {
-            let pass = extract_query_param(req, "pass").unwrap_or_default();
-            if !ssid.is_empty() && ssid.len() <= 32 && pass.len() <= 64 {
-                crate::settings::save_wifi_credentials(fs, &ssid, &pass);
-                HttpState::SendingResponse {
-                    response: text_response(
-                        "200 OK",
-                        "Wi-Fi saved! Re-enter Upload mode to connect.",
-                    ),
-                    offset: 0,
+                let existing_meta = fs.metadata(path).ok();
+                if !allow_overwrite && existing_meta.is_some() {
+                    return HttpState::SendingResponse {
+                        response: text_response("409 Conflict", "File already exists. Delete it first."),
+                        offset: 0,
+                    };
+                }
+
+                // Check free space (accounting for active uploads & reclaimable overwrite size) BEFORE deleting existing file
+                let reclaimable = if allow_overwrite {
+                    existing_meta.map_or(0, |m| m.len())
+                } else {
+                    0
+                };
+                let usable_space = books::free_space_bytes(fs)
+                    .saturating_add(reclaimable)
+                    .saturating_sub(reserved_upload_bytes)
+                    .saturating_sub(8192);
+                if content_length > usable_space {
+                    return HttpState::SendingResponse {
+                        response: text_response("507 Insufficient Storage", "Not enough free space."),
+                        offset: 0,
+                    };
+                }
+
+                if allow_overwrite {
+                    let _ = fs.remove(path);
+                    if filename != "sleep.bin" {
+                        books::remove_book_sidecars(fs, &filename);
+                    }
+                }
+
+                let initial_len = core::cmp::min(body_prefix.len(), content_length);
+                let initial_chunk = &body_prefix[..initial_len];
+                let write_res = fs.open_file_with_options_and_then(
+                    |opts| opts.write(true).create(true).truncate(true),
+                    path,
+                    |file| {
+                        if !initial_chunk.is_empty() {
+                            file.write_all(initial_chunk)?;
+                        }
+                        Ok(())
+                    },
+                );
+                if write_res.is_err() {
+                    let _ = fs.remove(path);
+                    return HttpState::SendingResponse {
+                        response: text_response(
+                            "507 Insufficient Storage",
+                            "Write failed: storage full or I/O error.",
+                        ),
+                        offset: 0,
+                    };
+                }
+                content_length = content_length.saturating_sub(initial_chunk.len());
+
+                if content_length > 0 {
+                    HttpState::ReceivingUpload {
+                        filename,
+                        remaining: content_length,
+                        buffer: Vec::with_capacity(UPLOAD_BUF_SIZE),
+                    }
+                } else {
+                    start_finalize_upload(filename, fs)
                 }
             } else {
                 HttpState::SendingResponse {
-                    response: text_response("400 Bad Request", "Invalid SSID or password length."),
+                    response: text_response("400 Bad Request", "Invalid filename"),
                     offset: 0,
                 }
             }
-        } else {
+        }
+        ("POST", "/del") => {
+            if let Some(raw_name) = extract_query_param(req, "file")
+                && let Some(filename) = sanitize_flat_filename(&raw_name)
+            {
+                if active_upload_files.iter().any(|f| f == filename) {
+                    return HttpState::SendingResponse {
+                        response: text_response("409 Conflict", "File is currently being uploaded."),
+                        offset: 0,
+                    };
+                }
+                let mut path_buf = [0u8; 64];
+                if let Some(path) = books::build_lfs_path(filename, &mut path_buf) {
+                    let _ = fs.remove(path);
+                    books::remove_book_sidecars(fs, filename);
+                    crate::settings::clear_last_book_if_matches(fs, filename);
+                }
+            }
             HttpState::SendingResponse {
-                response: text_response("400 Bad Request", "Missing SSID."),
+                response: text_response("200 OK", "OK"),
                 offset: 0,
             }
         }
-    } else {
-        HttpState::SendingResponse {
+        ("POST", "/progress") => {
+            let filename = extract_query_param(req, "file");
+            let clean_name = filename.as_deref().and_then(sanitize_flat_filename);
+            if conflict_if_uploading(clean_name, active_upload_files) {
+                return HttpState::SendingResponse {
+                    response: text_response("409 Conflict", "File is currently being uploaded."),
+                    offset: 0,
+                };
+            }
+            let reset = parse_query_bool(req, "reset").unwrap_or(false);
+            let ok = if reset {
+                clean_name.is_some_and(|name| books::reset_book_progress(fs, name))
+            } else {
+                let pct = extract_query_param(req, "pct").and_then(|s| s.parse::<usize>().ok());
+                let offset = extract_query_param(req, "offset").and_then(|s| s.parse::<usize>().ok());
+                let page = extract_query_param(req, "page").and_then(|s| s.parse::<usize>().ok());
+                clean_name.is_some_and(|name| {
+                    books::set_book_progress(fs, settings, name, pct, offset, page)
+                })
+            };
+            HttpState::SendingResponse {
+                response: if ok {
+                    text_response("200 OK", "Progress updated!")
+                } else {
+                    text_response("400 Bad Request", "Invalid book or target position.")
+                },
+                offset: 0,
+            }
+        }
+        ("POST", "/rename") => {
+            let from = extract_query_param(req, "from");
+            let to = extract_query_param(req, "to");
+            if conflict_if_uploading(from.as_deref().and_then(sanitize_flat_filename), active_upload_files)
+                || conflict_if_uploading(to.as_deref().and_then(sanitize_flat_filename), active_upload_files)
+            {
+                return HttpState::SendingResponse {
+                    response: text_response("409 Conflict", "File is currently being uploaded."),
+                    offset: 0,
+                };
+            }
+            let response = match (from, to) {
+                (Some(old_name), Some(new_name)) => match books::rename_book(fs, &old_name, &new_name) {
+                    Ok(()) => text_response("200 OK", "Renamed!"),
+                    Err((status, msg)) => text_response(status, msg),
+                },
+                _ => text_response("400 Bad Request", "Missing source or target filename."),
+            };
+            HttpState::SendingResponse {
+                response,
+                offset: 0,
+            }
+        }
+        ("GET", "/info") => {
+            let free_bytes = books::free_space_bytes(fs);
+            let json = settings::format_info_json(fs, battery, free_bytes);
+            HttpState::SendingResponse {
+                response: json_response(&json),
+                offset: 0,
+            }
+        }
+        ("GET", "/settings") => {
+            let json = settings::format_settings_json(settings);
+            HttpState::SendingResponse {
+                response: json_response(&json),
+                offset: 0,
+            }
+        }
+        ("POST", "/settings") => {
+            let ok = settings::apply_settings_query(req, settings);
+            if ok {
+                crate::settings::save_settings(settings, fs);
+            }
+            HttpState::SendingResponse {
+                response: if ok {
+                    text_response("200 OK", "Settings saved!")
+                } else {
+                    text_response("400 Bad Request", "No valid settings provided.")
+                },
+                offset: 0,
+            }
+        }
+        ("GET", "/wifi/scan") => {
+            if active_upload_files.is_empty() {
+                HttpState::WaitingWifiScan
+            } else {
+                HttpState::SendingResponse {
+                    response: text_response("409 Conflict", "Upload in progress. Wait before scanning."),
+                    offset: 0,
+                }
+            }
+        }
+        ("POST", "/wifi/clear") => {
+            crate::settings::clear_wifi_credentials(fs);
+            HttpState::SendingResponse {
+                response: text_response(
+                    "200 OK",
+                    "Saved Wi-Fi cleared! Re-enter Upload mode to use AP mode.",
+                ),
+                offset: 0,
+            }
+        }
+        ("POST", "/wifi") => {
+            if let Some(ssid) = extract_query_param(req, "ssid") {
+                let pass = extract_query_param(req, "pass").unwrap_or_default();
+                if !ssid.is_empty() && ssid.len() <= 32 && pass.len() <= 64 {
+                    crate::settings::save_wifi_credentials(fs, &ssid, &pass);
+                    HttpState::SendingResponse {
+                        response: text_response(
+                            "200 OK",
+                            "Wi-Fi saved! Re-enter Upload mode to connect.",
+                        ),
+                        offset: 0,
+                    }
+                } else {
+                    HttpState::SendingResponse {
+                        response: text_response("400 Bad Request", "Invalid SSID or password length."),
+                        offset: 0,
+                    }
+                }
+            } else {
+                HttpState::SendingResponse {
+                    response: text_response("400 Bad Request", "Missing SSID."),
+                    offset: 0,
+                }
+            }
+        }
+        _ => HttpState::SendingResponse {
             response: text_response("404 Not Found", ""),
             offset: 0,
-        }
+        },
     }
 }
 
@@ -724,7 +822,15 @@ impl HttpServer {
         self.battery = battery;
     }
 
-    pub fn clear_sockets(&mut self) {
+    pub fn clear_sockets(
+        &mut self,
+        fs: Option<&mut Filesystem<'_, crate::storage::PalaStorage>>,
+    ) {
+        if let Some(fs_ref) = fs {
+            for conn in &self.connections {
+                remove_upload_if_incomplete(&conn.state, fs_ref);
+            }
+        }
         self.connections.clear();
     }
 
@@ -1166,8 +1272,7 @@ impl HttpServer {
                 free_space,
                 offset,
             } => {
-                let end_idx = INDEX_HTML.find("{BOOK_LIST}").unwrap_or(0);
-                let (done, written) = send_slice_step(socket, &INDEX_HTML.as_bytes()[..end_idx], offset);
+                let (done, written) = send_slice_step(socket, HTML_PARTS.0, offset);
                 if written > 0 {
                     had_activity = true;
                 }
@@ -1199,12 +1304,7 @@ impl HttpServer {
                 }
             }
             HttpState::SendingPart2 { free_space, offset } => {
-                let p1_end = INDEX_HTML.find("{BOOK_LIST}").unwrap_or(0) + "{BOOK_LIST}".len();
-                let p2_end = INDEX_HTML[p1_end..]
-                    .find("{FREE_SPACE}")
-                    .map_or(p1_end, |i| p1_end + i);
-                let (done, written) =
-                    send_slice_step(socket, &INDEX_HTML.as_bytes()[p1_end..p2_end], offset);
+                let (done, written) = send_slice_step(socket, HTML_PARTS.1, offset);
                 if written > 0 {
                     had_activity = true;
                 }
@@ -1223,13 +1323,7 @@ impl HttpServer {
                 }
             }
             HttpState::SendingPart3 { offset } => {
-                let p1_end = INDEX_HTML.find("{BOOK_LIST}").unwrap_or(0) + "{BOOK_LIST}".len();
-                let p2_end = INDEX_HTML[p1_end..]
-                    .find("{FREE_SPACE}")
-                    .map_or(p1_end, |i| p1_end + i);
-                let p3_start = p2_end + "{FREE_SPACE}".len();
-                let (done, written) =
-                    send_slice_step(socket, &INDEX_HTML.as_bytes()[p3_start..], offset);
+                let (done, written) = send_slice_step(socket, HTML_PARTS.2, offset);
                 if written > 0 {
                     had_activity = true;
                 }

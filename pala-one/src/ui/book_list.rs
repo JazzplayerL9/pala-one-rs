@@ -33,41 +33,77 @@ impl BookListScreen {
             loaded: false,
         }
     }
+
+    fn ensure_loaded(&mut self, fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>) {
+        if self.loaded {
+            return;
+        }
+        let mut names = Vec::new();
+        let _ = fs.read_dir_and_then(littlefs2::path!("/"), |dir| {
+            for entry in dir.flatten() {
+                if entry.file_type().is_file() {
+                    let name_str: &str = entry.file_name().as_ref();
+                    if !name_str.starts_with('.') && pala_core::pbt::is_book_filename(name_str) {
+                        names.push(String::from(name_str));
+                    }
+                }
+            }
+            Ok(())
+        });
+        pala_core::insertion_sort_by(&mut names, |a, b| {
+            a.bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+        });
+
+        let last_book = crate::settings::load_last_book(fs);
+        self.books = names
+            .into_iter()
+            .map(|filename| {
+                let pct = read_progress_pct(fs, &filename);
+                let is_recent = last_book.as_deref() == Some(filename.as_str());
+                let label = format_book_label(&filename, pct, is_recent);
+                BookEntry { filename, label }
+            })
+            .collect();
+        self.loaded = true;
+    }
 }
 
 fn read_progress_pct(
     fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
     filename: &str,
 ) -> usize {
+    let mut buf = [0u8; 64];
+    let Some(path_str) = pala_core::http_util::format_meta_path_nul(filename, b"p", &mut buf) else {
+        return 0;
+    };
+    let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str) else {
+        return 0;
+    };
+    let mut offset = 0usize;
+    let _ = fs.open_file_and_then(path, |file| {
+        let mut raw = [0u8; 16];
+        let mut len = 0;
+        while len < raw.len() {
+            match file.read(&mut raw[len..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => len += n,
+            }
+        }
+        if let Ok(s) = core::str::from_utf8(&raw[..len])
+            && let Ok(v) = s.trim().parse::<usize>()
+        {
+            offset = v;
+        }
+        Ok(())
+    });
+    if offset == 0 {
+        return 0;
+    }
     let Some(logical_size) = logical_book_size(filename, fs) else {
         return 0;
     };
-    if logical_size == 0 {
-        return 0;
-    }
-
-    let mut buf = [0u8; 64];
-    let mut offset = 0usize;
-    if let Some(path_str) = pala_core::http_util::format_meta_path_nul(filename, b"p", &mut buf)
-        && let Ok(path) = littlefs2::path::Path::from_str_with_nul(path_str)
-    {
-        let _ = fs.open_file_and_then(path, |file| {
-            let mut raw = [0u8; 16];
-            let mut len = 0;
-            while len < raw.len() {
-                match file.read(&mut raw[len..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => len += n,
-                }
-            }
-            if let Ok(s) = core::str::from_utf8(&raw[..len])
-                && let Ok(v) = s.trim().parse::<usize>()
-            {
-                offset = v;
-            }
-            Ok(())
-        });
-    }
     pala_core::progress_percent(offset, logical_size) as usize
 }
 
@@ -97,44 +133,21 @@ impl Screen for BookListScreen {
         "Books"
     }
 
+    fn init(
+        &mut self,
+        fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+        _settings: &crate::settings::DeviceSettings,
+    ) {
+        self.ensure_loaded(fs);
+    }
+
     fn draw(
         &mut self,
         display: &mut HeltecDisplay,
         fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
         settings: &crate::settings::DeviceSettings,
     ) -> Result<(), core::convert::Infallible> {
-        if !self.loaded {
-            let mut names = Vec::new();
-            let _ = fs.read_dir_and_then(littlefs2::path!("/"), |dir| {
-                for entry in dir.flatten() {
-                    if entry.file_type().is_file() {
-                        let name_str: &str = entry.file_name().as_ref();
-                        if !name_str.starts_with('.') && pala_core::pbt::is_book_filename(name_str)
-                        {
-                            names.push(String::from(name_str));
-                        }
-                    }
-                }
-                Ok(())
-            });
-            pala_core::insertion_sort_by(&mut names, |a, b| {
-                a.bytes()
-                    .map(|c| c.to_ascii_lowercase())
-                    .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
-            });
-
-            let last_book = crate::settings::load_last_book(fs);
-            self.books = names
-                .into_iter()
-                .map(|filename| {
-                    let pct = read_progress_pct(fs, &filename);
-                    let is_recent = last_book.as_deref() == Some(filename.as_str());
-                    let label = format_book_label(&filename, pct, is_recent);
-                    BookEntry { filename, label }
-                })
-                .collect();
-            self.loaded = true;
-        }
+        self.ensure_loaded(fs);
 
         let bg_color = if settings.dark_mode {
             BinaryColor::On

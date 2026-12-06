@@ -26,7 +26,6 @@ fn flush_line_words(
     font: &ReaderFont,
     fg_color: BinaryColor,
     bionic: bool,
-    line_buf: &[u8],
     words: &mut Vec<LineWord>,
     line_text: &mut Vec<u8>,
     line_start_x: i32,
@@ -56,7 +55,7 @@ fn flush_line_words(
         let mut x = line_start_x;
         let mut gap_idx = 0;
         for (idx, w) in words.iter().enumerate() {
-            let word_str = core::str::from_utf8(&line_buf[w.start..w.start + w.len]).unwrap_or("");
+            let word_str = core::str::from_utf8(&line_text[w.start..w.start + w.len]).unwrap_or("");
             let adv = font
                 .draw_word(word_str, Point::new(x, cursor_y), fg_color, bionic, disp)
                 .max(w.width);
@@ -139,7 +138,7 @@ pub(super) fn measure_page_at(
     font: &ReaderFont,
     settings: &DeviceSettings,
 ) -> usize {
-    let at_para_start = starts_at_paragraph(stream, fs, offset);
+    let at_para_start = settings.para_indent && starts_at_paragraph(stream, fs, offset);
     let (skip, valid_str, read_len) = read_aligned_utf8_slice(stream, fs, text_buf, offset);
     let at_eof = offset + read_len >= file_size;
     let mut bytes_consumed = skip
@@ -329,14 +328,12 @@ pub fn index_entire_book(
     Some(table.end_page())
 }
 
-/// Scan an existing book for chapter headings and persist `/.<book>.toc` if found.
-pub fn scan_book_toc(
+/// Scan an open [`BookStream`] for chapter headings and persist `/.<book>.toc` if found.
+pub fn scan_book_toc_with_stream(
     filename: &str,
+    stream: &mut BookStream,
     fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
 ) -> Vec<pala_core::toc::TocEntry> {
-    let Some(mut stream) = BookStream::open(filename, fs) else {
-        return Vec::new();
-    };
     let file_size = stream.logical_size();
     if file_size == 0 {
         return Vec::new();
@@ -345,6 +342,7 @@ pub fn scan_book_toc(
     let mut entries: Vec<pala_core::toc::TocEntry> = Vec::new();
     let mut chunk = [0u8; 1024];
     let mut line_buf = Vec::with_capacity(128);
+    let mut line_too_long = false;
     let mut line_start_offset = 0usize;
     let mut pos = 0usize;
 
@@ -356,7 +354,8 @@ pub fn scan_book_toc(
         for (i, &b) in chunk[..n].iter().enumerate() {
             let abs_off = pos + i;
             if b == b'\n' {
-                if let Ok(line_str) = core::str::from_utf8(&line_buf)
+                if !line_too_long
+                    && let Ok(line_str) = core::str::from_utf8(&line_buf)
                     && let Some(title) = pala_core::toc::detect_txt_chapter_heading(line_str)
                     && entries.last().is_none_or(|e| e.offset != line_start_offset)
                 {
@@ -369,15 +368,21 @@ pub fn scan_book_toc(
                     }
                 }
                 line_buf.clear();
+                line_too_long = false;
                 line_start_offset = abs_off + 1;
-            } else if line_buf.len() < 128 {
-                line_buf.push(b);
+            } else if !line_too_long {
+                if line_buf.len() < 128 {
+                    line_buf.push(b);
+                } else {
+                    line_too_long = true;
+                }
             }
         }
         pos += n;
     }
 
-    if !line_buf.is_empty()
+    if !line_too_long
+        && !line_buf.is_empty()
         && entries.len() < pala_core::toc::MAX_TOC_ENTRIES
         && let Ok(line_str) = core::str::from_utf8(&line_buf)
         && let Some(title) = pala_core::toc::detect_txt_chapter_heading(line_str)
@@ -407,6 +412,17 @@ pub fn scan_book_toc(
     }
 
     entries
+}
+
+/// Scan an existing book for chapter headings and persist `/.<book>.toc` if found.
+pub fn scan_book_toc(
+    filename: &str,
+    fs: &mut littlefs2::fs::Filesystem<'_, crate::storage::PalaStorage>,
+) -> Vec<pala_core::toc::TocEntry> {
+    let Some(mut stream) = BookStream::open(filename, fs) else {
+        return Vec::new();
+    };
+    scan_book_toc_with_stream(filename, &mut stream, fs)
 }
 
 pub(super) fn format_usize_stack(mut val: usize, buf: &mut [u8; 20]) -> &[u8] {
@@ -477,8 +493,16 @@ pub(super) fn layout_page(
     let mut at_para_start = initial_para_start;
 
     let use_justify = settings.justify && display.is_some();
-    let mut line_words: Vec<LineWord> = Vec::new();
-    let mut line_text: Vec<u8> = Vec::new();
+    let mut line_words: Vec<LineWord> = if use_justify {
+        Vec::with_capacity(16)
+    } else {
+        Vec::new()
+    };
+    let mut line_text: Vec<u8> = if use_justify {
+        Vec::with_capacity(64)
+    } else {
+        Vec::new()
+    };
     let mut line_start_x = margin_x;
 
     for (byte_idx, c) in valid_str.char_indices() {
@@ -507,9 +531,17 @@ pub(super) fn layout_page(
         let is_hyphen = mapped_c == '-';
 
         if is_whitespace || is_hyphen {
-            if is_hyphen && word_len_bytes < word_buf.len() {
-                word_buf[word_len_bytes] = b'-';
-                word_len_bytes += 1;
+            if is_hyphen {
+                if settings.para_indent && at_para_start && !line_has_content && word_len_bytes == 0 {
+                    cursor_x = margin_x + PARA_INDENT_PX;
+                    line_start_x = margin_x + PARA_INDENT_PX;
+                    current_line_width = PARA_INDENT_PX;
+                    at_para_start = false;
+                }
+                if word_len_bytes < word_buf.len() {
+                    word_buf[word_len_bytes] = b'-';
+                    word_len_bytes += 1;
+                }
             }
 
             if word_len_bytes > 0 {
@@ -523,7 +555,6 @@ pub(super) fn layout_page(
                             font,
                             fg_color,
                             bionic,
-                            &line_text.clone(),
                             &mut line_words,
                             &mut line_text,
                             line_start_x,
@@ -585,7 +616,6 @@ pub(super) fn layout_page(
                         font,
                         fg_color,
                         bionic,
-                        &line_text.clone(),
                         &mut line_words,
                         &mut line_text,
                         line_start_x,
@@ -646,7 +676,6 @@ pub(super) fn layout_page(
                                 font,
                                 fg_color,
                                 bionic,
-                                &line_text.clone(),
                                 &mut line_words,
                                 &mut line_text,
                                 line_start_x,
@@ -680,7 +709,6 @@ pub(super) fn layout_page(
                             font,
                             fg_color,
                             bionic,
-                            &line_text.clone(),
                             &mut line_words,
                             &mut line_text,
                             line_start_x,
@@ -738,7 +766,6 @@ pub(super) fn layout_page(
                     font,
                     fg_color,
                     bionic,
-                    &line_text.clone(),
                     &mut line_words,
                     &mut line_text,
                     line_start_x,
@@ -786,7 +813,6 @@ pub(super) fn layout_page(
             font,
             fg_color,
             bionic,
-            &line_text.clone(),
             &mut line_words,
             &mut line_text,
             line_start_x,

@@ -196,6 +196,31 @@
             color: var(--text-muted);
         }
 
+        .book-actions {
+            display: flex;
+            gap: 0.35rem;
+            flex-wrap: wrap;
+        }
+
+        .btn-act {
+            background: transparent;
+            padding: 0.5rem 0.75rem;
+            border-radius: 8px;
+            cursor: pointer;
+            font-weight: 500;
+            transition: all 0.2s ease;
+        }
+        .btn-act:hover { background: rgba(255, 255, 255, 0.08); }
+        .btn-find { color: #a78bfa; border: 1px solid rgba(167, 139, 250, 0.35); }
+        .btn-jump { color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35); }
+        .btn-ch { color: #f472b6; border: 1px solid rgba(244, 114, 182, 0.35); }
+        .btn-idx { color: #2dd4bf; border: 1px solid rgba(45, 212, 191, 0.35); }
+        .btn-reset { color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.35); }
+        .btn-rename { color: #60a5fa; border: 1px solid rgba(96, 165, 250, 0.35); }
+        .btn-save { color: #34d399; border: 1px solid rgba(52, 211, 153, 0.35); }
+        .btn-bm { color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.35); }
+        .btn-muted { color: var(--text-muted); border: 1px solid var(--surface-border); }
+
         .btn-delete {
             background: transparent;
             color: #ef4444;
@@ -288,7 +313,7 @@
         <div class="card">
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap;">
                 <h2 style="margin: 0;">Your Books</h2>
-                <button type="button" onclick="clearCaches()" class="btn-delete" style="color: var(--text-muted); border-color: var(--surface-border);">Clear Page Caches</button>
+                <button type="button" onclick="clearCaches()" class="btn-act btn-muted">Clear Page Caches</button>
             </div>
             <ul class="library-list">
                 <!-- Template replaced by backend -->
@@ -656,21 +681,41 @@
             return new File([out], safeBase + '.pbt', { type: 'application/octet-stream' });
         }
 
+        function isValidRomanHeading(trimmed) {
+            const parts = trimmed.split(/\s+/);
+            const head = parts[0] || '';
+            const rest = parts.slice(1).join('');
+            const hadPunct = head.endsWith('.') || head.endsWith(':');
+            const numeral = head.replace(/[.:]+$/, '');
+            if (!numeral || (numeral.length === 1 && !hadPunct) || (rest && !hadPunct)) return false;
+            return /^(?:C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$/.test(numeral);
+        }
+
         function extractTxtToc(text) {
             const enc = new TextEncoder();
             const toc = [];
             let byteOff = 0;
+            let totalBytes = 0;
             const lines = text.split('\n');
             for (const rawLine of lines) {
                 const line = rawLine.replace(/\r$/, '');
                 const trimmed = line.trim();
                 if (trimmed.length > 0 && trimmed.length <= 64 && toc.length < 256) {
-                    if (/^(chapter|part|book)\s+/i.test(trimmed) || /^(prologue|epilogue|introduction|preface|afterword)(:|$)/i.test(trimmed)) {
+                    if (
+                        /^(chapter|part|book|act|section|appendix)\s+/i.test(trimmed) ||
+                        /^(prologue|epilogue|introduction|preface|afterword|foreword|interlude)(:|$)/i.test(trimmed) ||
+                        isValidRomanHeading(trimmed)
+                    ) {
                         const cleanTitle = trimmed.replace(/[\t\r\n]+/g, ' ').slice(0, 72);
-                        toc.push(`${byteOff}\t${cleanTitle}`);
+                        const entryLine = `${byteOff}\t${cleanTitle}`;
+                        const entryBytes = enc.encode(entryLine).length + 1;
+                        if (totalBytes + entryBytes <= 16000) {
+                            toc.push(entryLine);
+                            totalBytes += entryBytes;
+                        }
                     }
                 }
-                byteOff += enc.encode(line).length + 1;
+                byteOff += enc.encode(rawLine).length + 1;
             }
             return toc.length >= 2 ? toc.join('\n') : '';
         }
@@ -728,10 +773,19 @@
                     await uploadFileAsync(safeFile, false, statusLabel);
                     if (tocText) {
                         progressStatus.textContent = `${prefix}Saving chapters...`;
-                        await fetch('/toc?file=' + encodeURIComponent(safeFile.name), {
-                            method: 'POST',
-                            body: tocText
-                        }).catch(() => {});
+                        try {
+                            const tocRes = await fetch('/toc?file=' + encodeURIComponent(safeFile.name), {
+                                method: 'POST',
+                                body: tocText
+                            });
+                            if (!tocRes.ok) {
+                                toast.textContent = `Uploaded, but chapter index skipped (${tocRes.status}).`;
+                                toast.classList.add('show');
+                            }
+                        } catch (_) {
+                            toast.textContent = 'Uploaded, but chapter index failed to save.';
+                            toast.classList.add('show');
+                        }
                     }
                 }
                 progressStatus.textContent = 'Complete!';
