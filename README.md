@@ -37,7 +37,7 @@ The original C++ [`pala-one-firmware`](https://github.com/PaulLagier/pala-one-fi
 - **Battery & Power Management**:
   - Calibrated ESP32-S3 ADC (`AdcCalCurve`) with post-Wi-Fi `ADC2` register restoration + bounded timeout, 11-sample trimmed-mean filtering, 60 s status-bar read cache, 20-point LiPo OCV gauge, EMA smoothing, and charging bolt / low-battery `!` indicators.
   - Dynamic ESP32-S3 CPU scaling (`80 MHz` active reading/idle, `240 MHz` RAII bursts for page layout, `.pbt` prefetch, and active Wi-Fi/Upload) and Wi-Fi power-domain isolation (`wifi_force_pd`) when idle.
-  - True ESP32-S3 **hardware Light Sleep** between page turns (`IRAM` `XTAL`/BBPLL-gating sequence waking on `GPIO0`, `RTC` timer, or `UART0` USB serial), immediate Deep Sleep on Lock (`LongPress` > 850 ms) with a compact padlock badge, hold-to-unlock accidental-wake guard (~750–850 ms), single-shot `/.wake_book` resume, and zero-flash warm wake when **Keep Page on Sleep** is enabled.
+  - Interrupt-driven idle via `gpio0_isr` + `esp-rtos` `WAITI` (up to `500 ms` wake intervals while reading), automatic lock + Deep Sleep when showing the screensaver (`Sleep Timer` or `LongPress` > 850 ms), hold-to-unlock accidental-wake guard (~750–850 ms), single-shot `/.wake_book` resume, and zero-flash warm wake when **Keep Page on Sleep** is enabled.
 - **Safe Storage Recovery**: If LittleFS fails to mount, boots into a two-step recovery menu (**Try Again** vs. confirmed **Erase Storage**) instead of silently formatting.
 
 ---

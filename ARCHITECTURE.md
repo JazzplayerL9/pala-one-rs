@@ -108,15 +108,15 @@ Entering **Upload** raises the CPU to `240 MHz` and starts [`WebManager`](pala-o
 
 ---
 
-## 6. Power Management, Idle Light Sleep & Deep Sleep (`main.rs`, `power.rs`, `board.rs`)
+## 6. Power Management, Idle & Deep Sleep (`main.rs`, `power.rs`, `board.rs`)
 
-- **Dynamic Loop & Hardware Light Sleep**:
+- **Dynamic Loop & Interrupt-Driven `WAITI` Idle**:
   - When Wi-Fi is active (`240 MHz`): `embassy_futures::yield_now()` while busy, `2 ms` timer while idle. Leaving Upload mode or Improv forces `wifi_force_iso` + `wifi_force_pd` on the Wi-Fi power domain.
   - During active button holds/multi-click sequences (`80 MHz`): `5 ms` timer (`WAITI` idle).
-  - Between page turns and when idle with Wi-Fi off (`80 MHz`): [`enter_light_sleep`](pala-one/src/power.rs) switches the CPU from the `480 MHz` BBPLL onto `40 MHz` XTAL, powers down BBPLL and digital peripherals, puts SRAM into low-power retention, and executes the ESP32-S3 hardware light-sleep sequence entirely from `IRAM` (avoiding `esp-hal 1.1.1`'s `slp_wakeup`/flash-access light-sleep bugs) before re-calibrating the `480 MHz` BBPLL on wake. Wakes immediately on `GPIO0` (`EXT1` low-level), `RTC` main timer (5 s dirty flush / `sleep_timeout`), or `UART0` activity (when RXD0 is idle high).
+  - Between page turns and when idle with Wi-Fi off (`80 MHz`): waits in **`esp-rtos` `WAITI` idle** via [`wait_for_button_edge`](pala-one/src/input.rs) (`gpio0_isr` waker) raced with a bounded timer (up to `500 ms` for background UART0 Improv checks, shortened for 5 s dirty progress flushes and `sleep_timeout`) rather than tight polling or bare-metal light sleep.
 - **Upload Inactivity Timeout**: HTTP traffic resets `last_activity_us` via `WebManager::take_activity()`. Upload mode sleeps after **5 minutes** of inactivity (or `sleep_timeout` if shorter).
-- **Deep Sleep, Fast Warm-Wake & Accidental-Wake Guard**:
-  - Flushes pending settings, `/.<book>.p`, `/.<book>.pc`, and `Statistics`, arms single-shot `/.wake_book` if on `ReaderScreen`, renders either the current reading page (at `240 MHz` before dropping to `80 MHz` for the refresh wait when `keep_page_on_sleep` is enabled and no overlay is open) or `/sleep.bin` / `SLEEP_ICON` plus a 15×13 padlock badge when locked, unlistens `GPIO0`, runs `board.prepare_for_sleep()` (display sleep, `Vext` off, SX1262 pad hold, RTC pad isolation), and enters `rtc.sleep_deep` with `Ext1` wakeup on GPIO0 (`WakeupLevel::Low`).
+- **Deep Sleep, Auto-Lock, Fast Warm-Wake & Accidental-Wake Guard**:
+  - Flushes pending settings, `/.<book>.p`, `/.<book>.pc`, and `Statistics`, arms single-shot `/.wake_book` if on `ReaderScreen`, and automatically sets `is_locked = true` whenever the screensaver is shown (`!keep_page_on_sleep` or non-reading screens/overlays). Renders either the current reading page (at `240 MHz` before dropping to `80 MHz` for the refresh wait when `keep_page_on_sleep` is enabled and no overlay is open) or `/sleep.bin` / `SLEEP_ICON` plus the 15×13 padlock badge, waits for button release, unlistens `GPIO0`, runs `board.prepare_for_sleep()` (display sleep, `Vext` off, SX1262 pad hold, RTC pad isolation), clears any stale sleep-reject masks, and enters deep sleep (`set_deep_slp_reject(false)`) with `Ext1` wakeup on GPIO0 (`WakeupLevel::Low`).
   - When waking unlocked from deep sleep (`SleepSource::Ext1`) with **Keep Page on Sleep** enabled on `ReaderScreen`, [main.rs](pala-one/src/bin/main.rs) renders the restored page into RAM and calls `display.sync_previous_frame()`, avoiding a redundant full-panel flash while keeping subsequent partial page turns crisp.
   - When waking while `is_locked` is set, [main.rs](pala-one/src/bin/main.rs) requires holding the button (~600 ms continuous boot hold or a `LongPress`) before unlocking, returning immediately to deep sleep on brief accidental presses, and uses `discard_wake_press()` so the unlock hold does not emit a stray click.
 

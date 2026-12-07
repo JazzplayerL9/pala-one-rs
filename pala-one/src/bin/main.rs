@@ -1021,7 +1021,7 @@ async fn main(_spawner: Spawner) -> ! {
             }
         }
 
-        // Yield, sleep in hardware light sleep while idle, or poll active Wi-Fi / button sequences
+        // Yield, wait interrupt-driven via WAITI while idle, or poll active Wi-Fi / gestures
         if web_manager
             .as_ref()
             .is_some_and(pala_one::web::WebManager::is_busy)
@@ -1034,37 +1034,27 @@ async fn main(_spawner: Spawner) -> ! {
             && !board.button.is_low()
             && !uart.read_ready()
         {
-            let mut sleep_us: u64 = 60_000_000;
+            let mut wait_ms: u64 = 500;
             let now_us = rtc.current_time_us();
             let idle_us = now_us.saturating_sub(last_activity_us);
             if let ActiveScreen::Reader(ref reader) = current_screen
                 && (reader.has_dirty_progress() || reader.has_dirty_cache())
             {
-                sleep_us = sleep_us.min(5_000_000u64.saturating_sub(idle_us));
+                wait_ms = wait_ms
+                    .min(5_000_000u64.saturating_sub(idle_us) / 1000)
+                    .max(10);
             }
             if sleep_minutes > 0 {
                 let timeout_us = u64::from(sleep_minutes) * 60 * 1_000_000;
-                sleep_us = sleep_us.min(timeout_us.saturating_sub(idle_us));
+                wait_ms = wait_ms
+                    .min(timeout_us.saturating_sub(idle_us) / 1000)
+                    .max(10);
             }
-
-            if sleep_us >= 50_000 {
-                match pala_one::power::enter_light_sleep(
-                    &rtc,
-                    &mut board.button,
-                    core::time::Duration::from_micros(sleep_us),
-                ) {
-                    pala_one::power::LightSleepWake::Button => {
-                        pala_one::input::notify_light_sleep_button_wake(board.button.is_low());
-                    }
-                    pala_one::power::LightSleepWake::Rejected => {
-                        embassy_time::Timer::after(embassy_time::Duration::from_millis(15)).await;
-                    }
-                    pala_one::power::LightSleepWake::Timer
-                    | pala_one::power::LightSleepWake::Uart => {}
-                }
-            } else {
-                embassy_time::Timer::after(embassy_time::Duration::from_millis(10)).await;
-            }
+            let _ = embassy_futures::select::select(
+                pala_one::input::wait_for_button_edge(),
+                embassy_time::Timer::after(embassy_time::Duration::from_millis(wait_ms)),
+            )
+            .await;
         } else {
             embassy_time::Timer::after(embassy_time::Duration::from_millis(5)).await;
         }

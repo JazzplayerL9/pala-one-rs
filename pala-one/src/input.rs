@@ -5,6 +5,7 @@
 //! [`pala_core::input::ButtonClassifier`].
 
 use core::cell::RefCell;
+use core::task::{Poll, Waker};
 
 use critical_section::Mutex;
 use esp_hal::time::Instant;
@@ -18,6 +19,7 @@ struct EdgeQueue {
     head: usize,
     tail: usize,
     isr_drop_count: u32,
+    waker: Option<Waker>,
 }
 
 impl EdgeQueue {
@@ -30,6 +32,7 @@ impl EdgeQueue {
             head: 0,
             tail: 0,
             isr_drop_count: 0,
+            waker: None,
         }
     }
 }
@@ -37,18 +40,19 @@ impl EdgeQueue {
 static EDGE_QUEUE: Mutex<RefCell<EdgeQueue>> = Mutex::new(RefCell::new(EdgeQueue::new()));
 
 #[esp_hal::ram]
-fn push_isr_edge(pressed: bool, time_ms: u64) {
+fn push_isr_edge(pressed: bool, time_ms: u64) -> Option<Waker> {
     critical_section::with(|cs| {
         let mut q = EDGE_QUEUE.borrow_ref_mut(cs);
         let next = (q.head + 1) % EDGE_QUEUE_CAPACITY;
         if next == q.tail {
             q.isr_drop_count = q.isr_drop_count.saturating_add(1);
-            return;
+            return q.waker.take();
         }
         let head = q.head;
         q.edges[head] = ButtonEdge { pressed, time_ms };
         q.head = next;
-    });
+        q.waker.take()
+    })
 }
 
 #[esp_hal::handler]
@@ -60,7 +64,9 @@ fn gpio0_isr() {
     gpio.status_w1tc().write(|w| unsafe { w.bits(1) });
     let pressed = (gpio.in_().read().bits() & 1) == 0;
     let time_ms = Instant::now().duration_since_epoch().as_millis();
-    push_isr_edge(pressed, time_ms);
+    if let Some(waker) = push_isr_edge(pressed, time_ms) {
+        waker.wake();
+    }
 }
 
 /// Attach the GPIO0 `AnyEdge` interrupt handler at the very start of boot before board/Vext init.
@@ -97,15 +103,20 @@ pub fn re_enable_button_interrupt(button: &mut esp_hal::gpio::Input<'_>) {
     button.listen(esp_hal::gpio::Event::AnyEdge);
 }
 
-/// Enqueue the button press (or fast tap) that woke the CPU out of hardware light sleep.
-pub fn notify_light_sleep_button_wake(button_still_low: bool) {
-    let now_ms = Instant::now().duration_since_epoch().as_millis();
-    if button_still_low {
-        push_isr_edge(true, now_ms);
-    } else {
-        push_isr_edge(true, now_ms.saturating_sub(20));
-        push_isr_edge(false, now_ms);
-    }
+/// Suspend the current async task until the `GPIO0` ISR pushes a new button edge.
+pub async fn wait_for_button_edge() {
+    core::future::poll_fn(|cx| {
+        critical_section::with(|cs| {
+            let mut q = EDGE_QUEUE.borrow_ref_mut(cs);
+            if q.head == q.tail {
+                q.waker = Some(cx.waker().clone());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+    })
+    .await;
 }
 
 /// Discard all buffered ISR edges and reset the overflow drop counter.
@@ -120,7 +131,7 @@ fn clear_edge_queue() {
 
 /// Returns `true` when at least one unconsumed edge is sitting in the ISR queue.
 #[must_use]
-pub(crate) fn has_queued_edges() -> bool {
+fn has_queued_edges() -> bool {
     critical_section::with(|cs| {
         let q = EDGE_QUEUE.borrow_ref(cs);
         q.head != q.tail
