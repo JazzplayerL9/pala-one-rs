@@ -208,8 +208,10 @@ fn enter_deep_sleep(
     board.button.unlisten();
     board.button.clear_interrupt();
     board.prepare_for_sleep();
+    power_down_sar_adc();
 
-    // Ensure no stale light-sleep timer or reject masks survive into deep sleep.
+    // Ensure no stale light-sleep timer or reject masks survive into deep sleep,
+    // and let unused RTC fast/slow memory follow the CPU into power-down.
     let rtc_cntl = esp_hal::peripherals::LPWR::regs();
     unsafe {
         rtc_cntl
@@ -222,6 +224,16 @@ fn enter_deep_sleep(
                 .clear_bit()
                 .sleep_reject_ena()
                 .bits(0)
+        });
+        rtc_cntl.pwc().modify(|_, w| {
+            w.fastmem_force_lpu()
+                .clear_bit()
+                .slowmem_force_lpu()
+                .clear_bit()
+                .fastmem_folw_cpu()
+                .set_bit()
+                .slowmem_folw_cpu()
+                .set_bit()
         });
         rtc_cntl.int_clr().write(|w| w.bits(u32::MAX));
         rtc_cntl
@@ -318,6 +330,25 @@ fn restore_adc2_for_battery() {
     });
 }
 
+fn power_down_sar_adc() {
+    let sensors = esp_hal::peripherals::SENS::regs();
+    sensors
+        .sar_meas2_ctrl2()
+        .modify(|_, w| w.meas2_start_sar().clear_bit());
+    sensors.sar_power_xpd_sar().modify(|_, w| unsafe {
+        w.sarclk_en().clear_bit();
+        w.force_xpd_sar().bits(0b10)
+    });
+    sensors
+        .sar_meas1_ctrl1()
+        .modify(|_, w| unsafe { w.force_xpd_amp().bits(0b10) });
+    sensors.sar_peri_clk_gate_conf().modify(|_, w| {
+        w.saradc_clk_en().clear_bit();
+        w.tsens_clk_en().clear_bit();
+        w.rtc_i2c_clk_en().clear_bit()
+    });
+}
+
 fn read_adc_oneshot_timeout<'a, ADC, PIN, CS>(
     adc: &mut Adc<'a, ADC, esp_hal::Blocking>,
     pin: &mut esp_hal::analog::adc::AdcPin<PIN, ADC, CS>,
@@ -362,9 +393,7 @@ where
     for _ in 0..2 {
         if read_adc_oneshot_timeout(adc, pin, &mut delay).is_none() {
             ctrl.set_output_enable(false);
-            esp_hal::peripherals::SENS::regs()
-                .sar_meas2_ctrl2()
-                .modify(|_, w| w.meas2_start_sar().clear_bit());
+            power_down_sar_adc();
             return fallback;
         }
         delay.delay_millis(1);
@@ -375,15 +404,14 @@ where
     for sample in &mut samples {
         let Some(val) = read_adc_oneshot_timeout(adc, pin, &mut delay) else {
             ctrl.set_output_enable(false);
-            esp_hal::peripherals::SENS::regs()
-                .sar_meas2_ctrl2()
-                .modify(|_, w| w.meas2_start_sar().clear_bit());
+            power_down_sar_adc();
             return fallback;
         };
         *sample = val;
         delay.delay_millis(1);
     }
     ctrl.set_output_enable(false);
+    power_down_sar_adc();
 
     // Board uses a 2:1 resistor divider on GPIO20
     let batt_mv = trimmed_mean_mv(samples) * 2;
