@@ -1,7 +1,7 @@
 [package]
 edition = "2024"
 name = "pala-one"
-rust-version = "1.88"
+rust-version = "1.100"
 version = "0.2.0"
 
 [[bin]]
@@ -9,26 +9,35 @@ name = "pala-one"
 path = "./src/bin/main.rs"
 
 [dependencies]
-esp-hal = { version = "1.1.1", features = ["esp32s3", "unstable", "log-04"] }
-log = { version = "0.4.31" }
+esp-hal = { version = "1.3.0", features = ["esp32s3", "unstable", "log-04"] }
+log = { version = "0.4.35" }
 critical-section = { version = "1.2.0" }
-esp-alloc = { version = "0.10.0" }
-esp-backtrace = { version = "0.19.0", features = [
+esp-alloc = { version = "0.12.0" }
+esp-backtrace = { version = "0.21.0", features = [
     "esp32s3",
     "panic-handler",
     "println",
 ] }
-esp-println = { version = "0.17.0", default-features = false, features = ["esp32s3", "log-04", "uart"] }
-esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32s3", "log-04"] }
+esp-println = { version = "0.19.0", default-features = false, features = [
+    "esp32s3",
+    "log-04",
+    "uart",
+] }
+esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32s3", "log-04"] }
 heltec-wireless-paper = { path = "../boards/heltec-wireless-paper" }
 pala-core = { path = "../pala-core" }
 embedded-graphics = { version = "0.8.2" }
-u8g2-fonts = { version = "0.8.0", features = ["embedded_graphics_textstyle"] }
-esp-storage = { version = "0.3", features = ["esp32s3", "nor-flash"] }
-littlefs2 = "0.7.1"
-embedded-storage = "0.3.1"
-esp-radio = { version = "0.18.0", features = ["esp32s3", "wifi", "esp-alloc", "unstable"] }
-smoltcp = { version = "0.12.0", default-features = false, features = [
+u8g2-fonts = { version = "0.9.1", features = ["embedded_graphics_textstyle"] }
+esp-storage = { version = "0.11", features = ["esp32s3", "embedded-storage"] }
+littlefs2 = "0.8.1"
+embedded-storage = "0.3.2"
+esp-radio = { version = "1.0.0-rc.0", features = [
+    "esp32s3",
+    "wifi",
+    "esp-alloc",
+    "unstable",
+] }
+smoltcp = { version = "0.14.0", default-features = false, features = [
     "medium-ethernet",
     "multicast",
     "proto-dhcpv4",
@@ -38,13 +47,17 @@ smoltcp = { version = "0.12.0", default-features = false, features = [
     "socket-dhcpv4",
     "alloc",
 ] }
-esp-rtos = { version = "0.3.0", features = ["esp32s3", "esp-radio", "esp-alloc", "embassy"] }
+esp-rtos = { version = "0.5.0", features = [
+    "esp32s3",
+    "esp-radio",
+    "esp-alloc",
+    "embassy",
+] }
 embassy-executor = { version = "0.10" }
 embassy-futures = { version = "0.1.2" }
-embassy-time = { version = "0.5.1" }
+embassy-time = { version = "0.5.2" }
 nb = "1.1.0"
 embedded-hal = "1.0.0"
-
 
 
 [package.metadata.espflash]

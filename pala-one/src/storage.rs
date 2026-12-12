@@ -47,7 +47,7 @@ const BLOCK_COUNT: usize = STORAGE_SIZE / BLOCK_SIZE;
 
 /// `LittleFS` block device wrapping `esp_storage::FlashStorage` over the `spiffs` partition.
 pub struct PalaStorage {
-    flash: FlashStorage,
+    flash: FlashStorage<'static>,
 }
 
 impl Default for PalaStorage {
@@ -61,7 +61,8 @@ impl PalaStorage {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            flash: FlashStorage::new(),
+            // SAFETY: PalaStorage is a single-instance owner constructed once in main.
+            flash: FlashStorage::new(unsafe { esp_hal::peripherals::FLASH::steal() }),
         }
     }
 }
@@ -106,4 +107,50 @@ impl Storage for PalaStorage {
         .map_err(|_| littlefs2::io::Error::IO)?;
         Ok(len)
     }
+}
+
+unsafe fn cstr_scan_span(
+    mut s: *const core::ffi::c_char,
+    set: *const core::ffi::c_char,
+    accept_match: bool,
+) -> usize {
+    let mut len = 0usize;
+    unsafe {
+        while *s != 0 {
+            let ch = *s;
+            let mut p = set;
+            let mut found = false;
+            while *p != 0 {
+                if *p == ch {
+                    found = true;
+                    break;
+                }
+                p = p.add(1);
+            }
+            if found != accept_match {
+                break;
+            }
+            len += 1;
+            s = s.add(1);
+        }
+    }
+    len
+}
+
+/// C99 `strspn` symbol required by `littlefs2-sys` (`lfs.c`) when `esp-rom-sys` omits it.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strspn(
+    s: *const core::ffi::c_char,
+    accept: *const core::ffi::c_char,
+) -> usize {
+    unsafe { cstr_scan_span(s, accept, true) }
+}
+
+/// C99 `strcspn` symbol required by `littlefs2-sys` (`lfs.c`) when `esp-rom-sys` omits it.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strcspn(
+    s: *const core::ffi::c_char,
+    reject: *const core::ffi::c_char,
+) -> usize {
+    unsafe { cstr_scan_span(s, reject, false) }
 }

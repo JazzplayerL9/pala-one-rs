@@ -162,7 +162,6 @@ fn enter_deep_sleep(
     board: &mut HeltecWirelessPaper<'_>,
     fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
     stats: &pala_one::statistics::Statistics,
-    rtc: &mut esp_hal::rtc_cntl::Rtc<'_>,
     draw_screen: bool,
     locked: bool,
     save_stats: bool,
@@ -172,8 +171,6 @@ fn enter_deep_sleep(
         BatteryStatus,
     )>,
 ) -> ! {
-    use esp_hal::gpio::{RtcPin as _, RtcPinWithResistors as _};
-
     if draw_screen {
         let mut burst = pala_one::power::CpuBurst::new();
         if let Some((screen, settings, battery)) = keep_page {
@@ -241,23 +238,23 @@ fn enter_deep_sleep(
             .modify(|_, w| w.slp_wakeup().clear_bit().slp_reject().clear_bit());
     }
 
-    // Route GPIO0 to RTC domain and hold internal RTC pull-up so it won't float in deep sleep
-    let mut wakeup_pin = unsafe { esp_hal::gpio::AnyPin::steal(0) };
-    wakeup_pin.rtc_set_config(true, true, esp_hal::gpio::RtcFunction::Rtc);
-    wakeup_pin.rtcio_pulldown(false);
-    wakeup_pin.rtcio_pullup(true);
-    let mut pins: [&mut dyn esp_hal::gpio::RtcPin; 1] = [&mut wakeup_pin];
-    let wakeup = esp_hal::rtc_cntl::sleep::Ext1WakeupSource::new(
-        &mut pins,
-        esp_hal::rtc_cntl::sleep::WakeupLevel::Low,
+    // Disable GPIO CPU interrupt before arming low-level wake so a press during the final
+    // instructions cannot spin in the level-triggered `gpio0_isr`.
+    esp_hal::interrupt::disable(
+        esp_hal::system::Cpu::ProCpu,
+        esp_hal::peripherals::Interrupt::GPIO,
     );
+    let _ = board.button.apply_wakeup_config(
+        &esp_hal::gpio::WakeupConfig::default().with_low_power_path(true),
+    );
+    board.button.listen(esp_hal::gpio::Event::LowLevel);
 
     let mut sleep_cfg = esp_hal::rtc_cntl::sleep::RtcSleepConfig::deep();
     sleep_cfg.set_deep_slp_reject(false);
-    rtc.sleep(&sleep_cfg, &[&wakeup]);
-    loop {
-        core::hint::spin_loop();
-    }
+    let mut low_power = esp_hal::rtc_cntl::sleep::LowPower::new(unsafe {
+        esp_hal::peripherals::LPWR::steal()
+    });
+    low_power.sleep_deep(sleep_cfg);
 }
 
 #[allow(clippy::large_stack_frames, clippy::too_many_arguments)]
@@ -266,7 +263,6 @@ async fn prepare_and_sleep(
     fs: &mut littlefs2::fs::Filesystem<'_, pala_one::storage::PalaStorage>,
     global_settings: &mut pala_one::settings::DeviceSettings,
     global_stats: &pala_one::statistics::Statistics,
-    rtc: &mut esp_hal::rtc_cntl::Rtc<'_>,
     current_screen: &mut ActiveScreen,
     web_manager: &mut Option<pala_one::web::WebManager<'_>>,
     last_battery: BatteryStatus,
@@ -297,7 +293,6 @@ async fn prepare_and_sleep(
         board,
         fs,
         global_stats,
-        rtc,
         true,
         global_settings.is_locked,
         true,
@@ -364,7 +359,7 @@ where
         match adc.read_oneshot(pin) {
             Ok(val) => return Some(val),
             Err(nb::Error::WouldBlock) => delay.delay_us(100),
-            Err(nb::Error::Other(())) => return None,
+            Err(nb::Error::Other(_)) => return None,
         }
     }
     None
@@ -514,10 +509,9 @@ async fn main(_spawner: Spawner) -> ! {
     // UART0 is used for Improv Wi-Fi Serial; keep esp_println logger disabled in normal builds.
     esp_alloc::heap_allocator!(size: 200 * 1024);
 
-    let woke_from_deep_sleep = matches!(
-        esp_hal::rtc_cntl::wakeup_cause(),
-        esp_hal::system::SleepSource::Ext1
-    );
+    let wake_reason = esp_hal::rtc_cntl::wakeup_cause();
+    let woke_from_deep_sleep = wake_reason.contains(esp_hal::rtc_cntl::WakeupSource::Ext1)
+        || wake_reason.contains(esp_hal::rtc_cntl::WakeupSource::Ext0);
     let early_io_mux = unsafe { esp_hal::peripherals::IO_MUX::steal() };
     let early_gpio0 = unsafe { esp_hal::peripherals::GPIO0::steal() };
     let wake_held_early =
@@ -537,10 +531,7 @@ async fn main(_spawner: Spawner) -> ! {
     .with_tx(board.tx_pin.take().unwrap());
     let timg0 =
         esp_hal::timer::timg::TimerGroup::new(unsafe { esp_hal::peripherals::TIMG0::steal() });
-    let software_interrupt = esp_hal::interrupt::software::SoftwareInterruptControl::new(unsafe {
-        esp_hal::peripherals::SW_INTERRUPT::steal()
-    });
-    esp_rtos::start(timg0.timer0, software_interrupt.software_interrupt0);
+    esp_rtos::start(timg0.timer0);
 
     // Mount the internal filesystem with safe recovery on failure
     let mut storage = PalaStorage::new();
@@ -597,8 +588,8 @@ async fn main(_spawner: Spawner) -> ! {
     let mut global_stats = pala_one::statistics::Statistics::load(&fs);
     board.display.set_rotated(global_settings.rotate_180);
 
-    let lpwr = unsafe { esp_hal::peripherals::LPWR::steal() };
-    let mut rtc = esp_hal::rtc_cntl::Rtc::new(lpwr);
+    let rtc_timer = unsafe { esp_hal::peripherals::RTC_TIMER::steal() };
+    let rtc = esp_hal::rtc_cntl::Rtc::new(rtc_timer);
 
     if was_locked_at_boot {
         // Seed unlock hold tracking; if woken via GPIO0, unlock loop checks continuous hold or LongPress.
@@ -629,7 +620,6 @@ async fn main(_spawner: Spawner) -> ! {
                 &mut board,
                 &mut fs,
                 &global_stats,
-                &mut rtc,
                 false,
                 true,
                 false,
@@ -661,11 +651,13 @@ async fn main(_spawner: Spawner) -> ! {
     // Initialize calibrated ADC + LiPo OCV battery monitor
     info!("Initializing ADC...");
     let mut adc_config = AdcConfig::new();
-    let mut battery_pin = adc_config.enable_pin_with_cal::<_, AdcCalCurve<esp_hal::peripherals::ADC2<'_>>>(
-        board.battery_adc.take().unwrap(),
-        Attenuation::_11dB,
-    );
-    let mut adc = Adc::new(board.adc2.take().unwrap(), adc_config);
+    let mut battery_pin = adc_config
+        .enable_pin_with_cal::<_, AdcCalCurve<esp_hal::peripherals::ADC2<'_>>>(
+            board.battery_adc.take().unwrap(),
+            Attenuation::_11dB,
+        )
+        .unwrap();
+    let mut adc = Adc::new(board.adc2.take().unwrap(), adc_config).unwrap();
     let mut battery_monitor = BatteryMonitor::new();
     let mut last_battery = read_battery_status(
         &mut adc,
@@ -741,7 +733,6 @@ async fn main(_spawner: Spawner) -> ! {
                     &mut fs,
                     &mut global_settings,
                     &global_stats,
-                    &mut rtc,
                     &mut current_screen,
                     &mut web_manager,
                     last_battery,
@@ -874,7 +865,7 @@ async fn main(_spawner: Spawner) -> ! {
                                             next_needs_redraw = false;
                                             ActiveScreen::Upload(upload_screen)
                                         }
-                                        embassy_futures::select::Either::First(Err(())) => {
+                                        embassy_futures::select::Either::First(Err(_)) => {
                                             button_state.discard_wake_press(board.button.is_low());
                                             wm.setup_ap(&mut fs, Some(&mut uart));
                                             upload_screen.is_ap = true;
@@ -1039,7 +1030,6 @@ async fn main(_spawner: Spawner) -> ! {
                     &mut fs,
                     &mut global_settings,
                     &global_stats,
-                    &mut rtc,
                     &mut current_screen,
                     &mut web_manager,
                     last_battery,

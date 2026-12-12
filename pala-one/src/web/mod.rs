@@ -14,7 +14,8 @@ mod http;
 mod mdns;
 
 use esp_radio::wifi::{
-    AuthenticationMethod, Config as WifiConfig, DisconnectReason, WifiController, WifiError,
+    AuthenticationMethod, AuthenticationMethodConfig, Config as WifiConfig, ConnectionError,
+    DisconnectReason, Password, Ssid, WifiController, WifiError,
     ap::AccessPointConfig,
     scan::ScanConfig,
     sta::{ScanMethod, StationConfig},
@@ -87,9 +88,17 @@ const MDNS_GROUP: Ipv4Address = Ipv4Address::new(
 // Cap Wi-Fi TX power to 11 dBm (44 * 0.25 dBm) to avoid LiPo rail sag on battery while maintaining indoor range.
 const WIFI_MAX_TX_POWER_QDBM: i8 = 44;
 
-fn wifi_error_label(err: &WifiError) -> &'static str {
+fn wifi_error_label(err: WifiError) -> &'static str {
     match err {
-        WifiError::Disconnected(info) => match info.reason {
+        WifiError::InvalidSsid => "Invalid SSID",
+        WifiError::InvalidPassword => "Invalid pass",
+        _ => "WiFi error",
+    }
+}
+
+fn connection_error_label(err: &ConnectionError) -> &'static str {
+    match err {
+        ConnectionError::Failed(info) => match info.reason {
             DisconnectReason::NoAccessPointFound => "No AP found",
             DisconnectReason::AuthenticationExpired | DisconnectReason::AuthenticationFailed => {
                 "Auth failed"
@@ -105,22 +114,23 @@ fn wifi_error_label(err: &WifiError) -> &'static str {
             DisconnectReason::NoAccessPointFoundInRssiThreshold => "Weak signal",
             _ => "Disconnected",
         },
-        WifiError::InvalidSsid => "Invalid SSID",
-        WifiError::InvalidPassword => "Invalid pass",
+        ConnectionError::WifiError(e) => wifi_error_label(*e),
         _ => "WiFi error",
     }
 }
 
-fn build_station_config(ssid: &str, password: &str) -> StationConfig {
-    let base = StationConfig::default()
+fn build_station_config(ssid: &str, password: &str) -> Result<StationConfig, WifiError> {
+    let ssid = Ssid::try_from(ssid)?;
+    let auth = if password.is_empty() {
+        AuthenticationMethodConfig::Open
+    } else {
+        AuthenticationMethodConfig::Wpa2Personal(Password::try_from(password)?)
+    };
+    Ok(StationConfig::default()
         .with_ssid(ssid)
         .with_scan_method(ScanMethod::AllChannels)
-        .with_failure_retry_cnt(3);
-    if password.is_empty() {
-        base.with_auth_method(AuthenticationMethod::None)
-    } else {
-        base.with_password(password.into())
-    }
+        .with_failure_retry_cnt(3)
+        .with_authentication(auth))
 }
 
 async fn connect_controller_station(
@@ -143,8 +153,8 @@ async fn connect_controller_station(
         {
             embassy_futures::select::Either::First(Ok(_)) => return Ok(()),
             embassy_futures::select::Either::First(Err(err)) => {
-                last_err = wifi_error_label(&err);
-                if !matches!(err, WifiError::Disconnected(_)) {
+                last_err = connection_error_label(&err);
+                if !matches!(err, ConnectionError::Failed(_)) {
                     return Err(last_err);
                 }
             }
@@ -222,14 +232,21 @@ fn create_mdns_socket<'a>() -> udp::Socket<'a> {
 fn ap_sta_wifi_config() -> WifiConfig {
     WifiConfig::AccessPointStation(
         StationConfig::default(),
-        AccessPointConfig::default().with_ssid("Pala-One"),
+        AccessPointConfig::default().with_ssid(Ssid::try_from("Pala-One").unwrap_or_default()),
     )
 }
 
 fn init_wifi_radio(
     wifi: esp_hal::peripherals::WIFI<'_>,
     initial_config: WifiConfig,
-) -> Result<(WifiController<'_>, esp_radio::wifi::Interfaces<'_>), WifiError> {
+) -> Result<
+    (
+        WifiController<'_>,
+        esp_radio::wifi::Interface,
+        esp_radio::wifi::Interface,
+    ),
+    WifiError,
+> {
     // Ensure the Wi-Fi power domain is un-isolated and powered up before radio init.
     esp_hal::peripherals::LPWR::regs()
         .dig_iso()
@@ -243,12 +260,14 @@ fn init_wifi_radio(
         .with_initial_config(initial_config)
         .with_dynamic_rx_buf_num(16)
         .with_dynamic_tx_buf_num(16);
-    let (mut controller, interfaces) = esp_radio::wifi::new(wifi, ctrl_cfg)?;
+    let mut controller = WifiController::new(wifi, ctrl_cfg)?;
+    let station = esp_radio::wifi::Interface::try_station().ok_or(WifiError::InUse)?;
+    let access_point = esp_radio::wifi::Interface::try_access_point().ok_or(WifiError::InUse)?;
     let _ = controller.set_max_tx_power(WIFI_MAX_TX_POWER_QDBM);
-    Ok((controller, interfaces))
+    Ok((controller, station, access_point))
 }
 
-fn drain_interface_rx(dev: &mut esp_radio::wifi::Interface<'_>) {
+fn drain_interface_rx(dev: &mut esp_radio::wifi::Interface) {
     while let Some((rx, _tx)) = dev.receive() {
         rx.consume_token(|_| {});
     }
@@ -256,8 +275,8 @@ fn drain_interface_rx(dev: &mut esp_radio::wifi::Interface<'_>) {
 
 async fn shutdown_wifi_radio(
     mut controller: WifiController<'_>,
-    mut station_device: esp_radio::wifi::Interface<'_>,
-    mut ap_device: Option<esp_radio::wifi::Interface<'_>>,
+    mut station_device: esp_radio::wifi::Interface,
+    mut ap_device: Option<esp_radio::wifi::Interface>,
 ) {
     drain_interface_rx(&mut station_device);
     if let Some(ap) = ap_device.as_mut() {
@@ -335,8 +354,8 @@ enum WebState {
 /// Coordinates Wi-Fi Station/AP networking, DHCP, DNS, mDNS, HTTP portal, and Improv Serial.
 pub struct WebManager<'a> {
     controller: WifiController<'a>,
-    station_device: esp_radio::wifi::Interface<'a>,
-    ap_device: esp_radio::wifi::Interface<'a>,
+    station_device: esp_radio::wifi::Interface,
+    ap_device: esp_radio::wifi::Interface,
     state: WebState,
     iface: Interface,
     sockets: SocketSet<'a>,
@@ -357,14 +376,11 @@ impl<'a> WebManager<'a> {
         uart: Option<&mut esp_hal::uart::Uart<'_, esp_hal::Blocking>>,
     ) -> Result<Self, esp_radio::wifi::WifiError> {
         let initial_config = if let Some((ssid, password)) = station_creds {
-            WifiConfig::Station(build_station_config(ssid, password))
+            WifiConfig::Station(build_station_config(ssid, password)?)
         } else {
             ap_sta_wifi_config()
         };
-        let (controller, interfaces) = init_wifi_radio(wifi, initial_config)?;
-
-        let mut station_device = interfaces.station;
-        let mut ap_device = interfaces.access_point;
+        let (controller, mut station_device, mut ap_device) = init_wifi_radio(wifi, initial_config)?;
 
         let mut sockets = SocketSet::new(alloc::vec![]);
         let mut dhcp_server = dhcp::DhcpServer::new();
@@ -496,13 +512,13 @@ impl<'a> WebManager<'a> {
     }
 
     /// Connect to the configured Station Wi-Fi network with cooperative button polling.
-    pub async fn connect_station(&mut self) -> Result<(), ()> {
+    pub async fn connect_station(&mut self) -> Result<(), &'static str> {
         self.last_error = None;
         // Let the esp-radio Wi-Fi task complete StationStart/PHY init before connecting.
         embassy_time::Timer::after(embassy_time::Duration::from_millis(150)).await;
         if let Err(reason) = connect_controller_station(&mut self.controller).await {
             self.last_error = Some(reason);
-            return Err(());
+            return Err(reason);
         }
         if let WebState::Station { started_at, .. } = &mut self.state {
             *started_at = HalInstant::now();
@@ -518,9 +534,15 @@ impl<'a> WebManager<'a> {
     ) -> Result<(), ()> {
         self.last_error = None;
         self.drain_rx_queues();
-        let sta_cfg = build_station_config(ssid, password);
+        let sta_cfg = match build_station_config(ssid, password) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.last_error = Some(wifi_error_label(err));
+                return Err(());
+            }
+        };
         if let Err(err) = self.controller.set_config(&WifiConfig::Station(sta_cfg)) {
-            self.last_error = Some(wifi_error_label(&err));
+            self.last_error = Some(wifi_error_label(err));
             return Err(());
         }
         let _ = self.controller.set_max_tx_power(WIFI_MAX_TX_POWER_QDBM);
@@ -829,10 +851,10 @@ impl<'a> WebManager<'a> {
 async fn idle_scan_wifi(
     wifi: esp_hal::peripherals::WIFI<'_>,
 ) -> Option<alloc::vec::Vec<(alloc::string::String, i8, bool)>> {
-    let (mut controller, interfaces) =
+    let (mut controller, station_device, ap_device) =
         init_wifi_radio(wifi, WifiConfig::Station(StationConfig::default())).ok()?;
     let networks = scan_controller_networks(&mut controller).await;
-    shutdown_wifi_radio(controller, interfaces.station, Some(interfaces.access_point)).await;
+    shutdown_wifi_radio(controller, station_device, Some(ap_device)).await;
     Some(networks)
 }
 
@@ -841,13 +863,9 @@ async fn idle_provision_wifi(
     ssid: &str,
     password: &str,
 ) -> Option<alloc::string::String> {
-    let (mut controller, interfaces) = init_wifi_radio(
-        wifi,
-        WifiConfig::Station(build_station_config(ssid, password)),
-    )
-    .ok()?;
-    let mut station_device = interfaces.station;
-    let ap_device = interfaces.access_point;
+    let sta_cfg = build_station_config(ssid, password).ok()?;
+    let (mut controller, mut station_device, ap_device) =
+        init_wifi_radio(wifi, WifiConfig::Station(sta_cfg)).ok()?;
 
     // Brief yield for esp-radio StationStart/PHY init before connecting.
     embassy_time::Timer::after(embassy_time::Duration::from_millis(150)).await;
@@ -966,11 +984,11 @@ pub async fn poll_idle_improv(
     handled
 }
 
-struct SmoltcpDevice<'a, 'd> {
-    interface: &'a mut esp_radio::wifi::Interface<'d>,
+struct SmoltcpDevice<'a> {
+    interface: &'a mut esp_radio::wifi::Interface,
 }
 
-impl smoltcp::phy::Device for SmoltcpDevice<'_, '_> {
+impl smoltcp::phy::Device for SmoltcpDevice<'_> {
     type RxToken<'b> = RxWrapper where Self: 'b;
     type TxToken<'b> = TxWrapper where Self: 'b;
     

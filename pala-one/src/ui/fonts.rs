@@ -8,47 +8,27 @@ use embedded_graphics::pixelcolor::BinaryColor;
 use embedded_graphics::prelude::Point;
 use heltec_wireless_paper::HeltecDisplay;
 use u8g2_fonts::types::{FontColor, VerticalPosition};
-use u8g2_fonts::{Font, FontRenderer, fonts as u8g2_builtin};
+use u8g2_fonts::{Font, FontHeader, FontRenderer, fonts as u8g2_builtin};
 
-struct DysR08;
-impl Font for DysR08 {
-    const DATA: &'static [u8] = include_bytes!("../../assets/fonts/dys_r08.u8g2font");
+macro_rules! dys_font {
+    ($name:ident, $path:literal) => {
+        struct $name;
+        impl Font for $name {
+            type FontDataType = &'static [u8];
+            const HEADER: FontHeader = FontHeader::from_raw(Self::DATA);
+            const DATA: &'static [u8] = include_bytes!($path);
+        }
+    };
 }
 
-struct DysB08;
-impl Font for DysB08 {
-    const DATA: &'static [u8] = include_bytes!("../../assets/fonts/dys_b08.u8g2font");
-}
-
-struct DysR10;
-impl Font for DysR10 {
-    const DATA: &'static [u8] = include_bytes!("../../assets/fonts/dys_r10.u8g2font");
-}
-
-struct DysB10;
-impl Font for DysB10 {
-    const DATA: &'static [u8] = include_bytes!("../../assets/fonts/dys_b10.u8g2font");
-}
-
-struct DysR12;
-impl Font for DysR12 {
-    const DATA: &'static [u8] = include_bytes!("../../assets/fonts/dys_r12.u8g2font");
-}
-
-struct DysB12;
-impl Font for DysB12 {
-    const DATA: &'static [u8] = include_bytes!("../../assets/fonts/dys_b12.u8g2font");
-}
-
-struct DysR14;
-impl Font for DysR14 {
-    const DATA: &'static [u8] = include_bytes!("../../assets/fonts/dys_r14.u8g2font");
-}
-
-struct DysB14;
-impl Font for DysB14 {
-    const DATA: &'static [u8] = include_bytes!("../../assets/fonts/dys_b14.u8g2font");
-}
+dys_font!(DysR08, "../../assets/fonts/dys_r08.u8g2font");
+dys_font!(DysB08, "../../assets/fonts/dys_b08.u8g2font");
+dys_font!(DysR10, "../../assets/fonts/dys_r10.u8g2font");
+dys_font!(DysB10, "../../assets/fonts/dys_b10.u8g2font");
+dys_font!(DysR12, "../../assets/fonts/dys_r12.u8g2font");
+dys_font!(DysB12, "../../assets/fonts/dys_b12.u8g2font");
+dys_font!(DysR14, "../../assets/fonts/dys_r14.u8g2font");
+dys_font!(DysB14, "../../assets/fonts/dys_b14.u8g2font");
 
 /// Pair of regular + bold `FontRenderer` instances for a chosen family and size.
 pub struct ReaderFont {

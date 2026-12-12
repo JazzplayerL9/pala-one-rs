@@ -266,8 +266,8 @@ pub fn decode_page_cache(
     let eof_reached = (data[24] & 1) != 0;
     let mut offsets = Vec::with_capacity(count);
     let mut prev: Option<u32> = None;
-    for chunk in data[HEADER_LEN..payload_end].chunks_exact(4) {
-        let off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for &chunk in data[HEADER_LEN..payload_end].as_chunks::<4>().0 {
+        let off = u32::from_le_bytes(chunk);
         if off >= expected_file_size {
             return None;
         }
