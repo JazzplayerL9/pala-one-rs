@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use esp_hal::peripherals::{LPWR, SYSTEM};
+use esp_hal::peripherals::{APB_SARADC, LPWR, SENS, SYSTEM};
 
 unsafe extern "C" {
     fn ets_update_cpu_frequency(ticks_per_us: u32);
@@ -113,4 +113,48 @@ impl Drop for CpuBurst {
     fn drop(&mut self) {
         self.restore();
     }
+}
+
+/// Gate SAR ADC / TSENS / RTC I2C clocks and force SAR ADC & AMP off for minimal standby/sleep draw.
+pub fn power_down_sar_adc() {
+    let sensors = SENS::regs();
+    sensors
+        .sar_meas2_ctrl2()
+        .modify(|_, w| w.meas2_start_sar().clear_bit());
+    sensors.sar_power_xpd_sar().modify(|_, w| unsafe {
+        w.sarclk_en().clear_bit();
+        w.force_xpd_sar().bits(0b10)
+    });
+    sensors
+        .sar_meas1_ctrl1()
+        .modify(|_, w| unsafe { w.force_xpd_amp().bits(0b10) });
+    sensors.sar_peri_clk_gate_conf().modify(|_, w| {
+        w.saradc_clk_en().clear_bit();
+        w.tsens_clk_en().clear_bit();
+        w.rtc_i2c_clk_en().clear_bit()
+    });
+}
+
+/// Release SAR2 arbitration and restore FSM power + sensor clocks so `esp-phy` / Wi-Fi RF
+/// calibration, PWDET TX power tracking, and temperature compensation work normally.
+pub fn release_sar_adc_for_wifi() {
+    let sensors = SENS::regs();
+    sensors
+        .sar_meas2_mux()
+        .modify(|_, w| w.sar2_rtc_force().clear_bit());
+    APB_SARADC::regs()
+        .arb_ctrl()
+        .modify(|_, w| w.rtc_force().clear_bit());
+    sensors.sar_power_xpd_sar().modify(|_, w| unsafe {
+        w.sarclk_en().set_bit();
+        w.force_xpd_sar().bits(0b00)
+    });
+    sensors
+        .sar_meas1_ctrl1()
+        .modify(|_, w| unsafe { w.force_xpd_amp().bits(0b00) });
+    sensors.sar_peri_clk_gate_conf().modify(|_, w| {
+        w.saradc_clk_en().set_bit();
+        w.tsens_clk_en().set_bit();
+        w.rtc_i2c_clk_en().set_bit()
+    });
 }

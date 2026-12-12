@@ -199,6 +199,15 @@ fn add_http_sockets(
     }
 }
 
+fn create_dhcp_client_socket<'a>() -> smoltcp::socket::dhcpv4::Socket<'a> {
+    let mut dhcp_socket = smoltcp::socket::dhcpv4::Socket::new();
+    let mut retry = smoltcp::socket::dhcpv4::RetryConfig::default();
+    retry.discover_timeout = smoltcp::time::Duration::from_secs(3);
+    retry.initial_request_timeout = smoltcp::time::Duration::from_secs(3);
+    dhcp_socket.set_retry_config(retry);
+    dhcp_socket
+}
+
 fn create_dhcp_server_socket<'a>() -> udp::Socket<'a> {
     let rx_buf = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0; 1024]);
     let tx_buf = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 2], alloc::vec![0; 1024]);
@@ -247,17 +256,13 @@ fn init_wifi_radio(
     ),
     WifiError,
 > {
-    // Ensure the Wi-Fi power domain is un-isolated and powered up before radio init.
-    esp_hal::peripherals::LPWR::regs()
-        .dig_iso()
-        .modify(|_, w| w.wifi_force_iso().clear_bit());
-    esp_hal::peripherals::LPWR::regs()
-        .dig_pwc()
-        .modify(|_, w| w.wifi_force_pd().clear_bit());
-    esp_hal::delay::Delay::new().delay_millis(10);
+    // Hand SAR2/SENS clocks and FSM control back to hardware before PHY calibration runs.
+    crate::power::release_sar_adc_for_wifi();
 
     let ctrl_cfg = esp_radio::wifi::ControllerConfig::default()
         .with_initial_config(initial_config)
+        .with_rx_queue_size(16)
+        .with_tx_queue_size(16)
         .with_dynamic_rx_buf_num(16)
         .with_dynamic_tx_buf_num(16);
     let mut controller = WifiController::new(wifi, ctrl_cfg)?;
@@ -305,6 +310,7 @@ async fn shutdown_wifi_radio(
     rtc_cntl
         .dig_pwc()
         .modify(|_, w| w.wifi_force_pd().set_bit());
+    crate::power::power_down_sar_adc();
 }
 
 async fn scan_controller_networks(
@@ -396,7 +402,7 @@ impl<'a> WebManager<'a> {
                 interface: &mut station_device,
             };
             let iface = Interface::new(config, &mut smoltcp_device, smoltcp_now());
-            let dhcp_client_handle = sockets.add(smoltcp::socket::dhcpv4::Socket::new());
+            let dhcp_client_handle = sockets.add(create_dhcp_client_socket());
             mdns_server.socket_handle = Some(sockets.add(create_mdns_socket()));
             add_http_sockets(&mut http_server, &mut sockets, None);
             let state = WebState::Station {
@@ -561,7 +567,7 @@ impl<'a> WebManager<'a> {
         
         let mut sockets = SocketSet::new(alloc::vec![]);
         
-        let dhcp_socket = smoltcp::socket::dhcpv4::Socket::new();
+        let dhcp_socket = create_dhcp_client_socket();
         let dhcp_client_handle = sockets.add(dhcp_socket);
         self.mdns_server.socket_handle = Some(sockets.add(create_mdns_socket()));
         self.mdns_server.reset_announcement();
@@ -879,7 +885,7 @@ async fn idle_provision_wifi(
         };
         let mut iface = Interface::new(config, &mut smoltcp_device, smoltcp_now());
         let mut sockets = SocketSet::new(alloc::vec![]);
-        let dhcp_handle = sockets.add(smoltcp::socket::dhcpv4::Socket::new());
+        let dhcp_handle = sockets.add(create_dhcp_client_socket());
 
         let start = HalInstant::now();
         while start.elapsed() < STATION_DHCP_TIMEOUT && controller.is_connected() {
